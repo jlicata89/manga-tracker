@@ -1,0 +1,19 @@
+# Architecture
+## Decision 1 • One TypeScript workspace
+A Next.js frontend serves the browser. Fastify owns versioned JSON endpoints and validates requests. A worker consumes durable BullMQ jobs independently of HTTP. PostgreSQL 17 is authoritative. Redis uses append-only persistence for queue state. Node 24 runs the containers. The internal API and stores have no published ports. The web server accesses the API over the private network.
+
+## Decision 2 • English edition identity
+Works and aliases describe creative identity. Publication series belong to a publisher and market. Each series has editions distinguished by format and edition label. A release belongs to one edition. External product IDs are scoped by provider and format. Never merge across providers using a title alone. Retain partial dates, date kind, source URL and observation time. Separate claims and change history from canonical display fields. Manual follows and ownership have independent foreign keys. SQL migrations, PostgreSQL constraints and transactions enforce invariants; parameterized pg queries make locking, history and idempotency explicit.
+
+## Decision 3 • Source isolation
+packages/providers defines capabilities and validated data. Each source owns its access policy, parser version and stable identifiers. Cache validated responses, bound requests and retry temporary failures. Source failures leave the catalog available. Credentials stay server-side. The worker records job outcomes in PostgreSQL. Synthetic test catalogs are opt-in.
+
+## Decision 4 • Deployment and safety
+Single-admin deployment with loopback-only web publishing. Server-side credentials protect the internal API. Authenticate the browser before displaying private information. Restrict mutations to the application origin. Log structured operational events without secret values. No file mounts in the calendar phases. On Unraid persist postgres and Redis on appdata storage. Back up PostgreSQL before applying migrations.
+
+## Future file pipeline
+Phase 3 introduces read-only discovery and incremental fingerprints. An independent staged writer will preserve original archives, validate page bytes/order and journal commit steps for restart recovery. Exact edition identity and calibrated probability at least 0.95 plus hard gates are required for automatic approval. Preserve the original and route other candidates to review.
+
+## Decision 5 • Verified source access
+Seven Seas and Kodansha share a typed transport and have separate parsers. The Seven Seas adapter reads the current and archive tables as separate pages and records the observed listing for each claim. A product URL and its edition identify a volume. The schema can preserve contradictory observations while excluding a category conflict from calendar queries. Publisher backoff deadlines, validated HTTP responses and queue state persist separately. The allowed browser origin and session expiry are checked by the API regardless of the UI.
+Simple component CSS and Node's built-in test runner cover this initial application without an extra CSS compiler or test runtime. PostgreSQL integration suites create private schemas. CI disables live collectors and uses one explicitly seeded development record for browser checks.

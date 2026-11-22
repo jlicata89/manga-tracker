@@ -1,0 +1,22 @@
+# Delivery plan
+Phase 2 is the first major user-facing milestone. Packages below specify module ownership, dependency, priority, complexity and executable acceptance. Status and verified checkpoints are in AGENT_PROGRESS.md.
+
+|Phase / package|Depends on|Owner and deliverable|Priority / size|Acceptance and verification|Status|
+|---|---|---|---|---|---|
+|1 / 001a|spec|root config, docs, Docker networking, CI|P0/S|Validate Compose and lockfile|Verified|
+|1 / 001b|001a|apps/api, web, worker; dashboard, admin access, durable scheduled health job|P0/M|Fresh Compose boot, health/readiness, job survives restart and dashboard accessible|Verified|
+|1 / 002|001a|packages/db; versioned catalog, claims, manual state, optional fixture|P0/M|Apply migrations twice, check constraints and fixture isolation|Verified|
+|1 / 005|002|packages/providers; typed results, transport/cache, health|P0/M|Fixture tests cover schema failure, cache, limits and retries|Verified|
+|2 / 006|Phase 1 gate|provider-specific adapters, policies, release sync|P0/L|Inspect terms and robots, parse separate formats, test at least two releases per P0 source, run permitted live sync|Delivered for Seven Seas; Kodansha live access and VIZ permission outstanding|
+|2 / 006A.1|002,005,006|api + worker; discovery, source claims, conflict/date history, tracking|P0/M|Repeat sync, preserve manual state, simulate source outage|Verified with live Seven Seas and isolated fixtures|
+|2 / 006A.2|006A.1|web; month/week/list, details, search, filters, follow and ownership|P0/L|Browser test fresh empty install through follow/own/restart; compare publisher data|Verified with live Seven Seas and isolated fixtures|
+|2 / 007|005|ComicVine with authorized key, additional permitted sources|P1/M|Compare source/edition identity, test throttling and missing keys|Queued|
+|3 / 003|Phase 2 gate|comicinfo; safe archive inspection and metadata merge|P0/L|Check supported XML and ZIP limits, verify all page bytes and order|Gated|
+|3 / 004|002,003|scanner; checkpoints, offline roots, deduplication|P0/L|Incremental scan, offline recovery, 100k synthetic paths|Gated|
+|3 / 008|004,006|matching; ranked evidence, held-out calibration, review|P0/L|Confidence intervals and hard-gate fixtures in spec section 7|Gated|
+|3 / 009|003,004,008|importer; atomic staging and recovery manifests|P0/L|Kill/restart, full disk, collision tests; original retained|Gated|
+|3 / 010|004,008,009,006A|web; library, reviews, dry-run, settings|P1/L|E2E review and approve with revision + idempotency checks|Gated|
+|4 / 011|Phase 3|ops; backups, restore drill, security, benchmarks|P0/L|Restore to isolated DB, NAS dry run, measure 100k-file benchmark|Gated|
+|4 / 012|011|integrations; optional Komga refresh and alerts|P2/M|Verify supported target and retry handling|Gated|
+
+Provider adapters can proceed independently after 005 freezes the contract. UI and API work can proceed independently after agreeing request and response shapes. Assign a single owner to migrations and root configuration. Require package-specific verification before changing status.
