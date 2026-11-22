@@ -1,0 +1,89 @@
+name: manga-tracker
+x-service: &service
+  image: manga-tracker-service:local
+  build: {context: ., target: service}
+  restart: unless-stopped
+  init: true
+x-storage: &storage
+  DATABASE_URL: ${DATABASE_URL:-postgresql://manga:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/manga}
+  REDIS_URL: ${REDIS_URL:-redis://redis:6379}
+  LOG_LEVEL: ${LOG_LEVEL:-info}
+  PUBLISHER_SOURCES: ${PUBLISHER_SOURCES-seven-seas,kodansha}
+services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: manga
+      POSTGRES_USER: manga
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}
+    volumes: [postgres_data:/var/lib/postgresql/data]
+    healthcheck:
+      test: [CMD-SHELL, pg_isready -U manga -d manga]
+      interval: 5s
+      timeout: 4s
+      retries: 20
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: [redis-server, --appendonly, 'yes', --maxmemory-policy, noeviction]
+    volumes: [redis_data:/data]
+    healthcheck:
+      test: [CMD, redis-cli, ping]
+      interval: 5s
+      timeout: 4s
+      retries: 20
+  migrate:
+    <<: *service
+    restart: 'no'
+    command: [npm, run, migrate]
+    environment: *storage
+    depends_on:
+      postgres: {condition: service_healthy}
+  api:
+    <<: *service
+    command: [npm, run, api]
+    environment:
+      <<: *storage
+      APP_URL: ${APP_URL:-http://localhost:3100}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?Set ADMIN_PASSWORD in .env}
+      COMICVINE_API_KEY: ${COMICVINE_API_KEY:-}
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+      redis: {condition: service_healthy}
+    healthcheck:
+      test: [CMD, node, -e, "fetch('http://127.0.0.1:3001/health/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 5s
+      timeout: 4s
+      retries: 20
+  worker:
+    <<: *service
+    command: [npm, run, worker]
+    environment:
+      <<: *storage
+      JOB_INTERVAL_MS: ${JOB_INTERVAL_MS:-60000}
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+      redis: {condition: service_healthy}
+    healthcheck:
+      test: [CMD, node, --import, tsx, apps/worker/health.ts]
+      interval: 30s
+      timeout: 6s
+      retries: 4
+  web:
+    image: manga-tracker-web:local
+    build: {context: ., target: web}
+    init: true
+    restart: unless-stopped
+    environment: {API_BASE_URL: 'http://api:3001'}
+    ports: ["127.0.0.1:${WEB_PORT:-3100}:3000"]
+    depends_on:
+      api: {condition: service_healthy}
+    healthcheck:
+      test: [CMD, node, -e, "fetch('http://127.0.0.1:3000').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+volumes:
+  postgres_data:
+  redis_data:

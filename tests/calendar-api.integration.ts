@@ -1,0 +1,230 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import pg from "pg";
+import { execFileSync } from "node:child_process";
+test("authenticated catalog API preserves manual editions and filters confirmed missing volumes", async () => {
+  const url = new URL(process.env.DATABASE_URL!);
+  const db = new pg.Client({ connectionString: url.href });
+  await db.connect();
+  const schema = "verify_" + randomUUID().replaceAll("-", "");
+  await db.query("CREATE SCHEMA " + schema);
+  url.searchParams.set("options", "-c search_path=" + schema);
+  process.env.DATABASE_URL = url.href;
+  const origin = process.env.APP_URL!;
+  process.env.COMICVINE_API_KEY = "synthetic-local-link-test";
+  try {
+    execFileSync(process.execPath, [
+      "--import",
+      "tsx",
+      "packages/db/migrate.ts",
+    ]);
+    const { buildApp } = await import("../apps/api/app");
+    const app = await buildApp();
+    try {
+      const anon = await app.inject("/api/v1/series");
+      assert.equal(anon.statusCode, 401);
+      const login = await app.inject({
+        method: "POST",
+        url: "/api/v1/login",
+        headers: { origin },
+        payload: { password: process.env.ADMIN_PASSWORD },
+      });
+      assert.equal(login.statusCode, 200);
+      const headers = {
+        cookie: String(login.headers["set-cookie"]).split(";")[0],
+        origin,
+      };
+      const req = async (
+        path: string,
+        method: "POST" | "PUT" | "GET" = "GET",
+        payload?: Record<string, unknown>,
+      ) => {
+        const res = await app.inject({
+          url: "/api/v1/" + path,
+          method,
+          headers,
+          payload,
+        });
+        assert.ok(res.statusCode < 300, path + " " + res.payload);
+        return res.json();
+      };
+      const base = {
+        seriesId: "s",
+        productId: "p",
+        series: "Synthetic Manga",
+        publisher: "Test House",
+        title: "Synthetic Manga Vol. 1",
+        language: "en",
+        market: "US",
+        edition: "single",
+        format: "print",
+        number: "1",
+        isbn: null,
+        date: "2001-05-02",
+        precision: "day",
+        dateKind: "publication",
+        status: "released",
+        sourceUrl: null,
+        coverUrl: null,
+        description: null,
+      };
+      const a = await req("releases/manual", "POST", base),
+        b = await req("releases/manual", "POST", {
+          ...base,
+          format: "digital",
+        });
+      assert.notEqual(a.id, b.id);
+      const s = (await req("series?query=synthetic")).items[0];
+      await req("series/follow", "POST", { seriesId: s.id, follow: true });
+      await req("series/" + s.id + "/preferences", "PUT", {
+        format: "print",
+        edition: "single",
+      });
+      const missing = await req("releases?tracking=missing");
+      assert.deepEqual(
+        missing.items.map((r: { id: string }) => r.id),
+        [a.id],
+      );
+      await req("releases/" + a.id + "/tracking", "PUT", { status: "owned" });
+      await req("releases/manual", "POST", { ...base, date: "2001-08-01" });
+      const detail = await req("releases/" + a.id);
+      assert.equal(detail.tracking, "owned");
+      assert.equal(detail.changes.length, 1);
+      assert.equal(
+        (
+          await req(
+            "releases?activity=changed&publisher=Test%20House&format=print",
+          )
+        ).items.length,
+        1,
+      );
+      assert.equal((await req("releases?from=2002-01-01")).items.length, 0);
+      const initial = await req("releases/manual", "POST", {
+        ...base,
+        productId: "stable",
+        sourceUrl: "https://example.org/calendar",
+        isbn: "9780306406157",
+      });
+      await req("releases/" + initial.id + "/tracking", "PUT", {
+        status: "owned",
+      });
+      await req("releases/manual", "POST", {
+        ...base,
+        productId: "stable",
+        sourceUrl: "https://example.org/calendar",
+        title: "Other identity",
+        isbn: "9783161484100",
+        number: "2",
+        date: "2029-07-02",
+      });
+      const kept = await req("releases/" + initial.id);
+      assert.equal(kept.title, base.title);
+      assert.equal(kept.isbn13, "9780306406157");
+      assert.equal(kept.release_date, base.date);
+      assert.equal(kept.tracking, "owned");
+      assert.equal(kept.conflicts.length, 2);
+      const sibling = await req("releases/manual", "POST", {
+        ...base,
+        productId: "other-draft",
+        sourceUrl: "https://example.org/calendar",
+        number: "2",
+      });
+      assert.notEqual(sibling.id, initial.id);
+      const change = await req("releases/manual", "POST", {
+        ...base,
+        productId: "promoted",
+        dateKind: "preorder",
+        date: "2031-05-01",
+        status: "announced",
+      });
+      await req("releases/manual", "POST", {
+        ...base,
+        productId: "promoted",
+        dateKind: "publication",
+        date: "2031-09-01",
+        precision: "month",
+        status: "scheduled",
+      });
+      await req("releases/manual", "POST", {
+        ...base,
+        productId: "promoted",
+        dateKind: "preorder",
+        date: "2031-06-20",
+        status: "announced",
+      });
+      const promoted = await req("releases/" + change.id);
+      assert.equal(promoted.date_kind, "publication");
+      assert.equal(promoted.precision, "month");
+      assert.equal(promoted.status, "scheduled");
+      for (const [productId, kind, state] of [
+        ["store", "preorder", "scheduled"],
+        ["void", "publication", "cancelled"],
+        ["news", "announcement", "announced"],
+      ])
+        await req("releases/manual", "POST", {
+          ...base,
+          productId,
+          dateKind: kind,
+          status: state,
+          date: "2031-09-19",
+        });
+      const week = "from=2031-09-14&to=2031-09-20";
+      assert.deepEqual(
+        (await req("releases?scope=calendar&" + week)).items.map(
+          (r: { id: string }) => r.id,
+        ),
+        [change.id],
+      );
+      assert.equal(
+        (await req("releases?scope=upcoming&" + week)).items.length,
+        0,
+      );
+      const searchable = await req("releases/manual", "POST", {
+        ...base,
+        productId: "accent",
+        seriesId: "accent",
+        title: "Café: South Gate",
+        series: "Café: South Gate",
+      });
+      assert.equal(
+        (await req("releases?query=gate%20cafe")).items[0].id,
+        searchable.id,
+      );
+      const linkPath = "series/" + s.id + "/comicvine";
+      const cvLink = {
+        externalId: "4050-99",
+        sourceUrl: "https://comicvine.gamespot.com/example/4050-99/",
+        title: "Example catalog record",
+      };
+      await req(linkPath, "PUT", cvLink);
+      assert.deepEqual((await req(linkPath)).link, cvLink);
+      assert.equal((await req("releases/" + a.id)).tracking, "owned");
+      const wrongUrl = await app.inject({
+        url: "/api/v1/" + linkPath,
+        method: "PUT",
+        headers,
+        payload: { ...cvLink, sourceUrl: "https://example.org/4050-99/" },
+      });
+      assert.equal(wrongUrl.statusCode, 400);
+      await req(linkPath, "PUT", { link: null });
+      assert.equal((await req(linkPath)).link, null);
+      const invalid = await app.inject({
+        url: "/api/v1/releases?from=bad",
+        headers,
+      });
+      assert.equal(invalid.statusCode, 400);
+      const blocked = await app.inject({
+        method: "POST",
+        url: "/api/v1/providers/viz/sync",
+        headers,
+      });
+      assert.equal(blocked.statusCode, 409);
+    } finally {
+      await app.close();
+    }
+  } finally {
+    await db.query("DROP SCHEMA " + schema + " CASCADE");
+    await db.end();
+  }
+});

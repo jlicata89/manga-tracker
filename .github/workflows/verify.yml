@@ -1,0 +1,26 @@
+name: Verify
+on: [push, pull_request]
+jobs:
+  foundation:
+    runs-on: ubuntu-latest
+    env:
+      POSTGRES_PASSWORD: ci-only-manga-db
+      ADMIN_PASSWORD: ci-only-manga-admin-password
+      PUBLISHER_SOURCES: ''
+      APP_URL: http://localhost:3100
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: {node-version: 24, cache: npm}
+      - run: npm ci
+      - run: npm run check && npm test
+      - run: docker compose up -d --build --wait
+      - run: docker compose exec -T api node --import tsx --test tests/database.integration.ts tests/calendar-api.integration.ts tests/job.integration.ts
+      - run: docker compose exec -T api npm run seed
+      - run: npx playwright install --with-deps chromium
+      - run: npx playwright test
+      - run: node tests/restart.integration.mjs mark
+      - run: docker compose up -d --force-recreate --wait
+      - run: node tests/restart.integration.mjs verify
+      - if: always()
+        run: docker compose down
