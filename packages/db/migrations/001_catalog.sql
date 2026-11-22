@@ -1,0 +1,15 @@
+CREATE TABLE publishers (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), name text NOT NULL UNIQUE);
+CREATE TABLE works (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), title text NOT NULL);
+CREATE TABLE work_aliases (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), work_id uuid NOT NULL REFERENCES works, title text NOT NULL, language text, UNIQUE(work_id,title));
+CREATE TABLE publication_series (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), work_id uuid NOT NULL REFERENCES works, publisher_id uuid NOT NULL REFERENCES publishers, title text NOT NULL, language text NOT NULL, market text NOT NULL, source text NOT NULL, source_id text NOT NULL, UNIQUE(source, source_id));
+CREATE TABLE editions (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), series_id uuid NOT NULL REFERENCES publication_series, format text NOT NULL CHECK(format IN ('print','digital','unknown')), label text NOT NULL, UNIQUE(series_id,format,label));
+CREATE TABLE releases (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), edition_id uuid NOT NULL REFERENCES editions, source text NOT NULL, source_id text NOT NULL, title text NOT NULL, number_label text, isbn13 text CHECK(isbn13 ~ '^[0-9]{13}$'), release_date date, precision text CHECK(precision IN ('day','month','year')), date_kind text NOT NULL, status text NOT NULL CHECK(status IN ('announced','scheduled','released','delayed','cancelled','unknown')), source_url text, cover_url text, description text, first_seen timestamptz NOT NULL DEFAULT now(), last_seen timestamptz NOT NULL DEFAULT now(), UNIQUE(edition_id,source,source_id));
+CREATE INDEX releases_calendar ON releases(release_date,id);
+CREATE TABLE metadata_claims (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), release_id uuid NOT NULL REFERENCES releases, field text NOT NULL, value jsonb NOT NULL, source text NOT NULL, source_url text, fetched_at timestamptz NOT NULL, parser_version text NOT NULL);
+CREATE INDEX claims_release ON metadata_claims(release_id,field,fetched_at DESC);
+CREATE TABLE release_date_changes (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), release_id uuid NOT NULL REFERENCES releases, previous_date date, new_date date NOT NULL, observed_at timestamptz NOT NULL DEFAULT now());
+CREATE TABLE follows (series_id uuid PRIMARY KEY REFERENCES publication_series, preferred_format text CHECK(preferred_format IN ('print','digital')), created_at timestamptz NOT NULL DEFAULT now());
+CREATE TABLE manual_tracking (release_id uuid PRIMARY KEY REFERENCES releases, status text NOT NULL CHECK(status IN ('owned','wanted','missing','not-owned','ignored')), updated_at timestamptz NOT NULL DEFAULT now());
+CREATE TABLE job_runs (id text PRIMARY KEY, source text NOT NULL, state text NOT NULL, attempts integer NOT NULL DEFAULT 0, detail text, started_at timestamptz, finished_at timestamptz);
+CREATE INDEX runs_recent ON job_runs(started_at DESC);
+CREATE TABLE provider_cache (url text PRIMARY KEY, body text NOT NULL, etag text, modified text, fetched_at timestamptz NOT NULL);

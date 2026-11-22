@@ -1,0 +1,5 @@
+{
+  "name": "@manga/providers",
+  "private": true,
+  "type": "module"
+}

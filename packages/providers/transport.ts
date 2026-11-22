@@ -1,0 +1,151 @@
+import robotsParser from "robots-parser";
+export type Cached = {
+  body: string;
+  etag: string | null;
+  modified: string | null;
+  fetchedAt: number;
+};
+export type Cache = {
+  retryAt?: (origin: string) => Promise<number>;
+  holdUntil?: (origin: string, until: number) => Promise<void>;
+  get: (url: string) => Promise<Cached | undefined>;
+  put: (url: string, value: Cached) => Promise<void>;
+};
+type Settings = {
+  origin: string;
+  cache: Cache;
+  ttl?: number;
+  delay?: number;
+  fetcher?: typeof fetch;
+  sleep?: (ms: number) => Promise<void>;
+};
+const agent = "MangaTracker/0.1 (self-hosted English manga release calendar)";
+export class ProviderTransport {
+  private next = 0;
+  private failures = 0;
+  private tail: Promise<unknown> = Promise.resolve();
+  constructor(private settings: Settings) {}
+  read<T>(
+    url: string,
+    parse: (body: string) => T,
+  ): Promise<{ data: T; fetchedAt: string }> {
+    const task = this.tail.then(() => this.readOne(url, parse));
+    this.tail = task.catch(() => {});
+    return task;
+  }
+  private async readOne<T>(url: string, parse: (body: string) => T) {
+    const target = new URL(url);
+    if (
+      target.origin !== this.settings.origin ||
+      target.protocol !== "https:" ||
+      target.username ||
+      target.password
+    )
+      throw Error("Source URL outside allowlist");
+    const robotsUrl = target.origin + "/robots.txt";
+    const rules = await this.load(robotsUrl, (s) => s, true);
+    const policy = robotsParser(robotsUrl, rules.data);
+    if (policy.isAllowed(target.href, "MangaTracker") === false)
+      throw Error("Publisher robots policy disallows this listing");
+    const delay = (policy.getCrawlDelay("MangaTracker") || 0) * 1000;
+    this.next = Math.max(this.next, rules.fetchedAt + delay);
+    const item = await this.load(target.href, parse, false, delay);
+    return {
+      data: item.data,
+      fetchedAt: new Date(item.fetchedAt).toISOString(),
+    };
+  }
+  private async load<T>(
+    url: string,
+    parse: (body: string) => T,
+    robots: boolean,
+    delay = 0,
+  ) {
+    const { cache } = this.settings;
+    const old = await cache.get(url);
+    if (old && Date.now() - old.fetchedAt < (this.settings.ttl ?? 86400000))
+      return { data: parse(old.body), fetchedAt: old.fetchedAt };
+    if (cache.retryAt)
+      this.next = Math.max(
+        this.next,
+        await cache.retryAt(this.settings.origin),
+      );
+    if (this.failures >= 3 && this.next > Date.now())
+      throw Error("Source cooling down");
+    const ms = Math.max(0, this.next - Date.now());
+    if (ms > 30000) throw Error("Publisher requested backoff");
+    if (ms)
+      await (
+        this.settings.sleep ?? ((n) => new Promise((r) => setTimeout(r, n)))
+      )(ms);
+    const headers: Record<string, string> = { "User-Agent": agent };
+    if (old?.etag) headers["If-None-Match"] = old.etag;
+    if (old?.modified) headers["If-Modified-Since"] = old.modified;
+    try {
+      const res = await (this.settings.fetcher ?? fetch)(url, {
+        headers,
+        redirect: "error",
+        signal: AbortSignal.timeout(20000),
+      });
+      this.next = Date.now() + Math.max(delay, this.settings.delay ?? 3000);
+      if (res.status === 429 || res.status === 503) {
+        const h = res.headers.get("retry-after");
+        const retry =
+          h &&
+          (/^\d+$/.test(h) ? Date.now() + Number(h) * 1000 : Date.parse(h));
+        this.next = Math.max(this.next, Number(retry) || Date.now() + 60000);
+        await cache.holdUntil?.(this.settings.origin, this.next);
+        throw Error("Publisher temporarily unavailable (" + res.status + ")");
+      }
+      let body: string;
+      if (res.status === 304 && old) body = old.body;
+      else if (robots && res.status === 404) body = "";
+      else {
+        if (!res.ok) throw Error("Publisher HTTP " + res.status);
+        if (!res.body) throw Error("Empty provider response");
+        const chunks: Uint8Array[] = [];
+        let bytes = 0;
+        const reader = res.body.getReader();
+        for (;;) {
+          const r = await reader.read();
+          if (r.done) break;
+          bytes += r.value.byteLength;
+          if (bytes > 4000000) {
+            await reader.cancel();
+            throw Error("Publisher response too large");
+          }
+          chunks.push(r.value);
+        }
+        body = Buffer.concat(chunks).toString("utf8");
+        if (robots && /<html|<!doctype html/i.test(body))
+          throw Error("Unrecognized robots response");
+      }
+      const data = parse(body);
+      const fetchedAt = Date.now();
+      await cache.put(url, {
+        body,
+        etag:
+          res.headers.get("etag") ??
+          (res.status === 304 ? old?.etag : null) ??
+          null,
+        modified:
+          res.headers.get("last-modified") ??
+          (res.status === 304 ? old?.modified : null) ??
+          null,
+        fetchedAt,
+      });
+      this.failures = 0;
+      return { data, fetchedAt };
+    } catch (e) {
+      this.failures++;
+      if (cache.retryAt)
+        this.next = Math.max(
+          this.next,
+          await cache.retryAt(this.settings.origin),
+        );
+      if (this.failures >= 3)
+        this.next = Math.max(this.next, Date.now() + 900000);
+      throw e;
+    }
+  }
+}
