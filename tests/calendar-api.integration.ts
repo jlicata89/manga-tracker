@@ -69,6 +69,13 @@ test("authenticated catalog API preserves manual editions and filters confirmed 
         coverUrl: null,
         description: null,
       };
+      const invalidIsbn = await app.inject({
+        method: "POST",
+        url: "/api/v1/releases/manual",
+        headers,
+        payload: { ...base, isbn: "4006381333931" },
+      });
+      assert.equal(invalidIsbn.statusCode, 400);
       const a = await req("releases/manual", "POST", base),
         b = await req("releases/manual", "POST", {
           ...base,
@@ -124,6 +131,31 @@ test("authenticated catalog API preserves manual editions and filters confirmed 
       assert.equal(kept.release_date, base.date);
       assert.equal(kept.tracking, "owned");
       assert.equal(kept.conflicts.length, 2);
+      // Earlier versions accepted checksum-valid retail barcodes as ISBNs.
+      const legacy = await req("releases/manual", "POST", {
+        ...base,
+        productId: "legacy-barcode",
+      });
+      await db.query(`UPDATE ${schema}.releases SET isbn13=$1 WHERE id=$2`, [
+        "4006381333931",
+        legacy.id,
+      ]);
+      await req("releases/manual", "POST", {
+        ...base,
+        productId: "legacy-barcode",
+        isbn: "9780306406157",
+      });
+      const corrected = await req("releases/" + legacy.id);
+      assert.equal(corrected.isbn13, "9780306406157");
+      assert.deepEqual(corrected.conflicts, []);
+      await req("releases/manual", "POST", {
+        ...base,
+        productId: "legacy-barcode",
+      });
+      assert.equal(
+        (await req("releases/" + legacy.id)).isbn13,
+        corrected.isbn13,
+      );
       const sibling = await req("releases/manual", "POST", {
         ...base,
         productId: "other-draft",

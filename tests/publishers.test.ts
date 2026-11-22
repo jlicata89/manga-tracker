@@ -26,6 +26,45 @@ test("Seven Seas indexes two manga volumes and excludes other formats", () => {
   assert.equal(rows[0].isbn, null);
   assert.equal(rows[0].format, "print");
 });
+test("Seven Seas groups numbered ebooks without losing their product identities or display titles", () => {
+  const books = parseSevenSeas(`<table>
+    <tr><td>2026-12-01</td><td><a href="/books/synthetic-vol-1/">Synthetic Vol. 1 [Ebook]</a></td><td>Manga</td><td>4006381333931</td></tr>
+    <tr><td>2026-12-02</td><td><a href="/books/synthetic-vol-2-ebook/">Synthetic Vol. 2 [EBook]</a></td><td>Manga</td><td>979-8217000166</td></tr>
+  </table>`);
+  assert.deepEqual(
+    books.map(
+      ({ seriesId, series, number, format, title, productId, isbn }) => ({
+        seriesId,
+        series,
+        number,
+        format,
+        title,
+        productId,
+        isbn,
+      }),
+    ),
+    [
+      {
+        seriesId: "/books/synthetic/",
+        series: "Synthetic",
+        number: "1",
+        format: "digital",
+        title: "Synthetic Vol. 1 [Ebook]",
+        productId: "/books/synthetic-vol-1/",
+        isbn: null,
+      },
+      {
+        seriesId: "/books/synthetic/",
+        series: "Synthetic",
+        number: "2",
+        format: "digital",
+        title: "Synthetic Vol. 2 [EBook]",
+        productId: "/books/synthetic-vol-2-ebook/",
+        isbn: "9798217000166",
+      },
+    ],
+  );
+});
 test("Kodansha keeps digital and print identity, release status and dates", () => {
   const volume = (n: number) =>
     "<article><h3>Synthetic Volume " +

@@ -56,6 +56,108 @@ test.beforeEach(async ({ page }) => {
   });
 });
 
+test("series preferences save both values from the refreshed series and recover after a failed save", async ({
+  page,
+}) => {
+  const seriesPath = "/api/v1/series/" + manualBook.series_id;
+  type Preferences = { format: string | null; edition: string | null };
+  const requests: Preferences[] = [];
+  let saved: Preferences = { format: null, edition: null };
+  let finishSave!: () => void, finishRefresh!: () => void;
+  const pendingSave = new Promise<void>((resolve) => {
+    finishSave = resolve;
+  });
+  const pendingRefresh = new Promise<void>((resolve) => {
+    finishRefresh = resolve;
+  });
+  await page.route("**" + seriesPath + "/preferences", async (route) => {
+    const values: Preferences = route.request().postDataJSON();
+    requests.push(values);
+    if (requests.length === 1)
+      return route.fulfill({
+        status: 503,
+        json: { error: "service_unavailable" },
+      });
+    if (requests.length === 2) await pendingSave;
+    saved = values;
+    return route.fulfill({ json: { ok: true } });
+  });
+  await page.route("**" + seriesPath, async (route) => {
+    if (requests.length === 2) await pendingRefresh;
+    return route.fulfill({
+      json: {
+        id: manualBook.series_id,
+        title: manualBook.series,
+        publisher: manualBook.publisher,
+        followed: true,
+        preferred_format: saved.format,
+        preferred_edition: saved.edition,
+      },
+    });
+  });
+  await page.route("**" + seriesPath + "/comicvine", (route) =>
+    route.fulfill({ json: { configured: false, link: null } }),
+  );
+  await page.route("**/api/v1/releases?**", (route) =>
+    route.fulfill({ json: { items: [manualBook], nextCursor: null } }),
+  );
+  await page.goto(root + "/#/series/" + manualBook.series_id);
+  const format = page.getByLabel("Format for missing volumes");
+  const edition = page.getByLabel("Edition for missing volumes");
+  await format.selectOption("digital");
+  await expect(
+    page.getByRole("alert").filter({ hasText: "service_unavailable" }),
+  ).toBeVisible();
+  await expect(edition).toBeEnabled();
+  await format.selectOption("digital");
+  await expect(format).toBeDisabled();
+  await expect(edition).toBeDisabled();
+  const refreshing = page.waitForRequest(
+    (req) => new URL(req.url()).pathname === seriesPath,
+  );
+  finishSave();
+  await refreshing;
+  await expect(format.and(page.locator(":enabled"))).toHaveCount(0);
+  await expect(edition.and(page.locator(":enabled"))).toHaveCount(0);
+  finishRefresh();
+  await expect(format).toHaveValue("digital");
+  await edition.selectOption("Deluxe");
+  await expect(edition).toHaveValue("Deluxe");
+  await expect(format).toHaveValue("digital");
+  expect(requests).toEqual([
+    { format: "digital", edition: null },
+    { format: "digital", edition: null },
+    { format: "digital", edition: "Deluxe" },
+  ]);
+});
+
+test("sign-out after session expiry opens the login form in the current tab", async ({
+  page,
+}) => {
+  await page.route("**/api/v1/logout", (route) =>
+    route.fulfill({ status: 401, json: { error: "sign_in_required" } }),
+  );
+  await page.route(
+    "**/api/v1/logout",
+    (route) =>
+      route.fulfill({ status: 503, json: { error: "service_unavailable" } }),
+    { times: 1 },
+  );
+  await page.goto(root);
+  const signOut = page.getByRole("button", { name: "Sign out" });
+  await signOut.click();
+  const error = page
+    .getByRole("alert")
+    .filter({ hasText: "Could not sign out. Try again." });
+  await expect(error).toBeVisible();
+  await signOut.click();
+  await expect(
+    page.getByRole("heading", { name: "Admin sign in" }),
+  ).toBeVisible();
+  await expect(signOut).toHaveCount(0);
+  await expect(error).toHaveCount(0);
+});
+
 test("a month-only release is visible without assigning it a day in the calendar", async ({
   page,
 }) => {

@@ -1,6 +1,6 @@
 import type { PoolClient } from "pg";
 import { pool, transaction } from "./index";
-import { candidate, type ReleaseCandidate } from "../providers";
+import { candidate, isbn, type ReleaseCandidate } from "../providers";
 async function saveClaims(
   c: PoolClient,
   releaseId: string,
@@ -26,13 +26,39 @@ export async function ingest(
   input: ReleaseCandidate,
   fetchedAt: string,
   claimUrl = input.sourceUrl,
+  warnings?: Set<string>,
 ) {
   const r = candidate.parse(input);
   return transaction(async (c) => {
     await c.query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))", [
       JSON.stringify([source, r.seriesId]),
     ]);
-    let series = (
+    let series: { id: string; publisher_id: string } | undefined;
+    if (
+      source === "seven-seas" &&
+      r.format === "digital" &&
+      r.number &&
+      r.seriesId !== r.productId &&
+      /\[ebook\]$/i.test(r.title)
+    ) {
+      // The earlier parser stored each numbered ebook under its product path.
+      // Reuse that release until its series-level follows and links can be reconciled.
+      series = (
+        await c.query(
+          `SELECT s.id,s.publisher_id FROM publication_series s
+           JOIN editions e ON e.series_id=s.id
+           JOIN releases b ON b.edition_id=e.id
+           WHERE s.source=$1 AND s.source_id=$2 AND e.format='digital' AND e.label=$3
+             AND b.source=$1 AND b.source_id=$2`,
+          [source, r.productId, r.edition],
+        )
+      ).rows[0];
+      if (series)
+        warnings?.add(
+          "Review legacy Seven Seas ebook series for " + r.productId,
+        );
+    }
+    series ??= (
       await c.query(
         "SELECT id,publisher_id FROM publication_series WHERE source=$1 AND source_id=$2",
         [source, r.seriesId],
@@ -51,8 +77,8 @@ export async function ingest(
         ])
       ).rows[0];
       series = (
-        await c.query(
-          "INSERT INTO publication_series(work_id,publisher_id,title,language,market,source,source_id) VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING id",
+        await c.query<{ id: string; publisher_id: string }>(
+          "INSERT INTO publication_series(work_id,publisher_id,title,language,market,source,source_id) VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING id,publisher_id",
           [
             work.id,
             publisher.id,
@@ -75,15 +101,19 @@ export async function ingest(
     ).rows[0];
     const prev = (
       await c.query(
-        "SELECT * FROM releases WHERE edition_id=$1 AND source=$2 AND source_id=$3 FOR UPDATE",
-        [edition.id, source, r.productId],
+        `SELECT *, last_seen < $6 AND NOT (
+           publication_period(release_date,precision) && publication_period($4,$5)
+         ) AS newer_disjoint_period
+         FROM releases WHERE edition_id=$1 AND source=$2 AND source_id=$3 FOR UPDATE`,
+        [edition.id, source, r.productId, r.date, r.precision, fetchedAt],
       )
     ).rows[0];
     if (prev && new Date(fetchedAt) < new Date(prev.last_seen))
       return prev.id as string;
+    const previousIsbn = prev?.isbn13 ? isbn.safeParse(prev.isbn13).data : null;
     if (prev) {
       const conflicts = [
-        { field: "isbn", canonical: prev.isbn13, observed: r.isbn },
+        { field: "isbn", canonical: previousIsbn, observed: r.isbn },
         { field: "number", canonical: prev.number_label, observed: r.number },
       ].filter(
         (item) =>
@@ -109,19 +139,20 @@ export async function ingest(
     const ranks = { day: 3, month: 2, year: 1 };
     const publicationKind = (kind: string) =>
       kind === "publication" || kind === "on-sale";
-    const upgradeKind =
-      prev && publicationKind(r.dateKind) && !publicationKind(prev.date_kind);
+    const publication = publicationKind(r.dateKind);
+    const wasPublication = prev && publicationKind(prev.date_kind);
+    const downgradeKind = wasPublication && !publication;
     const comparable =
-      prev &&
-      (prev.date_kind === r.dateKind ||
-        (publicationKind(r.dateKind) && publicationKind(prev.date_kind)));
+      prev?.date_kind === r.dateKind || (wasPublication && publication);
     const useDate =
       r.date &&
       r.precision &&
+      !downgradeKind &&
       (!prev?.precision ||
-        upgradeKind ||
+        (publication && !wasPublication) ||
         (comparable &&
-          ranks[r.precision] >= ranks[prev.precision as keyof typeof ranks]));
+          (ranks[r.precision] >= ranks[prev.precision as keyof typeof ranks] ||
+            (publication && prev.newer_disjoint_period))));
     const date = useDate ? r.date : (prev?.release_date ?? null);
     const values = [
       edition.id,
@@ -129,13 +160,11 @@ export async function ingest(
       r.productId,
       r.title,
       r.number,
-      r.isbn,
+      previousIsbn ?? r.isbn,
       date,
       useDate ? r.precision : prev?.precision,
       useDate ? r.dateKind : (prev?.date_kind ?? r.dateKind),
-      prev && publicationKind(prev.date_kind) && !publicationKind(r.dateKind)
-        ? prev.status
-        : r.status,
+      downgradeKind ? prev.status : r.status,
       r.sourceUrl,
       r.coverUrl,
       r.description,
@@ -145,7 +174,7 @@ export async function ingest(
       await c.query(
         `INSERT INTO releases(edition_id,source,source_id,title,number_label,isbn13,release_date,precision,date_kind,status,source_url,cover_url,description,last_seen)
  VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) ON CONFLICT(edition_id,source,source_id) DO UPDATE SET
- title=excluded.title,number_label=coalesce(excluded.number_label,releases.number_label),isbn13=coalesce(releases.isbn13,excluded.isbn13), release_date=excluded.release_date,precision=excluded.precision,date_kind=excluded.date_kind,
+ title=excluded.title,number_label=coalesce(excluded.number_label,releases.number_label),isbn13=excluded.isbn13, release_date=excluded.release_date,precision=excluded.precision,date_kind=excluded.date_kind,
  status=CASE WHEN excluded.status='unknown' THEN releases.status ELSE excluded.status END,source_url=coalesce(excluded.source_url,releases.source_url),cover_url=coalesce(excluded.cover_url,releases.cover_url),description=coalesce(excluded.description,releases.description),last_seen=excluded.last_seen RETURNING id`,
         values,
       )

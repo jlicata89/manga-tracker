@@ -5,6 +5,8 @@ A Next.js frontend serves the browser. Fastify owns versioned JSON endpoints and
 ## Decision 2 • English edition identity
 Works and aliases describe creative identity. Publication series belong to a publisher and market. Each series has editions distinguished by format and edition label. A release belongs to one edition. External product IDs are scoped by provider and format. Never merge across providers using a title alone. Retain partial dates, date kind, source URL and observation time. Separate claims and change history from canonical display fields. Manual follows and ownership have independent foreign keys. SQL migrations, PostgreSQL constraints and transactions enforce invariants; parameterized pg queries make locking, history and idempotency explicit.
 
+Publication-date comparisons use the same day, month and year ranges as calendar queries. A later, broader publisher estimate retains an exact date within that range. A disjoint later estimate replaces the date and records both precisions in history. Preorders and announcements remain source claims when the canonical event is already a publication, including an undated publication.
+
 ## Decision 3 • Source isolation
 packages/providers defines capabilities and validated data. Each source owns its access policy, parser version and stable identifiers. Cache validated responses, bound requests and retry temporary failures. Source failures leave the catalog available. Credentials stay server-side. The worker records job outcomes in PostgreSQL. Synthetic test catalogs are opt-in.
 

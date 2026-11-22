@@ -76,7 +76,8 @@ export default function Home() {
           logout={async () => {
             try {
               const r = await fetch("/api/v1/logout", { method: "POST" });
-              if (!r.ok) throw Error();
+              if (!r.ok && r.status !== 401) throw Error();
+              setError("");
               setTotals(null);
               setState("login");
             } catch {

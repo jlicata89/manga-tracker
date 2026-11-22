@@ -184,7 +184,7 @@ function readProduct($: CheerioAPI, p: Nodes): ReleaseCandidate | null {
   if (isbns.size > 1)
     throw Error("VIZ product has conflicting ISBN-13 identifiers");
   const code = [...isbns][0];
-  if (code && (!/^97[89]/.test(code) || !isbn.safeParse(code).success))
+  if (code && !isbn.safeParse(code).success)
     throw Error("VIZ product has an invalid ISBN-13");
   const websites = p.children("ProductWebsite,productwebsite").toArray();
   const sourceUrl =

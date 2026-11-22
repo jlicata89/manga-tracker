@@ -274,7 +274,10 @@ function EditionPreference({
   refresh: () => void;
 }) {
   const [error, fail] = useState("");
+  const [saving, setSaving] = useState(false);
   async function save(format: string | null, edition: string | null) {
+    setSaving(true);
+    fail("");
     try {
       await api("series/" + series.id + "/preferences", "PUT", {
         format,
@@ -282,6 +285,7 @@ function EditionPreference({
       });
       refresh();
     } catch (e) {
+      setSaving(false);
       fail(String(e));
     }
   }
@@ -290,6 +294,7 @@ function EditionPreference({
       <label>
         Format for missing volumes
         <select
+          disabled={saving}
           value={series.preferred_format || ""}
           onChange={(e) =>
             save(e.target.value || null, series.preferred_edition ?? null)
@@ -303,6 +308,7 @@ function EditionPreference({
       <label>
         Edition for missing volumes
         <select
+          disabled={saving}
           value={series.preferred_edition || ""}
           onChange={(e) =>
             save(series.preferred_format ?? null, e.target.value || null)

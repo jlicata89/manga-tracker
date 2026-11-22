@@ -114,11 +114,16 @@ export function parseSevenSeas(html: string, archive = false) {
     if (!link || !new URL(link).pathname.startsWith("/books/"))
       throw Error("Unexpected Seven Seas product link");
     const title = clean(cells.eq(1).text()),
-      parsed = names(title),
+      name = title.replace(/\s*\[ebook\]$/i, ""),
+      parsed = names(name),
       date = isoDay.parse(clean(cells.eq(0).text()));
     if (/\((light novel|novel|audiobook)\)/i.test(title)) return;
     const code = clean(cells.eq(3).text()).replace(/[-\s]/g, "");
     const path = new URL(link).pathname;
+    const volumeSuffix =
+      name === title
+        ? /-vol-\d+(?:-\d+)?\/$/
+        : /-vol-\d+(?:-\d+)?(?:-ebook)?\/$/;
     out.push(
       candidate.parse({
         ...base,
@@ -132,9 +137,7 @@ export function parseSevenSeas(html: string, archive = false) {
         format: /\[ebook\]/i.test(title) ? "digital" : "print",
         edition: editionLabel(title),
         productId: path,
-        seriesId: parsed.number
-          ? path.replace(/-vol-\d+(?:-\d+)?\/$/, "/")
-          : path,
+        seriesId: parsed.number ? path.replace(volumeSuffix, "/") : path,
         status: archive ? "released" : "scheduled",
       }),
     );
@@ -229,7 +232,7 @@ export function createPublishers(cache: Cache): MetadataProvider[] {
       });
       return {
         id: s.id,
-        version: "2",
+        version: s.id === "seven-seas" ? "3" : "2",
         capabilities: new Set(["getCalendar"] as const),
         async getCalendar(range, cursor) {
           const archive = s.id === "seven-seas" && cursor === "archive";

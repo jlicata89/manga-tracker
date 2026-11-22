@@ -31,3 +31,28 @@ Current milestone: Phase 1 and the standalone Phase 2 calendar acceptance workfl
 ## GitHub pull-request handoff
 
 Verified GitHub CLI authentication, the default branch (`main`), and the open feature PR. The project now uses `gh` for PR creation and updates, verifies the pushed commit, and requires explicit owner approval before merging. The calendar branch passed its GitHub Actions push workflow at `5c89e8e`. The remaining step is owner review of [PR #1](https://github.com/jlicata89/manga-tracker/pull/1).
+
+## PR #1 independent review corrections
+
+Retrieved the review, inline comments, issue comments and thread state through paginated GitHub CLI REST and GraphQL requests. At reviewed head `1e3654d`, GitHub showed a single `COMMENTED` review recommending changes, six unresolved threads and no subsequent comments. All six defects reproduced on the prior implementation.
+
+|Severity|Original review location|Verified correction and regression|
+|---|---|---|
+|BLOCKER|packages/db/catalog.ts lines 123–124|A later, disjoint publication estimate replaces the contradicted date and records both precisions. PostgreSQL tests cover overlapping periods, disjoint month/year estimates and stale replay.|
+|IMPORTANT|apps/web/app/components.tsx lines 279–282|Both preference selectors share a save lock until fresh series data arrives. Playwright delays the PUT and subsequent GET, retries a failed save and checks the final combined payload.|
+|IMPORTANT|apps/web/app/page.tsx line 79|A logout response of 401 returns the open tab to sign-in. Playwright checks a retryable 503 followed by expiry.|
+|IMPORTANT|packages/db/catalog.ts lines 118–124|Preorder and announcement dates remain in claims when a publication has no date. PostgreSQL checks kind, status, claims and eventual publication-date assignment.|
+|IMPORTANT|packages/providers/index.ts line 5|The shared ISBN validator checks the book prefix and checksum. Unit, parser and authenticated API regressions cover invalid retail codes, both valid prefixes and a legacy barcode corrected on refresh.|
+|IMPORTANT|packages/providers/publishers.ts line 117|Seven Seas parser v3 groups numbered ebook titles with either observed volume slug form while preserving display title and product identity. Parser and worker/database tests cover grouping, existing release IDs, follows, manual tracking and subsequent volumes.|
+
+Independent implementation review identified two upgrade cases. Refresh now permits a valid ISBN to replace a previously accepted retail barcode. For a legacy ebook assigned to its own series, sync preserves the release and tracking, records the new grouping in claims and warns that the series needs reconciliation. A read-only inspection of the local catalog found zero visible manga in that legacy group and zero ISBNs outside the accepted prefixes. A second reviewer checked the resulting changes. This increment requires no schema or data migration.
+
+Verification used a separate Compose project, `manga-review-pr1`, with isolated storage, a synthetic release, and publisher jobs disabled. The first browser regression run also matched Next.js's route announcer. Scoping the alert assertions exposed the actual unlocked controls and failed expiry transition on the old build. Both new database cases and the two provider cases failed against the prior code as expected.
+
+- `npm run check` passed TypeScript, ESLint and Prettier. `npm test` passed 20/20.
+- `docker compose up -d --build --wait` built the production images and brought the isolated stack to healthy status.
+- `node --import tsx --test tests/database.integration.ts tests/calendar-api.integration.ts tests/job.integration.ts` passed 6/6 in the service image using PostgreSQL 17 and Redis.
+- `node node_modules/@playwright/test/cli.js test` passed 6/6 on installed Edge against the rebuilt stack.
+- `node tests/restart.integration.mjs mark`, `docker compose up -d --force-recreate --wait` and `node tests/restart.integration.mjs verify` confirmed ownership and follows survived container recreation and restored the fixture.
+
+Next step is the configured Copilot re-review of the pushed head and subsequent owner review.

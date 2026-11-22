@@ -2,7 +2,7 @@ import { z } from "zod";
 export const isoDay = z.iso.date();
 export const isbn = z
   .string()
-  .regex(/^\d{13}$/)
+  .regex(/^97[89]\d{10}$/, "Expected an ISBN-13 with a 978 or 979 prefix")
   .refine(
     (v) =>
       [...v].reduce((n, c, i) => n + Number(c) * (i % 2 ? 3 : 1), 0) % 10 === 0,

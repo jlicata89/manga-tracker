@@ -7,6 +7,9 @@ import {
 } from "../packages/providers/transport";
 test("edition claims validate calendar days and ISBN check digits", () => {
   assert.ok(isbn.safeParse("9780306406157").success);
+  assert.ok(isbn.safeParse("9798217000166").success);
+  assert.ok(!isbn.safeParse("4006381333931").success);
+  assert.ok(!isbn.safeParse("0000000000000").success);
   assert.ok(!isbn.safeParse("9780306406158").success);
   assert.ok(!isoDay.safeParse("2026-02-30").success);
 });
