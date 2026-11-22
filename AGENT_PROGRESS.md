@@ -27,3 +27,7 @@ Verification on November 22, 2026:
 - The VIZ Compose overlay passed config validation. No licensed delivery or Comic Vine credential was supplied for real upstream verification. The deployed Kodansha collector received HTTP 403; independent parsing of a previously captured public response produced 148 edition candidates. Those candidates were not loaded into the live catalog.
 
 Current milestone: Phase 1 and the standalone Phase 2 calendar acceptance workflow are verified. Source coverage exceptions above remain open. Phase 3 file automation is outside this session's requested scope. The next source-validation task is a permitted live Kodansha or licensed distributor delivery, followed by authenticated Comic Vine verification when a key is available. Deployment and test commands are in README.md. GitHub PR creation requires an authenticated PR client.
+
+## GitHub pull-request handoff
+
+Verified GitHub CLI authentication, the default branch (`main`), and the open feature PR. The project now uses `gh` for PR creation and updates, verifies the pushed commit, and requires explicit owner approval before merging. The calendar branch passed its GitHub Actions push workflow at `5c89e8e`. The remaining step is owner review of [PR #1](https://github.com/jlicata89/manga-tracker/pull/1).
