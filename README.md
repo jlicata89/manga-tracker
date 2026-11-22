@@ -20,6 +20,8 @@ The default web port is 3100 and is bound to loopback. If you change it, update 
 
 `PUBLISHER_SOURCES` is a comma-separated list of enabled collectors, defaulting to `seven-seas,kodansha`. An empty value disables publisher jobs for offline use. The worker schedules publisher checks daily. `JOB_INTERVAL_MS` controls the database health job. `LOG_LEVEL` controls API logging. `DATABASE_URL` and `REDIS_URL` override internal connections. Set an authorized `COMICVINE_API_KEY` to enable optional supplemental series search. A saved link is independent of publication dates and edition ownership. See [Comic Vine configuration](docs/comicvine.md). CBZ paths are reserved for Phase 3.
 
+Worker health checks run independently of publisher syncs. The job history retains the latest 100 completed or failed health checks. A publisher job waiting for a retry deadline shows its delayed state and resumes automatically. If a sync reports an ambiguous product identifier, its existing releases and tracking remain available for reconciliation.
+
 ## Development and verification
 The npm workspace uses Next.js, React, strict TypeScript, Fastify, SQL migrations with node-postgres, BullMQ and Playwright.
 
@@ -37,7 +39,7 @@ npm ci
 npm run check
 npm test
 npm run build
-docker compose exec -T api node --import tsx --test tests/database.integration.ts tests/calendar-api.integration.ts tests/job.integration.ts
+docker compose exec -T api node --import tsx --test tests/database.integration.ts tests/calendar-api.integration.ts tests/job.integration.ts tests/worker-health.integration.ts
 ```
 
 Run the browser test against a development instance containing at least one dated release. It temporarily follows a series and marks an edition owned, then restores the prior tracking choices. Install Chromium with `npx playwright install chromium`, then run `node --env-file=.env node_modules/@playwright/test/cli.js test`. Set `BROWSER_CHANNEL=msedge` to use installed Edge. CI disables live collectors and uses `docker compose exec -T api npm run seed` to add a clearly labeled synthetic release to its isolated database. The normal deployment never loads fixtures.

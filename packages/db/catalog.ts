@@ -20,6 +20,61 @@ async function saveClaims(
     [releaseId, source, claimUrl, fetchedAt, version, JSON.stringify(claims)],
   );
 }
+export class AmbiguousProductError extends Error {
+  readonly statusCode = 409;
+}
+
+async function createEdition(
+  c: PoolClient,
+  source: string,
+  r: ReleaseCandidate,
+) {
+  await c.query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))", [
+    JSON.stringify([source, r.seriesId]),
+  ]);
+  let series = (
+    await c.query<{ id: string; publisher_id: string }>(
+      "SELECT id,publisher_id FROM publication_series WHERE source=$1 AND source_id=$2",
+      [source, r.seriesId],
+    )
+  ).rows[0];
+  const publisher = (
+    await c.query(
+      "INSERT INTO publishers(name) VALUES($1) ON CONFLICT(name) DO UPDATE SET name=excluded.name RETURNING id",
+      [r.publisher],
+    )
+  ).rows[0];
+  if (!series) {
+    const work = (
+      await c.query("INSERT INTO works(title) VALUES($1) RETURNING id", [
+        r.series,
+      ])
+    ).rows[0];
+    series = (
+      await c.query(
+        "INSERT INTO publication_series(work_id,publisher_id,title,language,market,source,source_id) VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING id,publisher_id",
+        [
+          work.id,
+          publisher.id,
+          r.series,
+          r.language,
+          r.market,
+          source,
+          r.seriesId,
+        ],
+      )
+    ).rows[0];
+  } else if (series.publisher_id !== publisher.id) {
+    throw Error("Publisher identity conflict");
+  }
+  return (
+    await c.query<{ id: string }>(
+      "INSERT INTO editions(series_id,format,label) VALUES($1,$2,$3) ON CONFLICT(series_id,format,label) DO UPDATE SET label=excluded.label RETURNING id",
+      [series.id, r.format, r.edition],
+    )
+  ).rows[0].id;
+}
+
 export async function ingest(
   source: string,
   version: string,
@@ -30,89 +85,57 @@ export async function ingest(
 ) {
   const r = candidate.parse(input);
   return transaction(async (c) => {
+    // Product identity is independent of a provider's mutable series and edition labels.
     await c.query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))", [
-      JSON.stringify([source, r.seriesId]),
+      JSON.stringify([source, r.productId, r.format]),
     ]);
-    let series: { id: string; publisher_id: string } | undefined;
-    if (
-      source === "seven-seas" &&
-      r.format === "digital" &&
-      r.number &&
-      r.seriesId !== r.productId &&
-      /\[ebook\]$/i.test(r.title)
-    ) {
-      // The earlier parser stored each numbered ebook under its product path.
-      // Reuse that release until its series-level follows and links can be reconciled.
-      series = (
-        await c.query(
-          `SELECT s.id,s.publisher_id FROM publication_series s
-           JOIN editions e ON e.series_id=s.id
-           JOIN releases b ON b.edition_id=e.id
-           WHERE s.source=$1 AND s.source_id=$2 AND e.format='digital' AND e.label=$3
-             AND b.source=$1 AND b.source_id=$2`,
-          [source, r.productId, r.edition],
-        )
-      ).rows[0];
-      if (series)
-        warnings?.add(
-          "Review legacy Seven Seas ebook series for " + r.productId,
-        );
-    }
-    series ??= (
-      await c.query(
-        "SELECT id,publisher_id FROM publication_series WHERE source=$1 AND source_id=$2",
-        [source, r.seriesId],
-      )
-    ).rows[0];
-    const publisher = (
-      await c.query(
-        "INSERT INTO publishers(name) VALUES($1) ON CONFLICT(name) DO UPDATE SET name=excluded.name RETURNING id",
-        [r.publisher],
-      )
-    ).rows[0];
-    if (!series) {
-      const work = (
-        await c.query("INSERT INTO works(title) VALUES($1) RETURNING id", [
-          r.series,
-        ])
-      ).rows[0];
-      series = (
-        await c.query<{ id: string; publisher_id: string }>(
-          "INSERT INTO publication_series(work_id,publisher_id,title,language,market,source,source_id) VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING id,publisher_id",
-          [
-            work.id,
-            publisher.id,
-            r.series,
-            r.language,
-            r.market,
-            source,
-            r.seriesId,
-          ],
-        )
-      ).rows[0];
-    } else if (series.publisher_id !== publisher.id) {
-      throw Error("Publisher identity conflict");
-    }
-    const edition = (
-      await c.query(
-        "INSERT INTO editions(series_id,format,label) VALUES($1,$2,$3) ON CONFLICT(series_id,format,label) DO UPDATE SET label=excluded.label RETURNING id",
-        [series.id, r.format, r.edition],
-      )
-    ).rows[0];
-    const prev = (
-      await c.query(
-        `SELECT *, last_seen < $6 AND NOT (
-           publication_period(release_date,precision) && publication_period($4,$5)
+    const matches = await c.query(
+      `SELECT b.*, e.label AS edition_label, s.source_id AS series_key, p.name AS publisher,
+         b.last_seen < $6 AND NOT (
+           publication_period(b.release_date,b.precision) && publication_period($4,$5)
          ) AS newer_disjoint_period
-         FROM releases WHERE edition_id=$1 AND source=$2 AND source_id=$3 FOR UPDATE`,
-        [edition.id, source, r.productId, r.date, r.precision, fetchedAt],
-      )
-    ).rows[0];
+       FROM releases b JOIN editions e ON e.id=b.edition_id
+       JOIN publication_series s ON s.id=e.series_id JOIN publishers p ON p.id=s.publisher_id
+       WHERE b.source=$1 AND b.source_id=$2 AND e.format=$3 LIMIT 2 FOR UPDATE OF b`,
+      [source, r.productId, r.format, r.date, r.precision, fetchedAt],
+    );
+    if (matches.rows.length > 1) {
+      throw new AmbiguousProductError(
+        `Reconcile duplicate ${source} product ${r.productId} (${r.format})`,
+      );
+    }
+    const prev = matches.rows[0];
     if (prev && new Date(fetchedAt) < new Date(prev.last_seen))
       return prev.id as string;
     const previousIsbn = prev?.isbn13 ? isbn.safeParse(prev.isbn13).data : null;
     if (prev) {
+      const legacyEbook =
+        source === "seven-seas" &&
+        r.format === "digital" &&
+        r.number &&
+        /\[ebook\]$/i.test(r.title) &&
+        prev.series_key === r.productId &&
+        r.seriesId !== r.productId;
+      if (legacyEbook)
+        warnings?.add(
+          "Review legacy Seven Seas ebook series for " + r.productId,
+        );
       const conflicts = [
+        {
+          field: "edition",
+          canonical: prev.edition_label,
+          observed: r.edition,
+        },
+        {
+          field: "seriesId",
+          canonical: prev.series_key,
+          observed: legacyEbook ? null : r.seriesId,
+        },
+        {
+          field: "publisher",
+          canonical: prev.publisher,
+          observed: r.publisher,
+        },
         { field: "isbn", canonical: previousIsbn, observed: r.isbn },
         { field: "number", canonical: prev.number_label, observed: r.number },
       ].filter(
@@ -120,6 +143,7 @@ export async function ingest(
           item.canonical && item.observed && item.canonical !== item.observed,
       );
       if (conflicts.length) {
+        warnings?.add("Review identity conflicts for " + r.productId);
         for (const item of conflicts)
           await c.query(
             "INSERT INTO release_identity_conflicts(release_id,field,canonical_value,observed_value,source_url,observed_at) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(release_id,field,canonical_value,observed_value,source_url) DO UPDATE SET observed_at=greatest(release_identity_conflicts.observed_at,excluded.observed_at)",
@@ -154,8 +178,10 @@ export async function ingest(
           (ranks[r.precision] >= ranks[prev.precision as keyof typeof ranks] ||
             (publication && prev.newer_disjoint_period))));
     const date = useDate ? r.date : (prev?.release_date ?? null);
+    const promoteUndated =
+      publication && !wasPublication && !prev?.release_date;
     const values = [
-      edition.id,
+      prev?.edition_id ?? (await createEdition(c, source, r)),
       source,
       r.productId,
       r.title,
@@ -163,7 +189,7 @@ export async function ingest(
       previousIsbn ?? r.isbn,
       date,
       useDate ? r.precision : prev?.precision,
-      useDate ? r.dateKind : (prev?.date_kind ?? r.dateKind),
+      useDate || promoteUndated ? r.dateKind : (prev?.date_kind ?? r.dateKind),
       downgradeKind ? prev.status : r.status,
       r.sourceUrl,
       r.coverUrl,

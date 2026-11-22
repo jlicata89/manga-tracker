@@ -20,6 +20,13 @@ type Settings = {
   sleep?: (ms: number) => Promise<void>;
 };
 const agent = "MangaTracker/0.1 (self-hosted English manga release calendar)";
+export class PublisherCooldown extends Error {
+  constructor(readonly retryAt: number) {
+    super(
+      "Publisher requested backoff until " + new Date(retryAt).toISOString(),
+    );
+  }
+}
 export class ProviderTransport {
   private next = 0;
   private failures = 0;
@@ -65,15 +72,11 @@ export class ProviderTransport {
     const old = await cache.get(url);
     if (old && Date.now() - old.fetchedAt < (this.settings.ttl ?? 86400000))
       return { data: parse(old.body), fetchedAt: old.fetchedAt };
-    if (cache.retryAt)
-      this.next = Math.max(
-        this.next,
-        await cache.retryAt(this.settings.origin),
-      );
-    if (this.failures >= 3 && this.next > Date.now())
-      throw Error("Source cooling down");
+    const retryAt = (await cache.retryAt?.(this.settings.origin)) ?? 0;
+    this.next = Math.max(this.next, retryAt);
     const ms = Math.max(0, this.next - Date.now());
-    if (ms > 30000) throw Error("Publisher requested backoff");
+    if (retryAt > Date.now() || (this.failures >= 3 && ms > 0) || ms > 30000)
+      throw new PublisherCooldown(this.next);
     if (ms)
       await (
         this.settings.sleep ?? ((n) => new Promise((r) => setTimeout(r, n)))

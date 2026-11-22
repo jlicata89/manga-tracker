@@ -98,6 +98,189 @@ test("migrations, concurrent synchronization, edition separation, claims and man
       pool.query("INSERT INTO manual_tracking VALUES($1,'made-up')", [digital]),
     );
     await t.test(
+      "edition changes preserve the tracked product and its evidence",
+      async () => {
+        const revised = { ...r, edition: "Deluxe edition" };
+        const observed = "2026-10-04T00:00:00Z";
+        const id = await ingest("test", "2", revised, observed);
+        assert.equal(id, ids[0]);
+        assert.deepEqual(
+          (
+            await pool.query(
+              `SELECT e.label,m.status FROM releases b JOIN editions e ON e.id=b.edition_id
+           JOIN manual_tracking m ON m.release_id=b.id WHERE b.id=$1`,
+              [id],
+            )
+          ).rows,
+          [{ label: r.edition, status: "owned" }],
+        );
+        assert.deepEqual(
+          (
+            await pool.query(
+              `SELECT c.canonical_value,c.observed_value,m.value FROM release_identity_conflicts c
+           JOIN metadata_claims m ON m.release_id=c.release_id AND m.field=c.field AND m.fetched_at=c.observed_at
+           WHERE c.release_id=$1 AND c.field='edition'`,
+              [id],
+            )
+          ).rows,
+          [
+            {
+              canonical_value: r.edition,
+              observed_value: revised.edition,
+              value: revised.edition,
+            },
+          ],
+        );
+        assert.equal(
+          (
+            await pool.query(
+              "SELECT 1 FROM release_date_changes WHERE release_id=$1",
+              [id],
+            )
+          ).rowCount,
+          1,
+        );
+        assert.notEqual(
+          await ingest("other-source", "2", revised, observed),
+          id,
+        );
+        assert.equal(
+          await ingest(
+            "test",
+            "2",
+            { ...revised, format: "digital" },
+            observed,
+          ),
+          digital,
+        );
+      },
+    );
+    await t.test(
+      "concurrent observations with different series keys preserve one product per format",
+      async () => {
+        const productId = "concurrent-product";
+        const timestamp = "2026-10-04T00:00:00Z";
+        const captured = await Promise.all(
+          ["collection-a", "collection-b"].map((seriesId) =>
+            ingest("test", "2", { ...r, productId, seriesId }, timestamp),
+          ),
+        );
+        assert.equal(captured[0], captured[1]);
+        assert.equal(
+          (
+            await pool.query(
+              "SELECT id FROM releases WHERE source='test' AND source_id=$1",
+              [productId],
+            )
+          ).rowCount,
+          1,
+        );
+        assert.equal(
+          (
+            await pool.query(
+              "SELECT 1 FROM release_identity_conflicts WHERE release_id=$1 AND field='seriesId' AND canonical_value<>observed_value",
+              [captured[0]],
+            )
+          ).rowCount,
+          1,
+        );
+      },
+    );
+    await t.test(
+      "a pre-existing duplicate product is left intact for reconciliation",
+      async () => {
+        const input = { ...r, productId: "already-ambiguous" };
+        const id = await ingest("test", "1", input, "2026-10-01T00:00:00Z");
+        // A previous release could use a second edition label for the same product.
+        await pool.query(
+          `WITH legacy_edition AS (
+           INSERT INTO editions(series_id,format,label)
+           SELECT e.series_id,e.format,'Legacy label' FROM editions e JOIN releases b ON b.edition_id=e.id WHERE b.id=$1
+           RETURNING id
+         )
+         INSERT INTO releases(edition_id,source,source_id,title,date_kind,status)
+         SELECT e.id,b.source,b.source_id,b.title,b.date_kind,b.status FROM legacy_edition e,releases b WHERE b.id=$1`,
+          [id],
+        );
+        await assert.rejects(
+          ingest(
+            "test",
+            "2",
+            { ...input, title: "Changed" },
+            "2099-10-02T00:00:00Z",
+          ),
+        );
+        assert.deepEqual(
+          (
+            await pool.query(
+              "SELECT title FROM releases WHERE source='test' AND source_id=$1",
+              [input.productId],
+            )
+          ).rows,
+          [{ title: r.title }, { title: r.title }],
+        );
+      },
+    );
+    await t.test(
+      "an undated publication supersedes an undated announcement before a dated preorder arrives",
+      async () => {
+        const base = {
+          ...r,
+          productId: "promote-undated",
+          date: null,
+          precision: null,
+        };
+        const id = await ingest(
+          "test",
+          "1",
+          { ...base, dateKind: "announcement", status: "announced" },
+          "2026-10-01T00:00:00Z",
+        );
+        await ingest(
+          "test",
+          "1",
+          { ...base, dateKind: "publication", status: "released" },
+          "2026-10-02T00:00:00Z",
+        );
+        await ingest(
+          "test",
+          "1",
+          {
+            ...r,
+            productId: base.productId,
+            dateKind: "preorder",
+            status: "announced",
+          },
+          "2026-10-03T00:00:00Z",
+        );
+        assert.deepEqual(
+          (
+            await pool.query(
+              "SELECT date_kind,status,release_date,precision FROM releases WHERE id=$1",
+              [id],
+            )
+          ).rows,
+          [
+            {
+              date_kind: "publication",
+              status: "released",
+              release_date: null,
+              precision: null,
+            },
+          ],
+        );
+        assert.deepEqual(
+          (
+            await pool.query(
+              "SELECT value FROM metadata_claims WHERE release_id=$1 AND field='dateKind' ORDER BY fetched_at",
+              [id],
+            )
+          ).rows.map((row) => row.value),
+          ["announcement", "publication", "preorder"],
+        );
+      },
+    );
+    await t.test(
       "resyncing a legacy Seven Seas ebook retains its identity and reports the series for review",
       async () => {
         const { sync } = await import("../apps/worker/sync");

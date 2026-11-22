@@ -1,6 +1,6 @@
 import type { Job } from "bullmq";
 import { providerCache } from "../../packages/db/provider-cache";
-import { ingest } from "../../packages/db/catalog";
+import { AmbiguousProductError, ingest } from "../../packages/db/catalog";
 import type { MetadataProvider } from "../../packages/providers";
 import { createPublishers } from "../../packages/providers/publishers";
 const providers = createPublishers(providerCache);
@@ -20,14 +20,19 @@ export async function sync(
     );
     for (const message of result.warnings) warnings.add(message);
     for (const row of result.data) {
-      await ingest(
-        p.id,
-        p.version,
-        row,
-        result.fetchedAt,
-        result.sourceUrl,
-        warnings,
-      );
+      try {
+        await ingest(
+          p.id,
+          p.version,
+          row,
+          result.fetchedAt,
+          result.sourceUrl,
+          warnings,
+        );
+      } catch (error) {
+        if (!(error instanceof AmbiguousProductError)) throw error;
+        warnings.add(error.message);
+      }
       n++;
       if (n % 25 === 0) await job.updateProgress({ checked: n });
     }

@@ -56,3 +56,21 @@ Verification used a separate Compose project, `manga-review-pr1`, with isolated 
 - `node tests/restart.integration.mjs mark`, `docker compose up -d --force-recreate --wait` and `node tests/restart.integration.mjs verify` confirmed ownership and follows survived container recreation and restored the fixture.
 
 Next step is the configured Copilot re-review of the pushed head and subsequent owner review.
+
+## PR #1 second Copilot review
+
+GitHub CLI returned two `COMMENTED` reviews. The second review, on `f5248d6`, listed the previous six findings as resolved. It reported two new inline findings and three additional findings in the review body. The two new threads each contained one comment. A second read before push found no further reviews, replies or PR conversation comments.
+
+|Disposition|Reviewed location|Correction and regression|
+|---|---|---|
+|BLOCKER|packages/db/catalog.ts:107|Resolve the provider/product/format under a transaction lock before creating an edition. Record changed edition and series claims against the same release. Database tests exercise changed labels, racing series keys, tracking, history, distinct formats/sources and pre-existing duplicates.|
+|IMPORTANT|packages/db/catalog.ts:166|An undated publication can supersede an undated announcement. A later dated preorder remains evidence and preserves the canonical publication status. The PostgreSQL test checks the entire sequence and all three kinds in claim history.|
+|IMPORTANT|apps/worker/health.ts:5|The existing probe now reads results produced by a dedicated health consumer. An integration test holds a publisher job active past three health intervals, then invokes the production probe.|
+|IMPORTANT|apps/worker/process.ts:11|The health consumer trims terminal health history to the latest 100 records. A regression seeds old successes, failures, a running check and a publisher result, then verifies which records survive.|
+|IMPORTANT|packages/providers/transport.ts:76|The transport exposes the retry deadline and the worker delays the same BullMQ job without consuming an attempt for a cooldown check. Tests cover a persisted ten-minute deadline and actual queue recovery on the last available attempt with a short test deadline.|
+
+All four new catalog regression cases failed against the previous image. Independent implementation review confirmed the locking, source/format separation, date-kind rules, installed BullMQ delay behavior, queue migration and retention scope. Migration `008_release_product_lookup.sql` adds a lookup index. Existing ambiguous releases remain intact for reconciliation and a publisher sync skips the ambiguous product with a warning. A read-only query of the local catalog found zero duplicate provider/product/format groups. Restoring an older worker requires stopping the new worker before recreating the old scheduler.
+
+Verification ran on the isolated `manga-review-pr1` Compose project with publisher jobs disabled. `npm run check`, `npm test` (20/20) and the production image build with `docker compose up -d --build --wait` passed. `node --import tsx --test tests/database.integration.ts tests/calendar-api.integration.ts tests/job.integration.ts tests/worker-health.integration.ts` passed 12/12 with PostgreSQL and Redis. The new integration suite is included in CI. `node node_modules/@playwright/test/cli.js test` passed 6/6 in Edge against the seeded stack.
+
+The restart check (`node tests/restart.integration.mjs mark`, `docker compose up -d --force-recreate --wait`, then `node tests/restart.integration.mjs verify`) confirmed that follow and ownership choices survived and restored the fixture. The next external step is automatic Copilot re-review on PR #1.

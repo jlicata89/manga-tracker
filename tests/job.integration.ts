@@ -7,6 +7,7 @@ import { Queue, QueueEvents, Worker } from "bullmq";
 import pg from "pg";
 import { redisConnection } from "../packages/config";
 import type { MetadataProvider, ReleaseCandidate } from "../packages/providers";
+import { ProviderTransport } from "../packages/providers/transport";
 
 test(
   "a replacement worker retries the same sync job, retains tracking and records the final outcome",
@@ -155,7 +156,35 @@ test(
       attempts: 1,
       detail: "Fixture source unavailable",
     });
-    const second = workerFor(recovered, denied);
+    const { providerCache } = await import("../packages/db/provider-cache");
+    const origin = "https://cooldown.example.test";
+    const requestTimes: number[] = [];
+    const throttled: MetadataProvider = {
+      ...recovered,
+      id: "fixture-cooldown",
+      async getCalendar(range) {
+        // Construct a fresh transport on every activation. Only persisted
+        // provider state can carry Retry-After across these calls.
+        const transport = new ProviderTransport({
+          origin,
+          cache: providerCache,
+          delay: 0,
+          fetcher: async (url) => {
+            if (String(url).endsWith("/robots.txt")) return new Response("");
+            requestTimes.push(Date.now());
+            return requestTimes.length === 1
+              ? new Response("", {
+                  status: 429,
+                  headers: { "Retry-After": "3" },
+                })
+              : new Response("OK");
+          },
+        });
+        await transport.read(origin + "/calendar", String);
+        return recovered.getCalendar!(range);
+      },
+    };
+    const second = workerFor(recovered, denied, throttled);
     const finished = job.waitUntilFinished(events, 10000);
     const secondRun = second.run();
     try {
@@ -181,6 +210,31 @@ test(
         attempts: 1,
         detail: "Publisher HTTP 403",
       });
+      await t.test(
+        "a persisted publisher cooldown defers the same job without consuming a retry",
+        async () => {
+          const delayed = once(events, "delayed", {
+            signal: AbortSignal.timeout(10000),
+          });
+          const limited = await queue.add(throttled.id, {}, { attempts: 2 });
+          const [event] = await delayed;
+          assert.equal(event.jobId, limited.id);
+          const retryAt = await providerCache.retryAt!(origin);
+          assert.equal(requestTimes.length, 1);
+          assert.equal((await queue.getJob(limited.id!))?.attemptsMade, 1);
+          assert.deepEqual(await history(limited.id), {
+            state: "delayed",
+            attempts: 1,
+            detail:
+              "Publisher requested backoff until " +
+              new Date(retryAt).toISOString(),
+          });
+          await limited.waitUntilFinished(events, 10000);
+          assert.equal(requestTimes.length, 2);
+          assert.ok(requestTimes[1] >= retryAt);
+          assert.equal((await history(limited.id)).attempts, 2);
+        },
+      );
       const health = await queue.add("catalog-health", {});
       await health.waitUntilFinished(events, 10000);
       assert.equal((await history(health.id)).state, "completed");

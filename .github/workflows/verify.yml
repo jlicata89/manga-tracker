@@ -15,7 +15,7 @@ jobs:
       - run: npm ci
       - run: npm run check && npm test
       - run: docker compose up -d --build --wait
-      - run: docker compose exec -T api node --import tsx --test tests/database.integration.ts tests/calendar-api.integration.ts tests/job.integration.ts
+      - run: docker compose exec -T api node --import tsx --test tests/database.integration.ts tests/calendar-api.integration.ts tests/job.integration.ts tests/worker-health.integration.ts
       - run: docker compose exec -T api npm run seed
       - run: npx playwright install --with-deps chromium
       - run: npx playwright test

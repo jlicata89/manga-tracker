@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { isbn, isoDay } from "../packages/providers";
 import {
+  PublisherCooldown,
   ProviderTransport,
   type Cached,
 } from "../packages/providers/transport";
@@ -108,7 +109,8 @@ test("publisher Retry-After survives a fresh transport", async () => {
   );
   await assert.rejects(
     new ProviderTransport(config).read("https://example.test/books", String),
-    /backoff/,
+    (error: unknown) =>
+      error instanceof PublisherCooldown && error.retryAt === retryAt,
   );
   assert.equal(hits, 2);
 });
