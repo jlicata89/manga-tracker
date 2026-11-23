@@ -75,6 +75,23 @@ test("VIZ feed excludes other publishers, countries, languages, and novel subjec
   assert.equal(result.data.length, 0);
   assert.equal(result.skipped, 4);
 });
+test("VIZ subject classification reads ONIX 2.1 reference and short code tags", () => {
+  const main = "<BASICMainSubject>YAF010010</BASICMainSubject>";
+  const subjects = [
+    "<b064>YAF010010</b064>",
+    "<MainSubject><MainSubjectSchemeIdentifier>10</MainSubjectSchemeIdentifier><SubjectCode>YAF010010</SubjectCode></MainSubject>",
+    "<mainsubject><b191>10</b191><b069>YAF010010</b069></mainsubject>",
+    "<mainsubject><b191>10</b191><b192>YAF010010</b192></mainsubject>",
+  ];
+  const result = parseVizOnix(
+    feed(...subjects.map((subject, i) => book(i + 1).replace(main, subject))),
+  );
+  assert.deepEqual(
+    result.data.map((r) => r.productId),
+    ["book-1", "book-2", "book-3"],
+  );
+  assert.equal(result.skipped, 1);
+});
 test("ONIX rejects malformed XML, unsupported sizes, ambiguous identities and external entities", () => {
   const row = book(1);
   assert.throws(() => parseVizOnix(feed(row, row)), /Duplicate/);

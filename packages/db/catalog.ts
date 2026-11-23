@@ -184,6 +184,9 @@ export async function ingest(
               ranks[prev.precision as keyof typeof ranks] ||
               (publication && prev.newer_disjoint_period)))));
     const date = useIncomingEvent ? r.date : (prev?.release_date ?? null);
+    const precision = useIncomingEvent
+      ? r.precision
+      : (prev?.precision ?? null);
     const values = [
       prev?.edition_id ?? (await createEdition(c, source, r)),
       source,
@@ -192,7 +195,7 @@ export async function ingest(
       r.number,
       previousIsbn ?? r.isbn,
       date,
-      useIncomingEvent ? r.precision : prev?.precision,
+      precision,
       useIncomingEvent ? r.dateKind : (prev?.date_kind ?? r.dateKind),
       downgradeKind ? prev.status : r.status,
       r.sourceUrl,
@@ -209,12 +212,7 @@ export async function ingest(
         values,
       )
     ).rows[0];
-    if (
-      prev?.release_date &&
-      useIncomingEvent &&
-      date &&
-      (date !== prev.release_date || prev.precision !== r.precision)
-    )
+    if (prev && (date !== prev.release_date || precision !== prev.precision))
       await c.query(
         "INSERT INTO release_date_changes(release_id,previous_date,new_date,observed_at,previous_precision,new_precision) VALUES($1,$2,$3,$4,$5,$6)",
         [
@@ -223,7 +221,7 @@ export async function ingest(
           date,
           fetchedAt,
           prev.precision,
-          r.precision,
+          precision,
         ],
       );
     await saveClaims(c, release.id, r, source, version, fetchedAt, claimUrl);

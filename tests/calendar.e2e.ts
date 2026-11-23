@@ -1,5 +1,50 @@
-import { test, expect } from "@playwright/test";
+import { test, expect, type APIResponse } from "@playwright/test";
 const root = process.env.APP_URL || "http://localhost:3100";
+
+type Restore = () => Promise<Pick<APIResponse, "ok" | "status">>;
+async function restoreCatalogState(
+  restoreOwnership: Restore,
+  restoreFollow: Restore,
+) {
+  const results = await Promise.allSettled([
+    restoreOwnership(),
+    restoreFollow(),
+  ]);
+  const labels = ["Restore manual ownership", "Restore series follow"];
+  return results.flatMap((result, index) => {
+    if (result.status === "rejected")
+      return [labels[index] + ": " + String(result.reason)];
+    return result.value.ok()
+      ? []
+      : [labels[index] + ": HTTP " + result.value.status()];
+  });
+}
+
+test("catalog cleanup reports failed restorations and attempts both requests", async () => {
+  const errors = await restoreCatalogState(
+    async () => ({ ok: () => false, status: () => 401 }),
+    async () => ({ ok: () => false, status: () => 503 }),
+  );
+  expect(errors).toEqual([
+    "Restore manual ownership: HTTP 401",
+    "Restore series follow: HTTP 503",
+  ]);
+
+  let followed = false;
+  const interrupted = await restoreCatalogState(
+    async () => {
+      throw Error("connection closed");
+    },
+    async () => {
+      followed = true;
+      return { ok: () => true, status: () => 200 };
+    },
+  );
+  expect(followed).toBe(true);
+  expect(interrupted).toEqual([
+    "Restore manual ownership: Error: connection closed",
+  ]);
+});
 test("browse a calendar edition, follow the series, and preserve manual ownership", async ({
   page,
   request,
@@ -79,13 +124,20 @@ test("browse a calendar edition, follow the series, and preserve manual ownershi
     );
     expect(csrf.status()).toBe(403);
   } finally {
-    await page.request.put(root + "/api/v1/releases/" + book.id + "/tracking", {
-      headers,
-      data: { status: book.tracking },
-    });
-    await page.request.post(root + "/api/v1/series/follow", {
-      headers,
-      data: { seriesId: book.series_id, follow: book.followed },
-    });
+    const failures = await restoreCatalogState(
+      () =>
+        page.request.put(root + "/api/v1/releases/" + book.id + "/tracking", {
+          headers,
+          data: { status: book.tracking },
+        }),
+      () =>
+        page.request.post(root + "/api/v1/series/follow", {
+          headers,
+          data: { seriesId: book.series_id, follow: book.followed },
+        }),
+    );
+    expect
+      .soft(failures, "Restore tracking after the calendar test")
+      .toEqual([]);
   }
 });

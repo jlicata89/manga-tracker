@@ -99,6 +99,13 @@ test("authenticated catalog API preserves manual editions and filters confirmed 
             detail.responses["200"].content["application/json"].schema
               .properties.claims.items.properties.field,
           );
+          const changeFields =
+            detail.responses["200"].content["application/json"].schema
+              .properties.changes.items.properties;
+          for (const field of ["previous_date", "new_date"]) {
+            assert.equal(changeFields[field].format, "date");
+            assert.equal(changeFields[field].nullable, true);
+          }
           assert.equal(
             detail.responses["404"].content["application/json"].schema
               .properties.error.type,
@@ -345,6 +352,62 @@ test("authenticated catalog API preserves manual editions and filters confirmed 
         headers,
       });
       assert.equal(blocked.statusCode, 409);
+      await t.test(
+        "date history and changed activity include both ends of an undated publication period",
+        async () => {
+          const preorder = {
+            ...base,
+            productId: "pending-date",
+            title: "Pending date example",
+            dateKind: "preorder",
+            status: "announced",
+          };
+          const undated = {
+            ...preorder,
+            dateKind: "publication",
+            status: "scheduled",
+            date: null,
+            precision: null,
+          };
+          const dated = { ...undated, date: "2032-02-01", precision: "month" };
+          const { id } = await req("releases/manual", "POST", preorder);
+          const detailPath = "releases/" + id;
+          const activityPath =
+            "releases?activity=changed&query=Pending%20date%20example";
+          assert.deepEqual((await req(detailPath)).changes, []);
+          assert.deepEqual((await req(activityPath)).items, []);
+
+          await req("releases/manual", "POST", undated);
+          await req("releases/manual", "POST", undated);
+          const cleared = await req(detailPath);
+          assert.equal(cleared.changes.length, 1);
+          assert.partialDeepStrictEqual(cleared.changes[0], {
+            previous_date: preorder.date,
+            previous_precision: "day",
+            new_date: null,
+            new_precision: null,
+          });
+          const changed = await req(activityPath);
+          assert.equal(changed.items.length, 1);
+          assert.partialDeepStrictEqual(changed.items[0], {
+            id,
+            date_changed: true,
+            release_date: null,
+          });
+
+          await req("releases/manual", "POST", dated);
+          await req("releases/manual", "POST", dated);
+          const assigned = await req(detailPath);
+          assert.equal(assigned.changes.length, 2);
+          assert.partialDeepStrictEqual(assigned.changes[0], {
+            previous_date: null,
+            previous_precision: null,
+            new_date: dated.date,
+            new_precision: dated.precision,
+          });
+          assert.deepEqual(assigned.changes[1], cleared.changes[0]);
+        },
+      );
     } finally {
       await app.close();
     }

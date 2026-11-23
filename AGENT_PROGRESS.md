@@ -91,3 +91,19 @@ All four regressions failed on the previous service image. Independent implement
 Verification used a separate Compose project with publisher jobs disabled. `npm run check` passed TypeScript, ESLint and Prettier. `npm test` passed 20/20. The production images built with `docker compose up -d --build --wait`. The PostgreSQL/API/BullMQ suites passed 17/17 with `node --import tsx --test tests/database.integration.ts tests/calendar-api.integration.ts tests/job.integration.ts tests/worker-health.integration.ts`.
 
 Against the seeded final build, `node node_modules/@playwright/test/cli.js test` passed 6/6 in Edge. The restart test marked an edition owned and followed, recreated all containers with `docker compose up -d --force-recreate --wait`, verified persistence and restored the fixture. The next external step is the configured automatic re-review on PR #1.
+
+## PR #1 fourth Copilot review
+
+Authenticated GitHub CLI reads of all four review bodies, inline comments, replies and thread states found three open findings on `714f4e6` and nine resolved threads from earlier reviews. The fourth review's summary highlighted the date-history defect. A second read before commit confirmed the review bodies, comments and thread states matched the first read. The PR conversation had no additional comments.
+
+| Disposition | Reviewed location | Correction and regression |
+|---|---|---|
+| IMPORTANT | [packages/db/catalog.ts, lines 213–215](https://github.com/jlicata89/manga-tracker/pull/1#discussion_r4666327543) | Compare the canonical date and precision before and after ingestion, including null. The API regression verifies clearing and assigning a date, changed activity while undated, an empty initial history, duplicate observations and both nullable dates in OpenAPI. |
+| FALSE POSITIVE | [packages/providers/additional/viz-onix.ts, line 141](https://github.com/jlicata89/manga-tracker/pull/1#discussion_r4666327603) | The parser already reads the reference and short tags specified for the classification code inside MainSubject. Fixtures exercise both forms and the proposed b192 tag. See [EDItEUR ONIX 2.1.4, PR.13.7](https://home.bic-media.com/onix_info/2-1-4/ONIX_for_Books_Format_Specification_2.1.4.html). |
+| IMPORTANT | [tests/calendar.e2e.ts, lines 82–89](https://github.com/jlicata89/manga-tracker/pull/1#discussion_r4666327683) | Calendar teardown attempts both restorations and reports each failed HTTP status or transport error alongside any earlier test failure. Playwright covers two simultaneous HTTP failures and a rejected ownership request with successful follow restoration. |
+
+The date-history and OpenAPI assertions both failed against the previous service image. Migration `010_nullable_date_history.sql` permits a null destination date in history. Existing rows retain their values. Transitions omitted before upgrade cannot be reconstructed reliably from the available claims. An independent read-only implementation review traced the storage, API, UI and teardown paths and confirmed all three dispositions.
+
+Verification used the isolated `manga-review-pr1` Compose project with publisher jobs disabled. `npm run check` passed TypeScript, ESLint and Prettier. `npm test` passed 21/21. `docker compose up -d --build --wait` built the production images and all services reached readiness. `node --import tsx --test tests/database.integration.ts tests/calendar-api.integration.ts tests/job.integration.ts tests/worker-health.integration.ts` passed 18/18. After `npm run seed`, `node node_modules/@playwright/test/cli.js test` passed 7/7 using Edge.
+
+`node tests/restart.integration.mjs mark`, `docker compose up -d --force-recreate --wait` and `node tests/restart.integration.mjs verify` confirmed that ownership and follow state survived container recreation and restored the fixture. Next step is the configured automatic Copilot re-review on PR #1.

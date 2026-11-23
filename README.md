@@ -11,7 +11,7 @@ Use Docker Engine with Compose. The images supply Node.js 24, PostgreSQL 17 and 
 
 ## Use the calendar
 - Choose Agenda, Month or Week. Search by title or filter by publisher, format, followed series, ownership, recent discoveries or rescheduled dates. Select a date with **Go to date**. Busy grid cells open the full day's releases.
-- Open a volume to see its edition, date, ISBN, publisher link, observed claims and date changes. Use **Follow series** and **Manual ownership** to track it. The series page groups releases by format and edition. A followed series can specify the print/digital and edition preferences used to calculate missing volumes.
+- Open a volume to see its edition, date, ISBN, publisher link, observed claims and date changes. When a publisher assigns or clears a date, the undated side of the change reads **Date pending**. Use **Follow series** and **Manual ownership** to track it. The series page groups releases by format and edition. A followed series can specify the print/digital and edition preferences used to calculate missing volumes.
 - **Add release** records a manual English publication, including an undated volume. Find undated records through **Series**. The dashboard shows upcoming releases in 7-, 30- and 90-day windows.
 - The calendar reads the stored catalog during source outages. Seven Seas covers its current table and recent archive. Kodansha supplies format badges where accessible. VIZ website indexing requires permission. An authorized Simon & Schuster ONIX file can supply VIZ metadata through the [optional read-only feed](docs/additional-source.md). See [source policies](docs/provider-policies.md) and [known limitations](docs/KNOWN_LIMITATIONS.md).
 

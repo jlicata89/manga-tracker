@@ -130,7 +130,7 @@ export const releaseDetail = release.extend({
     z.object({
       previous_date: r.date,
       previous_precision: r.precision,
-      new_date: z.iso.date(),
+      new_date: r.date,
       new_precision: r.precision,
       observed_at: timestamp,
     }),

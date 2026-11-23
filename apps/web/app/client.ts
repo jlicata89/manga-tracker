@@ -50,9 +50,9 @@ export type Detail = Book & {
     fetched_at: string;
   }[];
   changes: {
-    previous_date: string;
+    previous_date: string | null;
     previous_precision: string | null;
-    new_date: string;
+    new_date: string | null;
     new_precision: string | null;
     observed_at: string;
   }[];
