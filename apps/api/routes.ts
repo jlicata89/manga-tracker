@@ -5,8 +5,20 @@ import { pool } from "../../packages/db";
 import { ingest } from "../../packages/db/catalog";
 import { sources } from "../../packages/providers/publishers";
 import { candidate } from "../../packages/providers";
-const id = z.uuid();
-const status = z.enum(["owned", "wanted", "missing", "not-owned", "ignored"]);
+import {
+  contract,
+  idParams as params,
+  items,
+  jobDetail,
+  ok,
+  pageOf,
+  providerStatus,
+  release,
+  releaseDetail,
+  seriesDetail,
+  seriesItem,
+  tracking,
+} from "./contracts";
 const filter = z
   .object({
     activity: z.enum(["new", "changed"]).optional(),
@@ -17,7 +29,7 @@ const filter = z
     publisher: z.string().max(150).default(""),
     format: z.enum(["print", "digital", "unknown"]).optional(),
     followed: z.enum(["true", "false"]).optional(),
-    series: id.optional(),
+    series: params.shape.id.optional(),
     tracking: z
       .enum(["owned", "wanted", "missing", "not-owned", "ignored"])
       .optional(),
@@ -25,7 +37,20 @@ const filter = z
     limit: z.coerce.number().int().min(1).max(250).default(100),
   })
   .refine((x) => !x.from || !x.to || x.from <= x.to, "Invalid date range");
-const params = z.object({ id });
+const seriesQuery = z.object({
+  query: filter.shape.query,
+  followed: filter.shape.followed,
+  publisher: filter.shape.publisher,
+  cursor: filter.shape.cursor,
+  limit: filter.shape.limit,
+});
+const follow = z.object({ seriesId: params.shape.id, follow: z.boolean() });
+const preferences = z.object({
+  format: z.enum(["print", "digital"]).nullable(),
+  edition: z.string().max(200).nullable(),
+});
+const trackingBody = z.object({ status: tracking.nullable() });
+const jobParams = z.object({ id: z.string().max(200) });
 const prefix = "/api/v1";
 const columns = `SELECT r.*,s.id series_id,s.title series,p.name publisher,e.format,e.label edition,
  (f.series_id IS NOT NULL) followed,m.status tracking,
@@ -50,183 +75,237 @@ async function present(
     throw Object.assign(Error("Resource missing"), { statusCode: 404 });
 }
 export function catalogRoutes(app: FastifyInstance, queue: Queue) {
-  app.get(prefix + "/publishers", async () => ({
+  app.get(prefix + "/publishers", contract(items(z.string())), async () => ({
     items: (
       await pool.query("SELECT name FROM publishers ORDER BY name")
     ).rows.map((r) => r.name),
   }));
-  app.get(prefix + "/providers/status", async () => {
-    const runs = (
-      await pool.query(
-        "SELECT DISTINCT ON(source) source,state,detail,started_at,finished_at FROM job_runs ORDER BY source,started_at DESC",
-      )
-    ).rows;
-    const last = (
-      await pool.query(
-        "SELECT source,max(finished_at) synced FROM job_runs WHERE state='completed' GROUP BY source",
-      )
-    ).rows;
-    return {
-      items: sources.map((s) => ({
-        ...s,
-        run: runs.find((r) => r.source === s.id) ?? null,
-        lastSuccess: last.find((r) => r.source === s.id)?.synced ?? null,
-      })),
-    };
-  });
-  app.post(prefix + "/providers/:id/sync", async (req, reply) => {
-    const source = sources.find(
-      (s) => s.id === (req.params as { id: string }).id,
-    );
-    if (!source?.enabled)
-      return reply.code(409).send({ error: "source_unavailable" });
-    const job = await queue.add(
-      source.id,
-      {},
-      {
-        deduplication: { id: "sync-" + source.id },
-        attempts: 4,
-        backoff: { type: "exponential", delay: 60000, jitter: 0.25 },
-        removeOnComplete: 100,
-        removeOnFail: 200,
-      },
-    );
-    return reply.code(202).send({ id: job.id });
-  });
-  app.get(prefix + "/jobs/:id", async (req, reply) => {
-    const key = z
-      .string()
-      .max(200)
-      .parse((req.params as { id: string }).id);
-    const job = await queue.getJob(key);
-    const run = (await pool.query("SELECT * FROM job_runs WHERE id=$1", [key]))
-      .rows[0];
-    if (!job && !run) return reply.code(404).send({ error: "not_found" });
-    return {
-      run,
-      state: job ? await job.getState() : run.state,
-      progress: job?.progress,
-    };
-  });
-  app.get(prefix + "/series", async (req) => {
-    const q = filter.parse(req.query);
-    const result = await pool.query(
-      `SELECT s.id,s.title,p.name publisher, (f.series_id IS NOT NULL) followed,count(r.id)::int volumes
+  app.get(
+    prefix + "/providers/status",
+    contract(items(providerStatus)),
+    async () => {
+      const runs = (
+        await pool.query(
+          "SELECT DISTINCT ON(source) source,state,detail,started_at,finished_at FROM job_runs ORDER BY source,started_at DESC",
+        )
+      ).rows;
+      const last = (
+        await pool.query(
+          "SELECT source,max(finished_at) synced FROM job_runs WHERE state='completed' GROUP BY source",
+        )
+      ).rows;
+      return {
+        items: sources.map((s) => ({
+          ...s,
+          run: runs.find((r) => r.source === s.id) ?? null,
+          lastSuccess: last.find((r) => r.source === s.id)?.synced ?? null,
+        })),
+      };
+    },
+  );
+  app.post(
+    prefix + "/providers/:id/sync",
+    contract(z.object({ id: z.string() }), {
+      params: z.object({ id: z.string() }),
+      status: 202,
+      errors: [409],
+    }),
+    async (req, reply) => {
+      const source = sources.find(
+        (s) => s.id === (req.params as { id: string }).id,
+      );
+      if (!source?.enabled)
+        return reply.code(409).send({ error: "source_unavailable" });
+      const job = await queue.add(
+        source.id,
+        {},
+        {
+          deduplication: { id: "sync-" + source.id },
+          attempts: 4,
+          backoff: { type: "exponential", delay: 60000, jitter: 0.25 },
+          removeOnComplete: 100,
+          removeOnFail: 200,
+        },
+      );
+      return reply.code(202).send({ id: job.id });
+    },
+  );
+  app.get(
+    prefix + "/jobs/:id",
+    contract(jobDetail, { params: jobParams, errors: [404] }),
+    async (req, reply) => {
+      const { id: key } = jobParams.parse(req.params);
+      const job = await queue.getJob(key);
+      const run = (
+        await pool.query("SELECT * FROM job_runs WHERE id=$1", [key])
+      ).rows[0];
+      if (!job && !run) return reply.code(404).send({ error: "not_found" });
+      return {
+        run,
+        state: job ? await job.getState() : run.state,
+        progress: job?.progress,
+      };
+    },
+  );
+  app.get(
+    prefix + "/series",
+    contract(pageOf(seriesItem), { query: seriesQuery }),
+    async (req) => {
+      const q = filter.parse(req.query);
+      const result = await pool.query(
+        `SELECT s.id,s.title,p.name publisher, (f.series_id IS NOT NULL) followed,count(r.id)::int volumes
  FROM catalog_series s JOIN publishers p ON p.id=s.publisher_id LEFT JOIN follows f ON f.series_id=s.id LEFT JOIN editions e ON e.series_id=s.id LEFT JOIN catalog_releases r ON r.edition_id=e.id
  WHERE (matches_title(s.title,$1) OR EXISTS(SELECT 1 FROM work_aliases a WHERE a.work_id=s.work_id AND matches_title(a.title,$1))) AND ($2='' OR p.name=$2) AND ($3=false OR f.series_id IS NOT NULL)
  GROUP BY s.id,s.title,p.name,f.series_id ORDER BY lower(s.title),s.id LIMIT $4 OFFSET $5`,
-      [q.query, q.publisher, q.followed === "true", q.limit + 1, q.cursor],
-    );
-    return page(result.rows, q.cursor, q.limit);
-  });
-  app.get(prefix + "/series/:id", async (req, reply) => {
-    const { id } = params.parse(req.params);
-    const s = (
-      await pool.query(
-        "SELECT s.id,s.title,s.source,s.market,s.language,f.preferred_format,f.preferred_edition,p.name publisher,(f.series_id IS NOT NULL) followed FROM publication_series s JOIN publishers p ON p.id=s.publisher_id LEFT JOIN follows f ON f.series_id=s.id WHERE s.id=$1",
-        [id],
-      )
-    ).rows[0];
-    return s ?? reply.code(404).send({ error: "not_found" });
-  });
-  app.put(prefix + "/series/:id/preferences", async (req, reply) => {
-    const { id } = params.parse(req.params);
-    const p = z
-      .object({
-        format: z.enum(["print", "digital"]).nullable(),
-        edition: z.string().max(200).nullable(),
-      })
-      .parse(req.body);
-    const saved = await pool.query(
-      "UPDATE follows SET preferred_format=$2,preferred_edition=$3 WHERE series_id=$1 RETURNING series_id",
-      [id, p.format, p.edition],
-    );
-    return saved.rowCount
-      ? { ok: true }
-      : reply.code(409).send({ error: "follow_series_first" });
-  });
-  app.post(prefix + "/series/follow", async (req) => {
-    const b = z.object({ seriesId: id, follow: z.boolean() }).parse(req.body);
-    await present("publication_series", b.seriesId);
-    if (b.follow)
-      await pool.query(
-        "INSERT INTO follows(series_id) VALUES($1) ON CONFLICT DO NOTHING",
-        [b.seriesId],
+        [q.query, q.publisher, q.followed === "true", q.limit + 1, q.cursor],
       );
-    else
-      await pool.query("DELETE FROM follows WHERE series_id=$1", [b.seriesId]);
-    return { followed: b.follow };
-  });
-  app.get(prefix + "/releases", async (req) => {
-    const q = filter.parse(req.query);
-    const result = await pool.query(
-      `SELECT * FROM (${columns}) a WHERE (($1::date IS NULL AND $2::date IS NULL) OR publication_period(release_date,precision) && daterange($1::date,$2::date,'[]')) AND ($12='all' OR (is_publication AND release_date IS NOT NULL)) AND ($12<>'upcoming' OR (precision='day' AND release_date>=CURRENT_DATE)) AND ($3='' OR publisher=$3) AND ($4::text IS NULL OR format=$4) AND ($5=false OR followed)
+      return page(result.rows, q.cursor, q.limit);
+    },
+  );
+  app.get(
+    prefix + "/series/:id",
+    contract(seriesDetail, { params, errors: [404] }),
+    async (req, reply) => {
+      const { id } = params.parse(req.params);
+      const s = (
+        await pool.query(
+          "SELECT s.id,s.title,s.source,s.market,s.language,f.preferred_format,f.preferred_edition,p.name publisher,(f.series_id IS NOT NULL) followed FROM publication_series s JOIN publishers p ON p.id=s.publisher_id LEFT JOIN follows f ON f.series_id=s.id WHERE s.id=$1",
+          [id],
+        )
+      ).rows[0];
+      return s ?? reply.code(404).send({ error: "not_found" });
+    },
+  );
+  app.put(
+    prefix + "/series/:id/preferences",
+    contract(ok, { params, body: preferences, errors: [409] }),
+    async (req, reply) => {
+      const { id } = params.parse(req.params);
+      const p = preferences.parse(req.body);
+      const saved = await pool.query(
+        "UPDATE follows SET preferred_format=$2,preferred_edition=$3 WHERE series_id=$1 RETURNING series_id",
+        [id, p.format, p.edition],
+      );
+      return saved.rowCount
+        ? { ok: true }
+        : reply.code(409).send({ error: "follow_series_first" });
+    },
+  );
+  app.post(
+    prefix + "/series/follow",
+    contract(z.object({ followed: z.boolean() }), {
+      body: follow,
+      errors: [404],
+    }),
+    async (req) => {
+      const b = follow.parse(req.body);
+      await present("publication_series", b.seriesId);
+      if (b.follow)
+        await pool.query(
+          "INSERT INTO follows(series_id) VALUES($1) ON CONFLICT DO NOTHING",
+          [b.seriesId],
+        );
+      else
+        await pool.query("DELETE FROM follows WHERE series_id=$1", [
+          b.seriesId,
+        ]);
+      return { followed: b.follow };
+    },
+  );
+  app.get(
+    prefix + "/releases",
+    contract(pageOf(release), { query: filter }),
+    async (req) => {
+      const q = filter.parse(req.query);
+      const result = await pool.query(
+        `SELECT * FROM (${columns}) a WHERE (($1::date IS NULL AND $2::date IS NULL) OR publication_period(release_date,precision) && daterange($1::date,$2::date,'[]')) AND ($12='all' OR (is_publication AND release_date IS NOT NULL)) AND ($12<>'upcoming' OR (precision='day' AND release_date>=CURRENT_DATE)) AND ($3='' OR publisher=$3) AND ($4::text IS NULL OR format=$4) AND ($5=false OR followed)
  AND (matches_title(title,$6) OR matches_title(series,$6)) AND ($7::uuid IS NULL OR series_id=$7) AND ($8::text IS NULL OR tracking=$8 OR ($8='missing' AND inferred_missing)) AND ($11::text IS NULL OR ($11='new' AND first_seen>=now()-interval '7 days') OR ($11='changed' AND date_changed)) ORDER BY release_date NULLS LAST,title,format,id LIMIT $9 OFFSET $10`,
-      [
-        q.from,
-        q.to,
-        q.publisher,
-        q.format,
-        q.followed === "true",
-        q.query,
-        q.series,
-        q.tracking,
-        q.limit + 1,
-        q.cursor,
-        q.activity,
-        q.scope ?? (q.from || q.to ? "calendar" : "all"),
-      ],
-    );
-    return page(result.rows, q.cursor, q.limit);
-  });
-  app.get(prefix + "/releases/:id", async (req, reply) => {
-    const { id } = params.parse(req.params);
-    const r = (await pool.query(columns + " WHERE r.id=$1", [id])).rows[0];
-    if (!r) return reply.code(404).send({ error: "not_found" });
-    const claims = (
-      await pool.query(
-        "SELECT field,value,source,source_url,fetched_at,parser_version FROM metadata_claims WHERE release_id=$1 ORDER BY fetched_at DESC,field",
-        [id],
-      )
-    ).rows;
-    return {
-      ...r,
-      claims,
-      conflicts: (
-        await pool.query(
-          "SELECT field,canonical_value,observed_value,source_url,observed_at FROM release_identity_conflicts WHERE release_id=$1 ORDER BY observed_at DESC",
-          [id],
-        )
-      ).rows,
-      changes: (
-        await pool.query(
-          "SELECT previous_date,new_date,previous_precision,new_precision,observed_at FROM release_date_changes WHERE release_id=$1 ORDER BY observed_at DESC",
-          [id],
-        )
-      ).rows,
-    };
-  });
-  app.put(prefix + "/releases/:id/tracking", async (req) => {
-    const { id } = params.parse(req.params);
-    const b = z.object({ status: status.nullable() }).parse(req.body);
-    await present("releases", id);
-    if (b.status === null)
-      await pool.query("DELETE FROM manual_tracking WHERE release_id=$1", [id]);
-    else
-      await pool.query(
-        "INSERT INTO manual_tracking(release_id,status) VALUES($1,$2) ON CONFLICT(release_id) DO UPDATE SET status=excluded.status,updated_at=now()",
-        [id, b.status],
+        [
+          q.from,
+          q.to,
+          q.publisher,
+          q.format,
+          q.followed === "true",
+          q.query,
+          q.series,
+          q.tracking,
+          q.limit + 1,
+          q.cursor,
+          q.activity,
+          q.scope ?? (q.from || q.to ? "calendar" : "all"),
+        ],
       );
-    return { status: b.status };
-  });
-  app.post(prefix + "/releases/manual", async (req, reply) => {
-    const input = candidate.parse(req.body);
-    const releaseId = await ingest(
-      "manual",
-      "1",
-      input,
-      new Date().toISOString(),
-    );
-    return reply.code(201).send({ id: releaseId });
-  });
+      return page(result.rows, q.cursor, q.limit);
+    },
+  );
+  app.get(
+    prefix + "/releases/:id",
+    contract(releaseDetail, { params, errors: [404] }),
+    async (req, reply) => {
+      const { id } = params.parse(req.params);
+      const r = (await pool.query(columns + " WHERE r.id=$1", [id])).rows[0];
+      if (!r) return reply.code(404).send({ error: "not_found" });
+      const claims = (
+        await pool.query(
+          "SELECT field,value,source,source_url,fetched_at,parser_version FROM metadata_claims WHERE release_id=$1 ORDER BY fetched_at DESC,field",
+          [id],
+        )
+      ).rows;
+      return {
+        ...r,
+        claims,
+        conflicts: (
+          await pool.query(
+            "SELECT field,canonical_value,observed_value,source_url,observed_at FROM release_identity_conflicts WHERE release_id=$1 ORDER BY observed_at DESC",
+            [id],
+          )
+        ).rows,
+        changes: (
+          await pool.query(
+            "SELECT previous_date,new_date,previous_precision,new_precision,observed_at FROM release_date_changes WHERE release_id=$1 ORDER BY observed_at DESC",
+            [id],
+          )
+        ).rows,
+      };
+    },
+  );
+  app.put(
+    prefix + "/releases/:id/tracking",
+    contract(trackingBody, { params, body: trackingBody, errors: [404] }),
+    async (req) => {
+      const { id } = params.parse(req.params);
+      const b = trackingBody.parse(req.body);
+      await present("releases", id);
+      if (b.status === null)
+        await pool.query("DELETE FROM manual_tracking WHERE release_id=$1", [
+          id,
+        ]);
+      else
+        await pool.query(
+          "INSERT INTO manual_tracking(release_id,status) VALUES($1,$2) ON CONFLICT(release_id) DO UPDATE SET status=excluded.status,updated_at=now()",
+          [id, b.status],
+        );
+      return { status: b.status };
+    },
+  );
+  app.post(
+    prefix + "/releases/manual",
+    contract(z.object({ id: z.uuid() }), {
+      body: candidate.describe(
+        "Date and precision must both be supplied or both be null. ISBNs must pass the ISBN-13 checksum. Source and cover URLs must use HTTPS.",
+      ),
+      status: 201,
+      errors: [400, 409],
+    }),
+    async (req, reply) => {
+      const input = candidate.parse(req.body);
+      const releaseId = await ingest(
+        "manual",
+        "1",
+        input,
+        new Date().toISOString(),
+      );
+      return reply.code(201).send({ id: releaseId });
+    },
+  );
 }

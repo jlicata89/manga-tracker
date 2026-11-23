@@ -91,6 +91,7 @@ export async function ingest(
     ]);
     const matches = await c.query(
       `SELECT b.*, e.label AS edition_label, s.source_id AS series_key, p.name AS publisher,
+         b.last_seen > $6 AS stale,
          b.last_seen < $6 AND NOT (
            publication_period(b.release_date,b.precision) && publication_period($4,$5)
          ) AS newer_disjoint_period
@@ -105,8 +106,7 @@ export async function ingest(
       );
     }
     const prev = matches.rows[0];
-    if (prev && new Date(fetchedAt) < new Date(prev.last_seen))
-      return prev.id as string;
+    if (prev?.stale) return prev.id as string;
     const previousIsbn = prev?.isbn13 ? isbn.safeParse(prev.isbn13).data : null;
     if (prev) {
       const legacyEbook =
@@ -157,6 +157,10 @@ export async function ingest(
             ],
           );
         await saveClaims(c, prev.id, r, source, version, fetchedAt, claimUrl);
+        await c.query("UPDATE releases SET last_seen=$2 WHERE id=$1", [
+          prev.id,
+          fetchedAt,
+        ]);
         return prev.id as string;
       }
     }
@@ -168,18 +172,18 @@ export async function ingest(
     const downgradeKind = wasPublication && !publication;
     const comparable =
       prev?.date_kind === r.dateKind || (wasPublication && publication);
-    const useDate =
-      r.date &&
-      r.precision &&
-      !downgradeKind &&
-      (!prev?.precision ||
-        (publication && !wasPublication) ||
-        (comparable &&
-          (ranks[r.precision] >= ranks[prev.precision as keyof typeof ranks] ||
-            (publication && prev.newer_disjoint_period))));
-    const date = useDate ? r.date : (prev?.release_date ?? null);
-    const promoteUndated =
-      publication && !wasPublication && !prev?.release_date;
+    // Promotion selects the publication's own date and precision, even when unknown.
+    const useIncomingEvent =
+      (publication && !wasPublication) ||
+      (r.date &&
+        r.precision &&
+        !downgradeKind &&
+        (!prev?.precision ||
+          (comparable &&
+            (ranks[r.precision] >=
+              ranks[prev.precision as keyof typeof ranks] ||
+              (publication && prev.newer_disjoint_period)))));
+    const date = useIncomingEvent ? r.date : (prev?.release_date ?? null);
     const values = [
       prev?.edition_id ?? (await createEdition(c, source, r)),
       source,
@@ -188,8 +192,8 @@ export async function ingest(
       r.number,
       previousIsbn ?? r.isbn,
       date,
-      useDate ? r.precision : prev?.precision,
-      useDate || promoteUndated ? r.dateKind : (prev?.date_kind ?? r.dateKind),
+      useIncomingEvent ? r.precision : prev?.precision,
+      useIncomingEvent ? r.dateKind : (prev?.date_kind ?? r.dateKind),
       downgradeKind ? prev.status : r.status,
       r.sourceUrl,
       r.coverUrl,
@@ -207,7 +211,8 @@ export async function ingest(
     ).rows[0];
     if (
       prev?.release_date &&
-      useDate &&
+      useIncomingEvent &&
+      date &&
       (date !== prev.release_date || prev.precision !== r.precision)
     )
       await c.query(

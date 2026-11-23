@@ -23,6 +23,8 @@ The default web port is 3100 and is bound to loopback. If you change it, update 
 Worker health checks run independently of publisher syncs. The job history retains the latest 100 completed or failed health checks. A publisher job waiting for a retry deadline shows its delayed state and resumes automatically. If a sync reports an ambiguous product identifier, its existing releases and tracking remain available for reconciliation.
 
 ## Development and verification
+
+The authenticated `/api/v1/openapi.json` document describes catalog and Comic Vine requests and responses. Completed publisher jobs retain the full list of reconciliation warnings, including the product identifiers to review.
 The npm workspace uses Next.js, React, strict TypeScript, Fastify, SQL migrations with node-postgres, BullMQ and Playwright.
 
 |Directory|Contents|

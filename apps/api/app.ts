@@ -3,6 +3,8 @@ import { catalogRoutes } from "./routes";
 import { comicVineRoutes } from "./comicvine";
 import rateLimit from "@fastify/rate-limit";
 import swagger from "@fastify/swagger";
+import { z } from "zod";
+import { contract, items, jobRun } from "./contracts";
 import { Queue } from "bullmq";
 import { pool } from "../../packages/db";
 import { dashboard } from "../../packages/db/catalog";
@@ -120,8 +122,20 @@ export async function buildApp() {
   });
   catalogRoutes(app, queue);
   comicVineRoutes(app);
-  app.get("/api/v1/dashboard", dashboard);
-  app.get("/api/v1/jobs", async () => ({
+  app.get(
+    "/api/v1/dashboard",
+    contract(
+      z.object({
+        series: z.int(),
+        releases: z.int(),
+        followed: z.int(),
+        owned: z.int(),
+        upcoming: z.int(),
+      }),
+    ),
+    dashboard,
+  );
+  app.get("/api/v1/jobs", contract(items(jobRun)), async () => ({
     items: (
       await pool.query(
         "SELECT * FROM job_runs ORDER BY started_at DESC LIMIT 50",

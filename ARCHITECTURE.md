@@ -9,6 +9,8 @@ Publication-date comparisons use the same day, month and year ranges as calendar
 
 Each ingestion transaction locks the provider, product identifier and format before resolving the release. Changed edition or series claims stay attached to the original release for reconciliation. When older data already contains two matching releases, a publisher sync reports the ambiguity and continues with the next product.
 
+A conflict advances the time of the last observation in the same transaction as its evidence. Older snapshots cannot then change canonical metadata. When an undated publication supersedes a dated preorder, the publication date and precision become unknown and the preorder date remains available in source claims.
+
 ## Decision 3 • Source isolation
 packages/providers defines capabilities and validated data. Each source owns its access policy, parser version and stable identifiers. Cache validated responses, bound requests and retry temporary failures. Source failures leave the catalog available. Credentials stay server-side. The worker records job outcomes in PostgreSQL. Synthetic test catalogs are opt-in.
 

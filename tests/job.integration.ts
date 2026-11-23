@@ -184,7 +184,23 @@ test(
         return recovered.getCalendar!(range);
       },
     };
-    const second = workerFor(recovered, denied, throttled);
+    const ambiguousReleases = ["one", "two"].map((suffix) => ({
+      ...release,
+      productId: "volume-" + "long-publisher-slug-".repeat(10) + suffix,
+    }));
+    const ambiguous: MetadataProvider = {
+      ...recovered,
+      id: "fixture-ambiguous",
+      async getCalendar() {
+        return {
+          data: ambiguousReleases,
+          fetchedAt: "2027-01-02T00:00:00Z",
+          sourceUrl: "https://example.org/calendar",
+          warnings: [],
+        };
+      },
+    };
+    const second = workerFor(recovered, denied, throttled, ambiguous);
     const finished = job.waitUntilFinished(events, 10000);
     const secondRun = second.run();
     try {
@@ -199,6 +215,41 @@ test(
         release_date: "2028-01-24",
         status: "owned",
       });
+      await t.test(
+        "job history retains every ambiguous product identifier",
+        async () => {
+          for (const row of ambiguousReleases) {
+            const observed = "2027-01-01T00:00:00Z";
+            await ingest(ambiguous.id, "1", row, observed);
+            const duplicate = await ingest(
+              ambiguous.id,
+              "1",
+              {
+                ...row,
+                productId: row.productId + "-other",
+                edition: "variant",
+              },
+              observed,
+            );
+            // Reproduce a legacy duplicate under two edition labels.
+            await pool.query("UPDATE releases SET source_id=$2 WHERE id=$1", [
+              duplicate,
+              row.productId,
+            ]);
+          }
+          const syncJob = await queue.add(ambiguous.id, {});
+          await syncJob.waitUntilFinished(events, 10000);
+          const run = await history(syncJob.id);
+          assert.equal(run.state, "completed");
+          for (const row of ambiguousReleases) {
+            assert.ok(
+              run.detail.includes(
+                `Reconcile duplicate ${ambiguous.id} product ${row.productId} (print)`,
+              ),
+            );
+          }
+        },
+      );
 
       const accessDenied = await queue.add(denied.id, {}, { attempts: 4 });
       await assert.rejects(

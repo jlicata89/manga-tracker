@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import pg from "pg";
 import { randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
+import { readFile } from "node:fs/promises";
 import type { ReleaseCandidate } from "../packages/providers";
 test("migrations, concurrent synchronization, edition separation, claims and manual ownership", async (t) => {
   const url = new URL(process.env.DATABASE_URL!);
@@ -96,6 +97,131 @@ test("migrations, concurrent synchronization, edition separation, claims and man
     );
     await assert.rejects(
       pool.query("INSERT INTO manual_tracking VALUES($1,'made-up')", [digital]),
+    );
+    await t.test(
+      "identity conflicts advance last_seen and block stale canonical updates",
+      async (t) => {
+        const base = { ...r, productId: "conflict-watermark" };
+        const first = "2026-10-01T00:00:00.000001Z";
+        const stale = "2026-10-01T00:00:00.000002Z";
+        const latest = "2026-10-01T00:00:00.000003Z";
+        const id = await ingest("test", "1", base, first);
+        await pool.query("INSERT INTO manual_tracking VALUES($1,'owned')", [
+          id,
+        ]);
+        await ingest("test", "1", { ...base, number: "2" }, latest);
+        await ingest(
+          "test",
+          "1",
+          { ...base, date: "2029-01-01", status: "cancelled" },
+          stale,
+        );
+        const releaseState = async (expectedTime: string) =>
+          (
+            await pool.query(
+              `SELECT r.last_seen=$2 AS latest, r.number_label, r.release_date, r.status, m.status AS tracking
+             FROM releases r JOIN manual_tracking m ON m.release_id=r.id WHERE r.id=$1`,
+              [id, expectedTime],
+            )
+          ).rows;
+        const expected = [
+          {
+            latest: true,
+            number_label: "1",
+            release_date: base.date,
+            status: base.status,
+            tracking: "owned",
+          },
+        ];
+        assert.deepEqual(await releaseState(latest), expected);
+        assert.deepEqual(
+          (
+            await pool.query(
+              `SELECT observed_value FROM release_identity_conflicts
+             WHERE release_id=$1 AND field='number' AND observed_at=$2`,
+              [id, latest],
+            )
+          ).rows,
+          [{ observed_value: "2" }],
+        );
+        await t.test(
+          "009 backfills older last_seen values and preserves newer checks",
+          async () => {
+            const backfill = await readFile(
+              new URL(
+                "../packages/db/migrations/009_conflict_last_seen.sql",
+                import.meta.url,
+              ),
+              "utf8",
+            );
+            // Recreate the pre-upgrade state with a recorded conflict newer than the release.
+            await pool.query("UPDATE releases SET last_seen=$2 WHERE id=$1", [
+              id,
+              first,
+            ]);
+            assert.equal((await pool.query(backfill)).rowCount, 1);
+            assert.deepEqual(await releaseState(latest), expected);
+            const laterCheck = "2026-10-02T00:00:00Z";
+            await ingest("test", "1", base, laterCheck);
+            assert.equal((await pool.query(backfill)).rowCount, 0);
+            assert.deepEqual(await releaseState(laterCheck), expected);
+          },
+        );
+      },
+    );
+    await t.test(
+      "an undated publication supersedes a dated preorder without borrowing its date",
+      async () => {
+        const base = { ...r, productId: "promote-dated-preorder" };
+        const preorder = {
+          ...base,
+          dateKind: "preorder",
+          status: "announced",
+        } as const;
+        const id = await ingest("test", "1", preorder, "2026-10-01T00:00:00Z");
+        await ingest(
+          "test",
+          "1",
+          {
+            ...base,
+            dateKind: "publication",
+            status: "released",
+            date: null,
+            precision: null,
+          },
+          "2026-10-02T00:00:00Z",
+        );
+        await ingest("test", "1", preorder, "2026-10-03T00:00:00Z");
+        assert.deepEqual(
+          (
+            await pool.query(
+              "SELECT date_kind,status,release_date,precision,publication_event(date_kind,status) AS publication FROM releases WHERE id=$1",
+              [id],
+            )
+          ).rows,
+          [
+            {
+              date_kind: "publication",
+              status: "released",
+              release_date: null,
+              precision: null,
+              publication: true,
+            },
+          ],
+        );
+        assert.deepEqual(
+          (
+            await pool.query(
+              "SELECT field,value FROM metadata_claims WHERE release_id=$1 AND fetched_at=$2 AND field IN ('date','dateKind') ORDER BY field",
+              [id, "2026-10-01T00:00:00Z"],
+            )
+          ).rows,
+          [
+            { field: "date", value: base.date },
+            { field: "dateKind", value: "preorder" },
+          ],
+        );
+      },
     );
     await t.test(
       "edition changes preserve the tracked product and its evidence",

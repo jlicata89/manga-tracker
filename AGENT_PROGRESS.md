@@ -74,3 +74,20 @@ All four new catalog regression cases failed against the previous image. Indepen
 Verification ran on the isolated `manga-review-pr1` Compose project with publisher jobs disabled. `npm run check`, `npm test` (20/20) and the production image build with `docker compose up -d --build --wait` passed. `node --import tsx --test tests/database.integration.ts tests/calendar-api.integration.ts tests/job.integration.ts tests/worker-health.integration.ts` passed 12/12 with PostgreSQL and Redis. The new integration suite is included in CI. `node node_modules/@playwright/test/cli.js test` passed 6/6 in Edge against the seeded stack.
 
 The restart check (`node tests/restart.integration.mjs mark`, `docker compose up -d --force-recreate --wait`, then `node tests/restart.integration.mjs verify`) confirmed that follow and ownership choices survived and restored the fixture. The next external step is automatic Copilot re-review on PR #1.
+
+## PR #1 third Copilot review
+
+On November 23, read all three review bodies, inline comments, replies and thread states with authenticated GitHub CLI REST and GraphQL calls. At reviewed head `3e05dcf` there were eight resolved inline threads from earlier rounds, one open inline thread and three additional findings in the latest review body. A second read verified the review bodies and thread counts were unchanged and the PR conversation contained no later comments.
+
+|Disposition|Reviewed location|Correction and regression|
+|---|---|---|
+|BLOCKER|packages/db/catalog.ts:192|An undated publication supersedes a dated preorder with its own kind, date and precision. A PostgreSQL regression checks that the old preorder date stays in claims and that a later preorder leaves the publication intact.|
+|IMPORTANT|packages/db/catalog.ts:160|An identity conflict advances the last observation time within its evidence transaction. A test sends T1, T3 and then T2 within one millisecond, checking canonical values and ownership. Migration 009 advances historical timestamps where conflict evidence is newer. A migration regression verifies that a second application preserves a later accepted timestamp.|
+|IMPORTANT|apps/worker/sync.ts:41–43|Completed job details preserve every reconciliation warning. A worker regression creates two ambiguous identifiers and reads the full message from PostgreSQL after BullMQ completion.|
+|IMPORTANT|apps/api/routes.ts:223|Catalog and Comic Vine endpoints publish request and response schemas in the authenticated OpenAPI document. The API regression reads the actual document and checks manual creation, pagination, path parameters, nullable values, link selection and removal, and error responses.|
+
+All four regressions failed on the previous service image. Independent implementation review confirmed the corrections and identified a Comic Vine URL restriction that needed a written description in the generated contract. The final contract includes that restriction. Migration `009_conflict_last_seen.sql` uses the latest recorded conflict for each release as a lower bound on its observation time. It updates only that timestamp. Historical publication dates still depend on authoritative publisher observations.
+
+Verification used a separate Compose project with publisher jobs disabled. `npm run check` passed TypeScript, ESLint and Prettier. `npm test` passed 20/20. The production images built with `docker compose up -d --build --wait`. The PostgreSQL/API/BullMQ suites passed 17/17 with `node --import tsx --test tests/database.integration.ts tests/calendar-api.integration.ts tests/job.integration.ts tests/worker-health.integration.ts`.
+
+Against the seeded final build, `node node_modules/@playwright/test/cli.js test` passed 6/6 in Edge. The restart test marked an edition owned and followed, recreated all containers with `docker compose up -d --force-recreate --wait`, verified persistence and restored the fixture. The next external step is the configured automatic re-review on PR #1.

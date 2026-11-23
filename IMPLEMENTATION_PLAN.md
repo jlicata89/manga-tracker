@@ -27,3 +27,5 @@ Phase 1 and the Phase 2 standalone workflow passed on the local Compose deployme
 The PR #1 review increment corrected six Phase 2 defects. The updated build passed 20 unit tests, six integration tests and six browser workflows. The open PR awaits automatic re-review. See AGENT_PROGRESS.md for the original review locations, upgrade behavior and verification commands.
 
 Copilot's second review confirmed those six corrections. The next increment addressed five findings in catalog identity, publication status, worker health, retention and publisher retry scheduling. The verified build passed 20 unit tests, 12 integration tests and six browser workflows. The open PR awaits the next automatic review.
+
+The third review increment corrected dated-preorder promotion and conflict observation times, retained full reconciliation warnings and published catalog and Comic Vine wire contracts. The verified build passed 20 unit tests, 17 integration tests, six browser workflows and the container restart check. See the third review entry in AGENT_PROGRESS.md for migration 009 and the pending automatic re-review.

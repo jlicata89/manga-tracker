@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import pg from "pg";
 import { execFileSync } from "node:child_process";
-test("authenticated catalog API preserves manual editions and filters confirmed missing volumes", async () => {
+test("authenticated catalog API preserves manual editions and filters confirmed missing volumes", async (t) => {
   const url = new URL(process.env.DATABASE_URL!);
   const db = new pg.Client({ connectionString: url.href });
   await db.connect();
@@ -49,6 +49,99 @@ test("authenticated catalog API preserves manual editions and filters confirmed 
         assert.ok(res.statusCode < 300, path + " " + res.payload);
         return res.json();
       };
+      await t.test(
+        "serves request and response contracts for catalog and Comic Vine clients",
+        async () => {
+          const { paths } = await req("openapi.json");
+          const manual = paths["/api/v1/releases/manual"].post;
+          assert.equal(manual.requestBody?.required, true);
+          const candidate =
+            manual.requestBody.content["application/json"].schema;
+          for (const key of [
+            "seriesId",
+            "productId",
+            "format",
+            "edition",
+            "date",
+            "precision",
+          ]) {
+            assert.ok(candidate.required.includes(key), key);
+          }
+          assert.equal(candidate.properties.date.nullable, true);
+          assert.ok(candidate.properties.precision.enum.includes(null));
+          assert.equal(candidate.properties.date.format, "date");
+          assert.ok(candidate.properties.format.enum.includes("digital"));
+          assert.equal(
+            manual.responses["201"].content["application/json"].schema
+              .properties.id.format,
+            "uuid",
+          );
+
+          const releases = paths["/api/v1/releases"].get;
+          const limit = releases.parameters.find(
+            (p: { name: string }) => p.name === "limit",
+          );
+          assert.equal(limit.in, "query");
+          assert.equal(limit.schema.type, "integer");
+          const page =
+            releases.responses["200"].content["application/json"].schema
+              .properties;
+          assert.equal(page.nextCursor.nullable, true);
+          assert.equal(page.items.items.properties.release_date.nullable, true);
+          const detail = paths["/api/v1/releases/{id}"].get;
+          const id = detail.parameters.find(
+            (p: { name: string }) => p.name === "id",
+          );
+          assert.equal(id.in, "path");
+          assert.equal(id.required, true);
+          assert.equal(id.schema.format, "uuid");
+          assert.ok(
+            detail.responses["200"].content["application/json"].schema
+              .properties.claims.items.properties.field,
+          );
+          assert.equal(
+            detail.responses["404"].content["application/json"].schema
+              .properties.error.type,
+            "string",
+          );
+
+          const search = paths["/api/v1/comicvine/search"].get;
+          const query = search.parameters.find(
+            (p: { name: string }) => p.name === "query",
+          );
+          assert.equal(query.in, "query");
+          assert.equal(query.required, true);
+          assert.equal(query.schema.type, "string");
+          assert.ok(
+            search.responses["200"].content["application/json"].schema
+              .properties.data.items.properties.sourceUrl,
+          );
+          assert.equal(
+            search.responses["503"].content["application/json"].schema
+              .properties.error.type,
+            "string",
+          );
+          const links = paths["/api/v1/series/{id}/comicvine"];
+          const selection =
+            links.put.requestBody.content["application/json"].schema;
+          const alternatives = selection.oneOf ?? selection.anyOf;
+          assert.ok(
+            alternatives.some((s: { required: string[] }) =>
+              s.required.includes("externalId"),
+            ),
+          );
+          assert.ok(
+            alternatives.some((s: { required: string[] }) =>
+              s.required.includes("link"),
+            ),
+          );
+          assert.equal(
+            links.get.responses["200"].content["application/json"].schema
+              .properties.link.nullable,
+            true,
+          );
+        },
+      );
       const base = {
         seriesId: "s",
         productId: "p",

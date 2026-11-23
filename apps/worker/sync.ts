@@ -38,7 +38,5 @@ export async function sync(
     }
     cursor = result.cursor;
   } while (cursor);
-  return [n + " edition releases checked", ...warnings]
-    .join(". ")
-    .slice(0, 350);
+  return [n + " edition releases checked", ...warnings].join(". ");
 }
