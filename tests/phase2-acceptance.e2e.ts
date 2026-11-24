@@ -158,6 +158,49 @@ test("sign-out after session expiry opens the login form in the current tab", as
   await expect(error).toHaveCount(0);
 });
 
+test("the dashboard includes the last page of followed releases in the selected window", async ({
+  page,
+}) => {
+  await page.clock.setFixedTime(new Date(2028, 1, 1, 12));
+  const books = Array.from({ length: 251 }, (_, index) => ({
+    ...manualBook,
+    id: "018fffff-0000-4000-a000-" + String(index + 1).padStart(12, "0"),
+    title: "Spring edition " + (index + 1),
+    release_date: "2028-04-30",
+    precision: "day",
+    followed: true,
+  }));
+  await page.route("**/api/v1/releases?**", (route) => {
+    const q = new URL(route.request().url()).searchParams;
+    if (
+      q.get("scope") !== "upcoming" ||
+      q.get("followed") !== "true" ||
+      q.get("from") !== "2028-02-01" ||
+      q.get("to") !== "2028-05-01"
+    )
+      return route.fulfill({ json: { items: [], nextCursor: null } });
+    const start = Number(q.get("cursor"));
+    const end = start + Number(q.get("limit"));
+    return route.fulfill({
+      json: {
+        items: books.slice(start, end),
+        nextCursor: end < books.length ? end : null,
+      },
+    });
+  });
+  await page.goto(root + "/#/dashboard");
+  await page.getByLabel("Window").selectOption("90");
+  await page.getByLabel("Followed only").check();
+  const last = books[250];
+  await expect(
+    page.getByRole("link", { name: last.title, exact: true }),
+  ).toHaveAttribute("href", "#/release/" + last.id);
+  await page.getByLabel("Window").selectOption("7");
+  await expect(
+    page.getByText("No releases match these filters."),
+  ).toBeVisible();
+});
+
 test("a month-only release is visible without assigning it a day in the calendar", async ({
   page,
 }) => {

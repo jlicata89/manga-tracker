@@ -12,7 +12,7 @@ Use Docker Engine with Compose. The images supply Node.js 24, PostgreSQL 17 and 
 ## Use the calendar
 - Choose Agenda, Month or Week. Search by title or filter by publisher, format, followed series, ownership, recent discoveries or rescheduled dates. Select a date with **Go to date**. Busy grid cells open the full day's releases.
 - Open a volume to see its edition, date, ISBN, publisher link, observed claims and date changes. When a publisher assigns or clears a date, the undated side of the change reads **Date pending**. Use **Follow series** and **Manual ownership** to track it. The series page groups releases by format and edition. A followed series can specify the print/digital and edition preferences used to calculate missing volumes.
-- **Add release** records a manual English publication, including an undated volume. Find undated records through **Series**. The dashboard shows upcoming releases in 7-, 30- and 90-day windows.
+- **Add release** records a manual English publication, including an undated volume. If its identifiers conflict with an existing edition, the form keeps your entry and reports the conflict. Find undated records through **Series**. Searching a series by a former publisher title also finds its current name. The dashboard shows every upcoming release in the selected 7-, 30- or 90-day window.
 - The calendar reads the stored catalog during source outages. Seven Seas covers its current table and recent archive. Kodansha supplies format badges where accessible. VIZ website indexing requires permission. An authorized Simon & Schuster ONIX file can supply VIZ metadata through the [optional read-only feed](docs/additional-source.md). See [source policies](docs/provider-policies.md) and [known limitations](docs/KNOWN_LIMITATIONS.md).
 
 ## Configuration
@@ -20,7 +20,7 @@ The default web port is 3100 and is bound to loopback. If you change it, update 
 
 `PUBLISHER_SOURCES` is a comma-separated list of enabled collectors, defaulting to `seven-seas,kodansha`. An empty value disables publisher jobs for offline use. The worker schedules publisher checks daily. `JOB_INTERVAL_MS` controls the database health job. `LOG_LEVEL` controls API logging. `DATABASE_URL` and `REDIS_URL` override internal connections. Set an authorized `COMICVINE_API_KEY` to enable optional supplemental series search. A saved link is independent of publication dates and edition ownership. See [Comic Vine configuration](docs/comicvine.md). CBZ paths are reserved for Phase 3.
 
-Worker health checks run independently of publisher syncs. The job history retains the latest 100 completed or failed health checks. A publisher job waiting for a retry deadline shows its delayed state and resumes automatically. If a sync reports an ambiguous product identifier, its existing releases and tracking remain available for reconciliation.
+Worker health checks run independently of publisher syncs. The job history retains the latest 100 completed or failed health checks. In **Jobs**, select **Publisher syncs** to see recent publisher runs and their warnings. A scheduled job waiting for a listing's cache to expire or a publisher's retry deadline shows its delayed state and resumes automatically. If a listing gives conflicting dates for one edition, the sync reports its identifier for reconciliation. An explicit Seven Seas novel or audiobook correction hides the edition from the calendar and preserves its tracking.
 
 ## Development and verification
 
@@ -44,7 +44,7 @@ npm run build
 docker compose exec -T api node --import tsx --test tests/database.integration.ts tests/calendar-api.integration.ts tests/job.integration.ts tests/worker-health.integration.ts
 ```
 
-Run the browser test against a development instance containing at least one dated release. It temporarily follows a series and marks an edition owned, then restores the prior tracking choices. Install Chromium with `npx playwright install chromium`, then run `node --env-file=.env node_modules/@playwright/test/cli.js test`. Set `BROWSER_CHANNEL=msedge` to use installed Edge. CI disables live collectors and uses `docker compose exec -T api npm run seed` to add a clearly labeled synthetic release to its isolated database. The normal deployment never loads fixtures.
+Run the browser test against a development instance containing at least one dated release visible in the calendar. It temporarily follows a series and marks an edition owned, then restores the prior tracking choices. Install Chromium with `npx playwright install chromium`, then run `node --env-file=.env node_modules/@playwright/test/cli.js test`. Set `BROWSER_CHANNEL=msedge` to use installed Edge. CI disables live collectors and uses `docker compose exec -T api npm run seed` to add scheduled and cancelled fixture editions to its isolated database. The normal deployment never loads fixtures.
 
 For UI hot reload inside the Compose network, run `docker compose run --rm --service-ports --volume ./apps/web/app:/app/apps/web/app web npm run dev -w @manga/web` after stopping the regular web service. Restore the production web process with `docker compose up -d web`.
 

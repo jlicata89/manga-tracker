@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   parseSevenSeas,
+  parseSevenSeasListing,
   parseKodansha,
 } from "../packages/providers/publishers";
 test("Seven Seas indexes two manga volumes and excludes other formats", () => {
@@ -104,4 +105,20 @@ test("the print archive distinguishes published volumes and excludes contradicto
   );
   assert.equal(books.length, 1);
   assert.equal(books[0].status, "released");
+});
+test("an explicit publisher classification is retained even in an exclusion-only listing", () => {
+  const listing = parseSevenSeasListing(`<table>
+    <tr><td>2026-12-01</td><td><a href="/books/example/">Example Vol. 1 [Ebook]</a></td><td>Novel</td><td></td></tr>
+  </table>`);
+  assert.deepEqual(listing, {
+    data: [],
+    exclusions: [
+      {
+        productId: "/books/example/",
+        title: "Example Vol. 1 [Ebook]",
+        format: "digital",
+        classification: "Novel",
+      },
+    ],
+  });
 });

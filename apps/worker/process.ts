@@ -18,7 +18,12 @@ export function catalogProcessor(providers?: readonly MetadataProvider[]) {
         await pool.query("SELECT 1 FROM releases LIMIT 1");
         detail = "Catalog reachable";
       } else {
-        detail = await sync(job, providers);
+        // The original scheduled tick stays fixed when BullMQ delays this job.
+        const scheduledFor =
+          job.repeatJobKey === "daily-" + job.name
+            ? job.timestamp + (job.opts.delay ?? 0)
+            : undefined;
+        detail = await sync(job, providers, scheduledFor);
       }
       await job.updateProgress(100);
       await pool.query(

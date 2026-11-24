@@ -10,7 +10,7 @@ export function contract(
     query?: z.ZodType;
     body?: z.ZodType;
     status?: number;
-    errors?: number[];
+    errors?: (number | [number, z.ZodType])[];
   } = {},
 ) {
   const schema = (value: z.ZodType) =>
@@ -39,7 +39,11 @@ export function contract(
           response: {
             [options.status ?? 200]: schema(result),
             ...Object.fromEntries(
-              (options.errors ?? []).map((code) => [code, error]),
+              (options.errors ?? []).map((entry) =>
+                typeof entry === "number"
+                  ? [entry, error]
+                  : [entry[0], schema(entry[1])],
+              ),
             ),
             default: error,
           },

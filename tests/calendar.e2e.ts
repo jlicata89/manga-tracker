@@ -56,7 +56,7 @@ test("browse a calendar edition, follow the series, and preserve manual ownershi
     page.getByRole("heading", { name: "Release calendar" }),
   ).toBeVisible();
   const books = await (
-    await page.request.get(root + "/api/v1/releases?limit=1")
+    await page.request.get(root + "/api/v1/releases?scope=calendar&limit=1")
   ).json();
   const book = books.items[0];
   expect(book?.release_date).toBeTruthy();

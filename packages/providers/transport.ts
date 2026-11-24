@@ -21,10 +21,11 @@ type Settings = {
 };
 const agent = "MangaTracker/0.1 (self-hosted English manga release calendar)";
 export class PublisherCooldown extends Error {
-  constructor(readonly retryAt: number) {
-    super(
-      "Publisher requested backoff until " + new Date(retryAt).toISOString(),
-    );
+  constructor(
+    readonly retryAt: number,
+    reason = "Publisher requested backoff",
+  ) {
+    super(reason + " until " + new Date(retryAt).toISOString());
   }
 }
 export class ProviderTransport {
@@ -35,12 +36,17 @@ export class ProviderTransport {
   read<T>(
     url: string,
     parse: (body: string) => T,
+    scheduledFor?: number,
   ): Promise<{ data: T; fetchedAt: string }> {
-    const task = this.tail.then(() => this.readOne(url, parse));
+    const task = this.tail.then(() => this.readOne(url, parse, scheduledFor));
     this.tail = task.catch(() => {});
     return task;
   }
-  private async readOne<T>(url: string, parse: (body: string) => T) {
+  private async readOne<T>(
+    url: string,
+    parse: (body: string) => T,
+    scheduledFor?: number,
+  ) {
     const target = new URL(url);
     if (
       target.origin !== this.settings.origin ||
@@ -56,7 +62,13 @@ export class ProviderTransport {
       throw Error("Publisher robots policy disallows this listing");
     const delay = (policy.getCrawlDelay("MangaTracker") || 0) * 1000;
     this.next = Math.max(this.next, rules.fetchedAt + delay);
-    const item = await this.load(target.href, parse, false, delay);
+    const item = await this.load(
+      target.href,
+      parse,
+      false,
+      delay,
+      scheduledFor,
+    );
     return {
       data: item.data,
       fetchedAt: new Date(item.fetchedAt).toISOString(),
@@ -67,11 +79,21 @@ export class ProviderTransport {
     parse: (body: string) => T,
     robots: boolean,
     delay = 0,
+    scheduledFor?: number,
   ) {
     const { cache } = this.settings;
     const old = await cache.get(url);
-    if (old && Date.now() - old.fetchedAt < (this.settings.ttl ?? 86400000))
-      return { data: parse(old.body), fetchedAt: old.fetchedAt };
+    if (old) {
+      const expiresAt = old.fetchedAt + (this.settings.ttl ?? 86400000);
+      if (Date.now() < expiresAt) {
+        if (scheduledFor !== undefined && old.fetchedAt < scheduledFor)
+          throw new PublisherCooldown(
+            expiresAt,
+            "Scheduled listing revalidation deferred",
+          );
+        return { data: parse(old.body), fetchedAt: old.fetchedAt };
+      }
+    }
     const retryAt = (await cache.retryAt?.(this.settings.origin)) ?? 0;
     this.next = Math.max(this.next, retryAt);
     const ms = Math.max(0, this.next - Date.now());

@@ -5,6 +5,7 @@ import {
   isbn,
   isoDay,
   type MetadataProvider,
+  type ProviderResult,
   type ReleaseCandidate,
 } from "./index";
 import { ProviderTransport, type Cache } from "./transport";
@@ -96,9 +97,12 @@ const base = {
   coverUrl: null,
   isbn: null,
 } as const;
-export function parseSevenSeas(html: string, archive = false) {
+export function parseSevenSeasListing(html: string, archive = false) {
   const $ = load(html),
     out: ReleaseCandidate[] = [];
+  const exclusions: NonNullable<
+    ProviderResult<ReleaseCandidate[]>["exclusions"]
+  > = [];
   const origin = "https://sevenseasentertainment.com";
   const covers = new Map<string, string>();
   $("a[href] img[src]").each((_, img) => {
@@ -109,17 +113,33 @@ export function parseSevenSeas(html: string, archive = false) {
   });
   $("table tr").each((_, tr) => {
     const cells = $(tr).children("td");
-    if (clean(cells.eq(2).text()) !== "Manga") return;
+    const category = clean(cells.eq(2).text());
+    const excludedCategory = /^(?:light novel|novel|audiobook)s?$/i.test(
+      category,
+    );
+    if (category !== "Manga" && !excludedCategory) return;
     const link = secureLink(cells.eq(1).find("a").attr("href"), origin);
-    if (!link || !new URL(link).pathname.startsWith("/books/"))
+    if (!link || !new URL(link).pathname.startsWith("/books/")) {
+      if (excludedCategory) return;
       throw Error("Unexpected Seven Seas product link");
+    }
     const title = clean(cells.eq(1).text()),
-      name = title.replace(/\s*\[ebook\]$/i, ""),
+      path = new URL(link).pathname,
+      format = /\[ebook\]/i.test(title) ? "digital" : "print";
+    const titleLabel = title.match(/\((light novel|novel|audiobook)\)/i)?.[1];
+    if (excludedCategory || titleLabel) {
+      exclusions.push({
+        productId: path,
+        format,
+        title,
+        classification: titleLabel ?? category,
+      });
+      return;
+    }
+    const name = title.replace(/\s*\[ebook\]$/i, ""),
       parsed = names(name),
       date = isoDay.parse(clean(cells.eq(0).text()));
-    if (/\((light novel|novel|audiobook)\)/i.test(title)) return;
     const code = clean(cells.eq(3).text()).replace(/[-\s]/g, "");
-    const path = new URL(link).pathname;
     const volumeSuffix =
       name === title
         ? /-vol-\d+(?:-\d+)?\/$/
@@ -134,7 +154,7 @@ export function parseSevenSeas(html: string, archive = false) {
         sourceUrl: link,
         coverUrl: covers.get(link) ?? null,
         publisher: "Seven Seas",
-        format: /\[ebook\]/i.test(title) ? "digital" : "print",
+        format,
         edition: editionLabel(title),
         productId: path,
         seriesId: parsed.number ? path.replace(volumeSuffix, "/") : path,
@@ -142,9 +162,12 @@ export function parseSevenSeas(html: string, archive = false) {
       }),
     );
   });
-  if (!out.length)
+  if (!out.length && !exclusions.length)
     throw Error("No recognized manga rows in Seven Seas listing");
-  return out;
+  return { data: out, exclusions };
+}
+export function parseSevenSeas(html: string, archive = false) {
+  return parseSevenSeasListing(html, archive).data;
 }
 export function parseKodansha(html: string) {
   const $ = load(html),
@@ -232,25 +255,28 @@ export function createPublishers(cache: Cache): MetadataProvider[] {
       });
       return {
         id: s.id,
-        version: s.id === "seven-seas" ? "3" : "2",
+        version: s.id === "seven-seas" ? "4" : "2",
         capabilities: new Set(["getCalendar"] as const),
-        async getCalendar(range, cursor) {
+        async getCalendar(range, cursor, scheduledFor) {
           const archive = s.id === "seven-seas" && cursor === "archive";
           const url = archive
             ? "https://sevenseasentertainment.com/release-dates/archive/"
             : s.url;
           const result = await transport.read(
             url,
-            s.id === "kodansha"
-              ? parseKodansha
-              : (html) => parseSevenSeas(html, archive),
+            (html) =>
+              s.id === "kodansha"
+                ? { data: parseKodansha(html), exclusions: [] }
+                : parseSevenSeasListing(html, archive),
+            scheduledFor,
           );
           return {
-            ...result,
+            fetchedAt: result.fetchedAt,
+            exclusions: result.data.exclusions,
             sourceUrl: url,
             warnings: [],
             cursor: s.id === "seven-seas" && !archive ? "archive" : undefined,
-            data: result.data.filter(
+            data: result.data.data.filter(
               (r) => !r.date || (r.date >= range.from && r.date <= range.to),
             ),
           };

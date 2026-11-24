@@ -50,6 +50,34 @@ test("authenticated catalog API preserves manual editions and filters confirmed 
         return res.json();
       };
       await t.test(
+        "publisher jobs retain older reconciliation warnings behind newer heartbeats",
+        async () => {
+          await db.query(`INSERT INTO ${schema}.job_runs(id,source,state,started_at,detail) VALUES
+          ('warning','seven-seas','completed',now()-interval '2 hours','Reconcile product Y'),
+          ('clean','seven-seas','completed',now(),'No warnings')`);
+          await db.query(`INSERT INTO ${schema}.job_runs(id,source,state,started_at)
+          SELECT 'health-' || n,'catalog-health','completed',now()-n*interval '1 minute'
+          FROM generate_series(1,51) n`);
+          const recent = await req("jobs");
+          assert.equal(recent.items.length, 50);
+          assert.equal(recent.items[0].id, "clean");
+          assert.ok(
+            recent.items.every((run: { id: string }) => run.id !== "warning"),
+          );
+          const publisher = await req("jobs?scope=publisher");
+          assert.deepEqual(
+            publisher.items.map((run: { id: string; detail: string }) => [
+              run.id,
+              run.detail,
+            ]),
+            [
+              ["clean", "No warnings"],
+              ["warning", "Reconcile product Y"],
+            ],
+          );
+        },
+      );
+      await t.test(
         "serves request and response contracts for catalog and Comic Vine clients",
         async () => {
           const { paths } = await req("openapi.json");
@@ -216,15 +244,22 @@ test("authenticated catalog API preserves manual editions and filters confirmed 
       await req("releases/" + initial.id + "/tracking", "PUT", {
         status: "owned",
       });
-      await req("releases/manual", "POST", {
-        ...base,
-        productId: "stable",
-        sourceUrl: "https://example.org/calendar",
-        title: "Other identity",
-        isbn: "9783161484100",
-        number: "2",
-        date: "2029-07-02",
+      const conflictingUpdate = await app.inject({
+        method: "POST",
+        url: "/api/v1/releases/manual",
+        headers,
+        payload: {
+          ...base,
+          productId: "stable",
+          sourceUrl: "https://example.org/calendar",
+          title: "Other identity",
+          isbn: "9783161484100",
+          number: "2",
+          date: "2029-07-02",
+        },
       });
+      assert.equal(conflictingUpdate.statusCode, 409);
+      assert.equal(conflictingUpdate.json().existingReleaseId, initial.id);
       const kept = await req("releases/" + initial.id);
       assert.equal(kept.title, base.title);
       assert.equal(kept.isbn13, "9780306406157");
@@ -352,6 +387,90 @@ test("authenticated catalog API preserves manual editions and filters confirmed 
         headers,
       });
       assert.equal(blocked.statusCode, 409);
+      await t.test(
+        "manual ISBN identity conflicts return the tracked release and preserve both submissions",
+        async () => {
+          const isbn = "9780306406157";
+          const payload = { ...base, productId: isbn, isbn };
+          const { id } = await req("releases/manual", "POST", payload);
+          await req("releases/" + id + "/tracking", "PUT", { status: "owned" });
+          const res = await app.inject({
+            method: "POST",
+            url: "/api/v1/releases/manual",
+            headers,
+            payload: {
+              ...payload,
+              seriesId: "other-series",
+              series: "Other series",
+              number: "3",
+              title: "Other volume",
+            },
+          });
+          assert.equal(res.statusCode, 409);
+          assert.equal(res.json().existingReleaseId, id);
+          assert.match(res.json().error, /conflict/i);
+          const release = await req("releases/" + id);
+          assert.equal(release.tracking, "owned");
+          assert.equal(release.title, payload.title);
+          assert.equal(release.number_label, "1");
+          assert.deepEqual(
+            release.conflicts.map((c: { field: string }) => c.field).sort(),
+            ["number", "seriesId"],
+          );
+          assert.ok(
+            release.claims.some(
+              (c: { field: string; value: unknown }) =>
+                c.field === "title" && c.value === "Other volume",
+            ),
+          );
+        },
+      );
+      await t.test(
+        "a corrected source series title and its prior alias find the original follow",
+        async () => {
+          const { candidate } = await import("../packages/providers");
+          const { ingest } = await import("../packages/db/catalog");
+          const old = candidate.parse({
+            ...base,
+            seriesId: "publisher-series",
+            productId: "onix-record-1",
+            series: "Original Label",
+          });
+          const corrected = { ...old, series: "Revised Label" };
+          const t1 = "2026-02-01T00:00:00Z",
+            t2 = "2026-02-02T00:00:00Z",
+            t3 = "2026-02-03T00:00:00Z";
+          await ingest("viz-onix", "1", old, t1);
+          const id = (await req("series?query=Original%20Label")).items[0].id;
+          await req("series/follow", "POST", { seriesId: id, follow: true });
+          await ingest("viz-onix", "1", corrected, t3);
+          await ingest("viz-onix", "1", old, t1);
+          await ingest(
+            "viz-onix",
+            "1",
+            { ...old, productId: "onix-record-2", number: "2" },
+            t2,
+          );
+          await ingest(
+            "viz-onix",
+            "1",
+            { ...corrected, productId: "onix-record-3", number: "3" },
+            "2026-02-04T00:00:00Z",
+          );
+          for (const q of ["Original%20Label", "Revised%20Label"]) {
+            const result = await req("series?followed=true&query=" + q);
+            assert.equal(result.items.length, 1);
+            assert.partialDeepStrictEqual(result.items[0], {
+              id,
+              title: corrected.series,
+              followed: true,
+              volumes: 3,
+            });
+          }
+          const rows = await req("releases?query=Revised%20Label");
+          assert.equal(rows.items.length, 3);
+        },
+      );
       await t.test(
         "date history and changed activity include both ends of an undated publication period",
         async () => {

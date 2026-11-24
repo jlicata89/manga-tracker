@@ -48,6 +48,34 @@ test("robots and validated responses are cached", async () => {
     );
   assert.equal(requests.length, 2);
 });
+test("a daily tick waits for a delayed fetch's cache expiry and reads the changed listing", async (t) => {
+  const start = Date.UTC(2026, 0, 1);
+  const day = 86400000;
+  const delay = 5 * 60000;
+  t.mock.timers.enable({ apis: ["Date"], now: start + delay });
+  const { transport, requests } = mock([
+    new Response(""),
+    new Response("first"),
+    new Response(""),
+    new Response("updated"),
+  ]);
+  const url = "https://example.test/calendar";
+  assert.equal((await transport.read(url, String, start)).data, "first");
+  const secondTick = start + day;
+  t.mock.timers.setTime(secondTick);
+  assert.equal((await transport.read(url, String)).data, "first");
+  await assert.rejects(
+    transport.read(url, String, secondTick),
+    (e: unknown) =>
+      e instanceof PublisherCooldown && e.retryAt === secondTick + delay,
+  );
+  assert.equal(requests.length, 2);
+  t.mock.timers.setTime(secondTick + delay);
+  assert.equal((await transport.read(url, String, secondTick)).data, "updated");
+  // Replaying a later page of the same scheduled job reuses its refreshed listing.
+  assert.equal((await transport.read(url, String, secondTick)).data, "updated");
+  assert.equal(requests.length, 4);
+});
 test("disallowed URLs and hosts issue no catalog request", async () => {
   const { transport, requests } = mock([
     new Response("User-agent: *\nDisallow: /"),

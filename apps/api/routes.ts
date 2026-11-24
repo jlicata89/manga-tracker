@@ -2,7 +2,7 @@ import type { FastifyInstance } from "fastify";
 import type { Queue } from "bullmq";
 import { z } from "zod";
 import { pool } from "../../packages/db";
-import { ingest } from "../../packages/db/catalog";
+import { ingest, ManualIdentityConflict } from "../../packages/db/catalog";
 import { sources } from "../../packages/providers/publishers";
 import { candidate } from "../../packages/providers";
 import {
@@ -295,17 +295,33 @@ export function catalogRoutes(app: FastifyInstance, queue: Queue) {
         "Date and precision must both be supplied or both be null. ISBNs must pass the ISBN-13 checksum. Source and cover URLs must use HTTPS.",
       ),
       status: 201,
-      errors: [400, 409],
+      errors: [
+        400,
+        [
+          409,
+          z.object({
+            error: z.string(),
+            existingReleaseId: z.uuid().optional(),
+          }),
+        ],
+      ],
     }),
     async (req, reply) => {
       const input = candidate.parse(req.body);
-      const releaseId = await ingest(
-        "manual",
-        "1",
-        input,
-        new Date().toISOString(),
-      );
-      return reply.code(201).send({ id: releaseId });
+      try {
+        const releaseId = await ingest(
+          "manual",
+          "1",
+          input,
+          new Date().toISOString(),
+        );
+        return reply.code(201).send({ id: releaseId });
+      } catch (error) {
+        if (!(error instanceof ManualIdentityConflict)) throw error;
+        return reply
+          .code(409)
+          .send({ error: error.message, existingReleaseId: error.releaseId });
+      }
     },
   );
 }

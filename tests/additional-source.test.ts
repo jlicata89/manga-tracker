@@ -75,6 +75,54 @@ test("VIZ feed excludes other publishers, countries, languages, and novel subjec
   assert.equal(result.data.length, 0);
   assert.equal(result.skipped, 4);
 });
+test("VIZ imports full and split distinctive product and series titles in the same delivery", () => {
+  const reference = book(2)
+    .replace(
+      "<TitleText>Example volume 2</TitleText>",
+      "<TitlePrefix>The</TitlePrefix><TitleWithoutPrefix>Example volume 2</TitleWithoutPrefix>",
+    )
+    .replace(
+      "<TitleOfSeries>Example</TitleOfSeries>",
+      "<Title><TitleType>01</TitleType><TitlePrefix>The</TitlePrefix><TitleWithoutPrefix>Example</TitleWithoutPrefix></Title>",
+    );
+  const short = book(3)
+    .replace(
+      "<Title><TitleType>01</TitleType><TitleText>Example volume 3</TitleText></Title>",
+      "<title><b202>01</b202><b030>An</b030><b031>Example volume 3</b031></title>",
+    )
+    .replace(
+      "<TitleOfSeries>Example</TitleOfSeries>",
+      "<title><b202>01</b202><b030>An</b030><b031>Example</b031></title>",
+    );
+  assert.deepEqual(
+    parseVizOnix(feed(book(1), reference, short)).data.map((r) => [
+      r.title,
+      r.series,
+    ]),
+    [
+      ["Example volume 1", "Example"],
+      ["The Example volume 2", "The Example"],
+      ["An Example volume 3", "An Example"],
+    ],
+  );
+});
+test("only indefinite postponement explicitly withdraws an omitted publication date", () => {
+  const undated = book(1).replace(
+    /<PublicationDate>.*?<\/PublicationDate>/,
+    "",
+  );
+  const record = (xml: string) => parseVizOnix(feed(xml)).data[0];
+  assert.equal(record(undated).dateWithdrawn, undefined);
+  assert.equal(
+    record(
+      undated.replace(
+        "<PublishingStatus>02</PublishingStatus>",
+        "<b394>03</b394>",
+      ),
+    ).dateWithdrawn,
+    true,
+  );
+});
 test("VIZ subject classification reads ONIX 2.1 reference and short code tags", () => {
   const main = "<BASICMainSubject>YAF010010</BASICMainSubject>";
   const subjects = [

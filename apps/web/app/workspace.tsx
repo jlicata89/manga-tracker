@@ -10,7 +10,7 @@ import {
   Wait,
   useResource,
 } from "./components";
-import { api, day, offset, type Book } from "./client";
+import { allPages, api, day, offset, type Book } from "./client";
 function Dashboard() {
   const [windowDays, span] = useState("30"),
     [only, follow] = useState(false);
@@ -18,15 +18,14 @@ function Dashboard() {
     () =>
       Promise.all([
         api<Record<string, number>>("dashboard"),
-        api<{ items: Book[] }>(
-          "releases?" +
-            new URLSearchParams({
-              scope: "upcoming",
-              from: day(new Date()),
-              to: day(offset(new Date(), Number(windowDays))),
-              limit: "20",
-              followed: String(only),
-            }),
+        allPages<Book>(
+          "releases",
+          new URLSearchParams({
+            scope: "upcoming",
+            from: day(new Date()),
+            to: day(offset(new Date(), Number(windowDays))),
+            followed: String(only),
+          }),
         ),
       ]),
     windowDays + only,
@@ -65,7 +64,7 @@ function Dashboard() {
               Followed only
             </label>
           </div>
-          <Rows books={data[1].items} />
+          <Rows books={data[1]} />
           <a href="#/calendar">Open release calendar →</a>
         </>
       ) : (

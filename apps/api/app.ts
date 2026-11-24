@@ -135,13 +135,22 @@ export async function buildApp() {
     ),
     dashboard,
   );
-  app.get("/api/v1/jobs", contract(items(jobRun)), async () => ({
-    items: (
-      await pool.query(
-        "SELECT * FROM job_runs ORDER BY started_at DESC LIMIT 50",
-      )
-    ).rows,
-  }));
+  const jobFilters = z.object({
+    scope: z.enum(["all", "publisher"]).optional(),
+  });
+  app.get(
+    "/api/v1/jobs",
+    contract(items(jobRun), { query: jobFilters, errors: [400] }),
+    async (req) => {
+      const { scope } = jobFilters.parse(req.query);
+      const { rows } = await pool.query(
+        `SELECT * FROM job_runs WHERE ($1 = 'all' OR source <> 'catalog-health')
+         ORDER BY started_at DESC LIMIT 50`,
+        [scope ?? "all"],
+      );
+      return { items: rows };
+    },
+  );
   app.get("/api/v1/openapi.json", async () => app.swagger());
   return app;
 }

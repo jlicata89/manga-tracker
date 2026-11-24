@@ -170,6 +170,7 @@ export function Manual() {
 }
 export function Jobs() {
   const [rev, set] = useState(0);
+  const [scope, setScope] = useState("all");
   const { data, error } = useResource(
     () =>
       api<{
@@ -181,13 +182,20 @@ export function Jobs() {
           detail: string;
           started_at: string;
         }[];
-      }>("jobs"),
-    String(rev),
+      }>("jobs?scope=" + scope),
+    scope + rev,
   );
   return (
     <>
       <div className="heading">
         <h1>Background jobs</h1>
+        <label>
+          Job type
+          <select value={scope} onChange={(e) => setScope(e.target.value)}>
+            <option value="all">All jobs</option>
+            <option value="publisher">Publisher syncs</option>
+          </select>
+        </label>
         <button className="secondary" onClick={() => set((i) => i + 1)}>
           Refresh
         </button>

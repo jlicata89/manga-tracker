@@ -39,6 +39,13 @@ const statuses: Record<string, ReleaseCandidate["status"]> = {
 function value(node: Nodes, names: string) {
   return node.children(names).first().text().trim();
 }
+function titleText(title: Nodes) {
+  const full = value(title, "TitleText,b203");
+  if (full) return full;
+  const prefix = value(title, "TitlePrefix,b030");
+  const rest = value(title, "TitleWithoutPrefix,b031");
+  return prefix && rest ? prefix + " " + rest : "";
+}
 function validateXml(xml: string) {
   if (Buffer.byteLength(xml) > maxFeedBytes)
     throw Error("ONIX feed exceeds 8 MiB");
@@ -148,17 +155,15 @@ function readProduct($: CheerioAPI, p: Nodes): ReleaseCandidate | null {
   const productId = value(p, "RecordReference,a001");
   if (!productId)
     throw Error("VIZ product is missing its ONIX record reference");
-  const title = value(
-    matches(p, "Title,title", "TitleType,b202", "01"),
-    "TitleText,b203",
+  const title = titleText(
+    matches(p, "Title,title", "TitleType,b202", "01").first(),
   );
   const seriesNode = p.children("Series,series");
   if (seriesNode.length > 1) throw Error("Ambiguous VIZ series association");
   const series =
     value(seriesNode, "TitleOfSeries,b018") ||
-    value(
-      matches(seriesNode, "Title,title", "TitleType,b202", "01"),
-      "TitleText,b203",
+    titleText(
+      matches(seriesNode, "Title,title", "TitleType,b202", "01").first(),
     ) ||
     title;
   const seriesKey = seriesNode
@@ -191,6 +196,8 @@ function readProduct($: CheerioAPI, p: Nodes): ReleaseCandidate | null {
     websites
       .map((el) => officialLink(value($(el), "ProductWebsiteLink,f123")))
       .find(Boolean) ?? null;
+  const status = statuses[value(p, "PublishingStatus,b394")] ?? "unknown";
+  const date = publicationDate(value(p, "PublicationDate,b003"));
   return candidate.parse({
     seriesId,
     productId,
@@ -206,9 +213,10 @@ function readProduct($: CheerioAPI, p: Nodes): ReleaseCandidate | null {
     sourceUrl,
     coverUrl: null,
     description: null,
-    ...publicationDate(value(p, "PublicationDate,b003")),
+    ...date,
+    ...(status === "delayed" && date.date === null && { dateWithdrawn: true }),
     dateKind: "publication",
-    status: statuses[value(p, "PublishingStatus,b394")] ?? "unknown",
+    status,
   });
 }
 export function parseVizOnix(xml: string) {
@@ -233,7 +241,7 @@ export function parseVizOnix(xml: string) {
 export function createVizOnix(file: string): MetadataProvider {
   return {
     id: "viz-onix",
-    version: "1",
+    version: "2",
     capabilities: new Set(["getCalendar"]),
     async getCalendar(range) {
       const handle = await open(

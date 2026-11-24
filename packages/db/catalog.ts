@@ -1,10 +1,10 @@
 import type { PoolClient } from "pg";
 import { pool, transaction } from "./index";
 import { candidate, isbn, type ReleaseCandidate } from "../providers";
-async function saveClaims(
+export async function saveClaims(
   c: PoolClient,
   releaseId: string,
-  r: ReleaseCandidate,
+  r: Partial<ReleaseCandidate> & { classification?: string },
   source: string,
   version: string,
   fetchedAt: string,
@@ -16,12 +16,20 @@ async function saveClaims(
   await c.query(
     `INSERT INTO metadata_claims(release_id,field,value,source,source_url,fetched_at,parser_version)
  SELECT $1,x.field,x.value,$2,$3,$4,$5 FROM jsonb_to_recordset($6) x(field text,value jsonb)
- WHERE x.value IS DISTINCT FROM (SELECT m.value FROM metadata_claims m WHERE m.release_id=$1 AND m.field=x.field AND m.source=$2 AND m.source_url IS NOT DISTINCT FROM $3 ORDER BY m.fetched_at DESC LIMIT 1)`,
+ WHERE NOT EXISTS (SELECT 1 FROM metadata_claims m WHERE m.release_id=$1 AND m.field=x.field AND m.source=$2 AND m.source_url IS NOT DISTINCT FROM $3 AND m.fetched_at=$4 AND m.value=x.value)
+ AND x.value IS DISTINCT FROM (SELECT m.value FROM metadata_claims m WHERE m.release_id=$1 AND m.field=x.field AND m.source=$2 AND m.source_url IS NOT DISTINCT FROM $3 AND m.fetched_at < $4 ORDER BY m.fetched_at DESC, m.id LIMIT 1)`,
     [releaseId, source, claimUrl, fetchedAt, version, JSON.stringify(claims)],
   );
 }
 export class AmbiguousProductError extends Error {
   readonly statusCode = 409;
+}
+export class ManualIdentityConflict extends Error {
+  constructor(readonly releaseId: string) {
+    super(
+      "This entry conflicts with an existing release. Check the series, edition, volume and ISBN.",
+    );
+  }
 }
 
 async function createEdition(
@@ -84,7 +92,7 @@ export async function ingest(
   warnings?: Set<string>,
 ) {
   const r = candidate.parse(input);
-  return transaction(async (c) => {
+  const result = await transaction(async (c) => {
     // Product identity is independent of a provider's mutable series and edition labels.
     await c.query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))", [
       JSON.stringify([source, r.productId, r.format]),
@@ -106,7 +114,6 @@ export async function ingest(
       );
     }
     const prev = matches.rows[0];
-    if (prev?.stale) return prev.id as string;
     const previousIsbn = prev?.isbn13 ? isbn.safeParse(prev.isbn13).data : null;
     if (prev) {
       const legacyEbook =
@@ -157,10 +164,16 @@ export async function ingest(
             ],
           );
         await saveClaims(c, prev.id, r, source, version, fetchedAt, claimUrl);
-        await c.query("UPDATE releases SET last_seen=$2 WHERE id=$1", [
-          prev.id,
-          fetchedAt,
-        ]);
+        await c.query(
+          "UPDATE releases SET last_seen=greatest(last_seen,$2) WHERE id=$1",
+          [prev.id, fetchedAt],
+        );
+        return source === "manual"
+          ? new ManualIdentityConflict(prev.id)
+          : (prev.id as string);
+      }
+      if (prev.stale) {
+        await saveClaims(c, prev.id, r, source, version, fetchedAt, claimUrl);
         return prev.id as string;
       }
     }
@@ -174,7 +187,7 @@ export async function ingest(
       prev?.date_kind === r.dateKind || (wasPublication && publication);
     // Promotion selects the publication's own date and precision, even when unknown.
     const useIncomingEvent =
-      (publication && !wasPublication) ||
+      (publication && (!wasPublication || r.dateWithdrawn === true)) ||
       (r.date &&
         r.precision &&
         !downgradeKind &&
@@ -187,8 +200,22 @@ export async function ingest(
     const precision = useIncomingEvent
       ? r.precision
       : (prev?.precision ?? null);
+    const editionId = prev?.edition_id ?? (await createEdition(c, source, r));
+    await c.query(
+      `WITH previous AS (
+          SELECT s.id,s.work_id,s.title,s.language FROM publication_series s JOIN editions e ON e.series_id=s.id
+          WHERE e.id=$1 AND s.source_id=$2 AND (s.title_observed_at IS NULL OR s.title_observed_at < $3)
+          FOR UPDATE OF s
+        ), updated AS (
+          UPDATE publication_series s SET title=$4,title_observed_at=$3 FROM previous p WHERE s.id=p.id
+          RETURNING p.work_id,p.title,p.language
+        )
+        INSERT INTO work_aliases(work_id,title,language)
+        SELECT work_id,title,language FROM updated WHERE title<>$4 ON CONFLICT(work_id,title) DO NOTHING`,
+      [editionId, r.seriesId, fetchedAt, r.series],
+    );
     const values = [
-      prev?.edition_id ?? (await createEdition(c, source, r)),
+      editionId,
       source,
       r.productId,
       r.title,
@@ -205,10 +232,10 @@ export async function ingest(
     ];
     const release = (
       await c.query(
-        `INSERT INTO releases(edition_id,source,source_id,title,number_label,isbn13,release_date,precision,date_kind,status,source_url,cover_url,description,last_seen)
- VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) ON CONFLICT(edition_id,source,source_id) DO UPDATE SET
+        `INSERT INTO releases(edition_id,source,source_id,title,number_label,isbn13,release_date,precision,date_kind,status,source_url,cover_url,description,last_seen,classification_seen)
+ VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$14) ON CONFLICT(edition_id,source,source_id) DO UPDATE SET
  title=excluded.title,number_label=coalesce(excluded.number_label,releases.number_label),isbn13=excluded.isbn13, release_date=excluded.release_date,precision=excluded.precision,date_kind=excluded.date_kind,
- status=CASE WHEN excluded.status='unknown' THEN releases.status ELSE excluded.status END,source_url=coalesce(excluded.source_url,releases.source_url),cover_url=coalesce(excluded.cover_url,releases.cover_url),description=coalesce(excluded.description,releases.description),last_seen=excluded.last_seen RETURNING id`,
+ status=CASE WHEN excluded.status='unknown' THEN releases.status ELSE excluded.status END,source_url=coalesce(excluded.source_url,releases.source_url),cover_url=coalesce(excluded.cover_url,releases.cover_url),description=coalesce(excluded.description,releases.description),last_seen=excluded.last_seen,classification_seen=excluded.last_seen RETURNING id`,
         values,
       )
     ).rows[0];
@@ -227,6 +254,8 @@ export async function ingest(
     await saveClaims(c, release.id, r, source, version, fetchedAt, claimUrl);
     return release.id as string;
   });
+  if (result instanceof ManualIdentityConflict) throw result;
+  return result;
 }
 export async function dashboard() {
   return (

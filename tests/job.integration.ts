@@ -7,7 +7,11 @@ import { Queue, QueueEvents, Worker } from "bullmq";
 import pg from "pg";
 import { redisConnection } from "../packages/config";
 import type { MetadataProvider, ReleaseCandidate } from "../packages/providers";
-import { ProviderTransport } from "../packages/providers/transport";
+import {
+  ProviderTransport,
+  PublisherCooldown,
+} from "../packages/providers/transport";
+import { parseSevenSeasListing } from "../packages/providers/publishers";
 
 test(
   "a replacement worker retries the same sync job, retains tracking and records the final outcome",
@@ -49,6 +53,7 @@ test(
       { timeout: 15000 },
     );
     const { catalogProcessor } = await import("../apps/worker/process");
+    const { sync } = await import("../apps/worker/sync");
     const { ingest } = await import("../packages/db/catalog");
     const release: ReleaseCandidate = {
       seriesId: "fixture-series",
@@ -200,7 +205,18 @@ test(
         };
       },
     };
-    const second = workerFor(recovered, denied, throttled, ambiguous);
+    const scheduledTicks: (number | undefined)[] = [];
+    const daily: MetadataProvider = {
+      ...recovered,
+      id: "fixture-daily",
+      async getCalendar(range, cursor, scheduledFor) {
+        scheduledTicks.push(scheduledFor);
+        if (scheduledTicks.length === 1)
+          throw new PublisherCooldown(Date.now() + 100);
+        return recovered.getCalendar!(range, cursor);
+      },
+    };
+    const second = workerFor(recovered, denied, throttled, ambiguous, daily);
     const finished = job.waitUntilFinished(events, 10000);
     const secondRun = second.run();
     try {
@@ -215,6 +231,148 @@ test(
         release_date: "2028-01-24",
         status: "owned",
       });
+      const listingUrl = "https://sevenseasentertainment.com/release-dates/";
+      const row = (key: string, title: string, date: string) =>
+        `<tr><td>${date}</td><td><a href="/books/${key}/">${title}</a></td><td>Manga</td><td></td></tr>`;
+      const runListing = (rows: string, observed: string) =>
+        sync({ name: "seven-seas", updateProgress: async () => {} }, [
+          {
+            ...recovered,
+            id: "seven-seas",
+            async getCalendar() {
+              return {
+                ...parseSevenSeasListing("<table>" + rows + "</table>"),
+                fetchedAt: observed,
+                sourceUrl: listingUrl,
+                warnings: [],
+              };
+            },
+          },
+        ]);
+      await t.test(
+        "contradictory rows retain their evidence and preserve the last unambiguous release on replay",
+        async () => {
+          const product = "snapshot-vol-1";
+          const prior = row(product, "Snapshot Vol. 1", "2028-01-01");
+          const conflict =
+            row(product, "Snapshot Vol. 1", "2028-12-01") +
+            row(product, "Snapshot Vol. 1", "2028-12-08");
+          await runListing(prior, "2027-01-01");
+          for (let replay = 0; replay < 2; replay++) {
+            const result = await runListing(conflict, "2027-01-02");
+            assert.match(
+              result,
+              /Reconcile contradictory seven-seas listing for \/books\/snapshot-vol-1\//,
+            );
+            const { rows } = await pool.query(`SELECT release_date,
+            (SELECT count(*)::int FROM release_date_changes WHERE release_id=r.id) changes,
+            (SELECT array_agg(value #>> '{}' ORDER BY value) FROM metadata_claims WHERE release_id=r.id AND field='date') dates
+            FROM catalog_releases r WHERE source='seven-seas' AND source_id='/books/snapshot-vol-1/'`);
+            assert.deepEqual(rows, [
+              {
+                release_date: "2028-01-01",
+                changes: 0,
+                dates: ["2028-01-01", "2028-12-01", "2028-12-08"],
+              },
+            ]);
+          }
+          // A contradiction on first discovery has no authoritative date or canonical row.
+          await runListing(
+            conflict.replaceAll(product, "new-vol-1"),
+            "2027-01-02",
+          );
+          assert.equal(
+            (
+              await pool.query(
+                "SELECT 1 FROM releases WHERE source_id='/books/new-vol-1/'",
+              )
+            ).rowCount,
+            0,
+          );
+          assert.equal(
+            (
+              await pool.query(
+                "SELECT 1 FROM publisher_listing_issues WHERE product_id='/books/new-vol-1/'",
+              )
+            ).rowCount,
+            2,
+          );
+        },
+      );
+      await t.test(
+        "explicit Seven Seas exclusions hide matching editions, retain ownership and respect observation time",
+        async () => {
+          const key = "classified-vol-1";
+          const eligible = row(key, "Classified Vol. 1", "2028-12-01");
+          const unrelated = row(
+            "unrelated-vol-1",
+            "Other Vol. 1",
+            "2028-12-02",
+          );
+          const excluded = row(
+            key,
+            "Classified (Light Novel) Vol. 1",
+            "2028-12-01",
+          );
+          const path = "/books/classified-vol-1/";
+          await runListing(eligible + unrelated, "2027-01-01");
+          await pool.query(
+            "INSERT INTO manual_tracking(release_id,status) SELECT id,'owned' FROM releases WHERE source_id=$1",
+            [path],
+          );
+          const visible = async () =>
+            (
+              await pool.query(
+                "SELECT source_id FROM catalog_releases WHERE source_id IN ($1,'/books/unrelated-vol-1/') ORDER BY source_id",
+                [path],
+              )
+            ).rows.map((r) => r.source_id);
+          assert.match(
+            await runListing(eligible + excluded, "2027-01-02"),
+            /Reconcile contradictory/,
+          );
+          assert.deepEqual(await visible(), [path, "/books/unrelated-vol-1/"]);
+          assert.ok(
+            !(
+              await pool.query("SELECT * FROM catalog_releases LIMIT 0")
+            ).fields.some((field) => field.name === "classification_seen"),
+          );
+          await runListing(excluded + unrelated, "2027-01-03");
+          await runListing(eligible, "2027-01-02");
+          assert.deepEqual(await visible(), ["/books/unrelated-vol-1/"]);
+          assert.deepEqual(
+            (
+              await pool.query(
+                `SELECT m.status,c.value FROM releases r JOIN manual_tracking m ON m.release_id=r.id
+          JOIN metadata_claims c ON c.release_id=r.id WHERE r.source_id=$1 AND c.field='classification' AND c.source_url=$2`,
+                [path, listingUrl],
+              )
+            ).rows,
+            [{ status: "owned", value: "Light Novel" }],
+          );
+          await runListing(eligible, "2027-01-04");
+          await runListing(excluded, "2027-01-03");
+          assert.deepEqual(await visible(), [path, "/books/unrelated-vol-1/"]);
+        },
+      );
+      await t.test(
+        "the daily publisher schedule carries the same tick through a delay and manual jobs omit it",
+        async () => {
+          const scheduled = await queue.upsertJobScheduler(
+            "daily-" + daily.id,
+            { every: 86400000 },
+            { name: daily.id },
+          );
+          await scheduled.waitUntilFinished(events, 10000);
+          assert.equal(scheduledTicks.length, 2);
+          assert.ok(Number.isFinite(scheduledTicks[0]));
+          assert.equal(scheduledTicks[0], scheduledTicks[1]);
+          const manual = await queue.add(daily.id, {});
+          await manual.waitUntilFinished(events, 10000);
+          assert.equal(scheduledTicks.length, 3);
+          assert.equal(scheduledTicks[2], undefined);
+        },
+      );
       await t.test(
         "job history retains every ambiguous product identifier",
         async () => {

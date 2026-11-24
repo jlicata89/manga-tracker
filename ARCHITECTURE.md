@@ -11,6 +11,8 @@ Each ingestion transaction locks the provider, product identifier and format bef
 
 A conflict advances the time of the last observation in the same transaction as its evidence. Older snapshots cannot then change canonical metadata. When an undated publication supersedes a dated preorder, the publication date and precision become unknown and the preorder date remains available in source claims.
 
+Older deliveries can contribute previously unseen claims and conflicts with their original timestamps and citations. A newer source-scoped series title updates the series in place and preserves its former title as a searchable alias. A conflicting manual submission commits its evidence and returns HTTP 409 with the existing release ID. An explicit ONIX indefinite postponement clears the canonical publication date and records the transition.
+
 ## Decision 3 • Source isolation
 packages/providers defines capabilities and validated data. Each source owns its access policy, parser version and stable identifiers. Cache validated responses, bound requests and retry temporary failures. Source failures leave the catalog available. Credentials stay server-side. The worker records job outcomes in PostgreSQL. Synthetic test catalogs are opt-in.
 
@@ -24,4 +26,6 @@ Phase 3 introduces read-only discovery and incremental fingerprints. An independ
 
 ## Decision 5 • Verified source access
 Seven Seas and Kodansha share a typed transport and have separate parsers. The Seven Seas adapter reads the current and archive tables as separate pages and records the observed listing for each claim. The publisher product path and format identify a volume within that source. The schema can preserve contradictory observations while excluding a category conflict from calendar queries. Publisher backoff deadlines, validated HTTP responses and queue state persist separately. The allowed browser origin and session expiry are checked by the API regardless of the UI.
-Simple component CSS and Node's built-in test runner cover this initial application without an extra CSS compiler or test runtime. PostgreSQL integration suites create private schemas. CI disables live collectors and uses one explicitly seeded development record for browser checks.
+Within each listing, the worker groups observations by product and format before ingestion. It retains conflicting rows with their citation and flags the product for reconciliation. Explicit exclusions are dated so that replaying an older classification cannot undo a later correction. Scheduled HTTP jobs carry their original tick through delayed retries and revalidate each cached page at expiry.
+
+Simple component CSS and Node's built-in test runner cover this initial application without an extra CSS compiler or test runtime. PostgreSQL integration suites create private schemas. CI disables live collectors and seeds scheduled and cancelled editions for browser checks.

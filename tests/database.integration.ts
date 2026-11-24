@@ -99,6 +99,132 @@ test("migrations, concurrent synchronization, edition separation, claims and man
       pool.query("INSERT INTO manual_tracking VALUES($1,'made-up')", [digital]),
     );
     await t.test(
+      "older snapshots retain their dated evidence and identity conflicts exactly once",
+      async () => {
+        const current = {
+          ...r,
+          productId: "archive-product",
+          title: "Current title",
+        };
+        const latest = "2026-10-02T00:00:00Z",
+          earlier = "2026-10-01T00:00:00Z";
+        const recentUrl = "https://example.org/current",
+          archiveUrl = "https://example.org/archive";
+        const id = await ingest("test", "1", current, latest, recentUrl);
+        await pool.query("INSERT INTO manual_tracking VALUES($1,'owned')", [
+          id,
+        ]);
+        const old = { ...current, title: "Earlier title", date: "2026-09-15" };
+        for (let i = 0; i < 2; i++) {
+          await ingest("test", "1", old, earlier, archiveUrl);
+          await ingest(
+            "test",
+            "1",
+            { ...old, number: "7" },
+            earlier,
+            archiveUrl,
+          );
+        }
+        assert.deepEqual(
+          (
+            await pool.query(
+              "SELECT value,source_url,fetched_at=$2 AS earlier FROM metadata_claims WHERE release_id=$1 AND field='title' ORDER BY fetched_at",
+              [id, earlier],
+            )
+          ).rows,
+          [
+            { value: old.title, source_url: archiveUrl, earlier: true },
+            { value: current.title, source_url: recentUrl, earlier: false },
+          ],
+        );
+        assert.deepEqual(
+          (
+            await pool.query(
+              "SELECT field,source_url,observed_at=$2 AS earlier FROM release_identity_conflicts WHERE release_id=$1",
+              [id, earlier],
+            )
+          ).rows,
+          [{ field: "number", source_url: archiveUrl, earlier: true }],
+        );
+        assert.deepEqual(
+          (
+            await pool.query(
+              "SELECT title, release_date, last_seen=$2 AS latest,m.status AS tracking FROM releases r JOIN manual_tracking m ON m.release_id=r.id WHERE r.id=$1",
+              [id, latest],
+            )
+          ).rows,
+          [
+            {
+              title: current.title,
+              release_date: current.date,
+              latest: true,
+              tracking: "owned",
+            },
+          ],
+        );
+      },
+    );
+    await t.test(
+      "a VIZ indefinite postponement clears the previous date, retains tracking and replays once",
+      async () => {
+        const { parseVizOnix } =
+          await import("../packages/providers/additional/viz-onix");
+        const delivery = (status: string, date: string) =>
+          parseVizOnix(`<ONIXMessage release="2.1"><Product>
+        <RecordReference>postponed</RecordReference><NotificationType>03</NotificationType><ProductForm>BC</ProductForm>
+        <Title><TitleType>01</TitleType><TitleText>Postponed volume</TitleText></Title>
+        <Language><LanguageRole>01</LanguageRole><LanguageCode>eng</LanguageCode></Language>
+        <Publisher><PublishingRole>01</PublishingRole><PublisherName>VIZ Media LLC</PublisherName></Publisher>
+        <CountryOfPublication>US</CountryOfPublication><BASICMainSubject>YAF010010</BASICMainSubject>
+        <PublishingStatus>${status}</PublishingStatus>${date}
+        </Product></ONIXMessage>`).data[0];
+        const id = await ingest(
+          "viz-onix",
+          "1",
+          delivery("02", "<PublicationDate>20270309</PublicationDate>"),
+          "2026-10-01T00:00:00Z",
+        );
+        await pool.query("INSERT INTO manual_tracking VALUES($1,'owned')", [
+          id,
+        ]);
+        const withheld = delivery("03", "");
+        for (let i = 0; i < 2; i++)
+          await ingest("viz-onix", "1", withheld, "2026-10-02T00:00:00Z");
+        assert.deepEqual(
+          (
+            await pool.query(
+              "SELECT r.status,release_date,precision,m.status AS tracking FROM releases r JOIN manual_tracking m ON m.release_id=r.id WHERE r.id=$1",
+              [id],
+            )
+          ).rows,
+          [
+            {
+              status: "delayed",
+              release_date: null,
+              precision: null,
+              tracking: "owned",
+            },
+          ],
+        );
+        assert.deepEqual(
+          (
+            await pool.query(
+              "SELECT previous_date,new_date,previous_precision,new_precision FROM release_date_changes WHERE release_id=$1",
+              [id],
+            )
+          ).rows,
+          [
+            {
+              previous_date: "2027-03-09",
+              new_date: null,
+              previous_precision: "day",
+              new_precision: null,
+            },
+          ],
+        );
+      },
+    );
+    await t.test(
       "identity conflicts advance last_seen and block stale canonical updates",
       async (t) => {
         const base = { ...r, productId: "conflict-watermark" };

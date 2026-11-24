@@ -22,6 +22,7 @@ export const candidate = z
     number: z.string().max(80).nullable(),
     isbn: isbn.nullable(),
     date: isoDay.nullable(),
+    dateWithdrawn: z.literal(true).optional(),
     precision: z.enum(["day", "month", "year"]).nullable(),
     dateKind: z.enum([
       "on-sale",
@@ -45,6 +46,14 @@ export const candidate = z
   .refine(
     (r) => Boolean(r.date) === Boolean(r.precision),
     "Date precision required with date",
+  )
+  .refine(
+    (r) =>
+      !r.dateWithdrawn ||
+      (r.date === null &&
+        r.dateKind === "publication" &&
+        r.status === "delayed"),
+    "A withdrawn date requires an undated, delayed publication",
   );
 export type ReleaseCandidate = z.infer<typeof candidate>;
 export type ProviderResult<T> = {
@@ -52,6 +61,12 @@ export type ProviderResult<T> = {
   sourceUrl: string;
   fetchedAt: string;
   warnings: string[];
+  exclusions?: {
+    productId: string;
+    format: ReleaseCandidate["format"];
+    title: string;
+    classification: string;
+  }[];
   cursor?: string;
 };
 export interface MetadataProvider {
@@ -63,6 +78,7 @@ export interface MetadataProvider {
   getCalendar?(
     range: { from: string; to: string },
     cursor?: string,
+    scheduledFor?: number,
   ): Promise<ProviderResult<ReleaseCandidate[]>>;
   searchSeries?(
     query: string,

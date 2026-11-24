@@ -22,8 +22,22 @@ const sample: ReleaseCandidate = {
   description: null,
 };
 try {
-  await ingest("fixture", "1", sample, new Date().toISOString());
-  console.log("Seeded synthetic development release");
+  const observed = new Date().toISOString();
+  await ingest("fixture", "1", sample, observed);
+  await ingest(
+    "fixture",
+    "1",
+    {
+      ...sample,
+      productId: "sample-cancelled",
+      title: "Example series Vol. 0 (cancelled)",
+      number: "0",
+      date: "2026-11-01",
+      status: "cancelled",
+    },
+    observed,
+  );
+  console.log("Seeded scheduled and cancelled development releases");
 } finally {
   await pool.end();
 }
