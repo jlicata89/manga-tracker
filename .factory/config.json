@@ -1,0 +1,19 @@
+{
+  "baseBranch": "main",
+  "requireHumanMerge": true,
+  "publish": "manual",
+  "maxImplementationAttempts": 5,
+  "maxReviewAttempts": 3,
+  "maxReviewFixAttempts": 2,
+  "maxQuotaInterruptions": 20,
+  "buildCommands": [
+    ["C:\\Program Files\\nodejs\\npm.cmd", "ci"],
+    ["C:\\Program Files\\nodejs\\npm.cmd", "run", "build"]
+  ],
+  "testCommands": [
+    ["C:\\Program Files\\nodejs\\npm.cmd", "test"],
+    ["docker", "compose", "up", "-d", "--build", "--wait"],
+    ["docker", "compose", "exec", "-T", "api", "node", "--import", "tsx", "--test", "tests/database.integration.ts", "tests/calendar-api.integration.ts", "tests/job.integration.ts", "tests/worker-health.integration.ts"],
+    ["docker", "compose", "down", "--volumes"]
+  ]
+}
