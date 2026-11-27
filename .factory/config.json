@@ -7,13 +7,31 @@
   "maxReviewFixAttempts": 2,
   "maxQuotaInterruptions": 20,
   "buildCommands": [
-    ["C:\\Program Files\\nodejs\\npm.cmd", "ci"],
-    ["C:\\Program Files\\nodejs\\npm.cmd", "run", "build"]
+    [
+      "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+      "-NoLogo",
+      "-NoProfile",
+      "-NonInteractive",
+      "-Command",
+      "$s = (git show origin/main:scripts/factory-validate.ps1) -join [Environment]::NewLine; if ($LASTEXITCODE -ne 0 -or -not $s) { Write-Host 'OPERATIONAL: scripts/factory-validate.ps1 is not on origin/main'; exit 127 }; & ([scriptblock]::Create($s)) -Stage Static; exit $LASTEXITCODE"
+    ]
   ],
   "testCommands": [
-    ["C:\\Program Files\\nodejs\\npm.cmd", "test"],
-    ["docker", "compose", "up", "-d", "--build", "--wait"],
-    ["docker", "compose", "exec", "-T", "api", "node", "--import", "tsx", "--test", "tests/database.integration.ts", "tests/calendar-api.integration.ts", "tests/job.integration.ts", "tests/worker-health.integration.ts"],
-    ["docker", "compose", "down", "--volumes"]
+    [
+      "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+      "-NoLogo",
+      "-NoProfile",
+      "-NonInteractive",
+      "-Command",
+      "$s = (git show origin/main:scripts/factory-validate.ps1) -join [Environment]::NewLine; if ($LASTEXITCODE -ne 0 -or -not $s) { Write-Host 'OPERATIONAL: scripts/factory-validate.ps1 is not on origin/main'; exit 127 }; & ([scriptblock]::Create($s)) -Stage Unit; exit $LASTEXITCODE"
+    ],
+    [
+      "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+      "-NoLogo",
+      "-NoProfile",
+      "-NonInteractive",
+      "-Command",
+      "$s = (git show origin/main:scripts/factory-validate.ps1) -join [Environment]::NewLine; if ($LASTEXITCODE -ne 0 -or -not $s) { Write-Host 'OPERATIONAL: scripts/factory-validate.ps1 is not on origin/main'; exit 127 }; & ([scriptblock]::Create($s)) -Stage Integration; exit $LASTEXITCODE"
+    ]
   ]
 }
