@@ -111,6 +111,17 @@ export const release = z.object({
   date_changed: z.boolean(),
 });
 export const releaseDetail = release.extend({
+  excluded: z.boolean(),
+  listing_issues: z.array(
+    z.object({
+      issue: z.enum(["contradiction", "exclusion"]),
+      source_url: text,
+      parser_version: text,
+      first_seen: timestamp,
+      last_seen: timestamp,
+      observation: z.record(text, z.unknown()),
+    }),
+  ),
   claims: z.array(
     z.object({
       field: text,

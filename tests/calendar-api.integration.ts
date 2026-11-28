@@ -426,6 +426,112 @@ test("authenticated catalog API preserves manual editions and filters confirmed 
         },
       );
       await t.test(
+        "a release exposes pre-discovery listing evidence and remains manageable after exclusion",
+        async () => {
+          const { candidate } = await import("../packages/providers");
+          const { ingest } = await import("../packages/db/catalog");
+          const { recordListingIssue } =
+            await import("../packages/db/snapshot");
+          const source = "seven-seas",
+            version = "4";
+          const row = candidate.parse({
+            ...base,
+            seriesId: "retained",
+            productId: "/books/retained/",
+            title: "Retained edition",
+            date: "2030-01-03",
+          });
+          const earlier = ["2030-01-01", "2030-01-02"].map((date) => ({
+            ...row,
+            date,
+          }));
+          const t1 = "2029-01-01T00:00:00.000Z",
+            t2 = "2029-01-02T00:00:00.000Z",
+            t3 = "2029-01-03T00:00:00.000Z";
+          const archive = "https://example.org/archive",
+            current = "https://example.org/current";
+          await recordListingIssue(
+            source,
+            version,
+            earlier,
+            t1,
+            archive,
+            "contradiction",
+          );
+          const id = await ingest(source, version, row, t2, current);
+          const path = "releases/" + id;
+          const before = await req(path);
+          assert.equal(before.excluded, false);
+          assert.deepEqual(before.changes, []);
+          assert.deepEqual(
+            before.listing_issues
+              .map((i: { observation: { date: string } }) => i.observation.date)
+              .sort(),
+            earlier.map((r) => r.date),
+          );
+          for (const i of before.listing_issues) {
+            assert.equal(i.issue, "contradiction");
+            assert.equal(i.source_url, archive);
+            assert.equal(i.first_seen, t1);
+            assert.equal(i.last_seen, t1);
+            assert.equal(i.parser_version, version);
+          }
+          assert.ok(
+            before.claims.some(
+              (c: { value: string; source_url: string }) =>
+                c.value === row.date && c.source_url === current,
+            ),
+          );
+          await recordListingIssue(
+            source,
+            version,
+            earlier,
+            t1,
+            archive,
+            "contradiction",
+          );
+          await ingest(source, version, row, t2, current);
+          const replayed = await req(path);
+          assert.deepEqual(replayed.listing_issues, before.listing_issues);
+          assert.deepEqual(replayed.changes, []);
+          await req(path + "/tracking", "PUT", { status: "owned" });
+          const excluded = {
+            format: row.format,
+            productId: row.productId,
+            title: row.title,
+            classification: "Light Novel",
+          };
+          await recordListingIssue(
+            source,
+            version,
+            [excluded],
+            t3,
+            current,
+            "exclusion",
+          );
+          const query = "&query=Retained%20edition";
+          assert.deepEqual(
+            (await req("releases?scope=calendar&tracking=owned" + query)).items,
+            [],
+          );
+          assert.deepEqual((await req("releases?scope=all" + query)).items, []);
+          const owned = "releases?scope=all&tracking=owned" + query;
+          assert.equal((await req(owned)).items[0].id, id);
+          const retained = await req(path);
+          assert.equal(retained.excluded, true);
+          assert.equal(retained.tracking, "owned");
+          assert.equal(retained.classification_seen, undefined);
+          assert.partialDeepStrictEqual(retained.listing_issues[0], {
+            issue: "exclusion",
+            source_url: current,
+            observation: excluded,
+          });
+          await req(path + "/tracking", "PUT", { status: null });
+          assert.deepEqual((await req(owned)).items, []);
+          assert.equal((await req(path)).tracking, null);
+        },
+      );
+      await t.test(
         "a corrected source series title and its prior alias find the original follow",
         async () => {
           const { candidate } = await import("../packages/providers");
@@ -435,6 +541,7 @@ test("authenticated catalog API preserves manual editions and filters confirmed 
             seriesId: "publisher-series",
             productId: "onix-record-1",
             series: "Original Label",
+            title: "First Light",
           });
           const corrected = { ...old, series: "Revised Label" };
           const t1 = "2026-02-01T00:00:00Z",
@@ -466,6 +573,14 @@ test("authenticated catalog API preserves manual editions and filters confirmed 
               followed: true,
               volumes: 3,
             });
+            const calendar = await req("releases?scope=calendar&query=" + q);
+            assert.equal(calendar.items.length, 3);
+            assert.ok(
+              calendar.items.every(
+                (r: { title: string; series_id: string }) =>
+                  r.title === "First Light" && r.series_id === id,
+              ),
+            );
           }
           const rows = await req("releases?query=Revised%20Label");
           assert.equal(rows.items.length, 3);

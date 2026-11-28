@@ -155,9 +155,9 @@ function readProduct($: CheerioAPI, p: Nodes): ReleaseCandidate | null {
   const productId = value(p, "RecordReference,a001");
   if (!productId)
     throw Error("VIZ product is missing its ONIX record reference");
-  const title = titleText(
-    matches(p, "Title,title", "TitleType,b202", "01").first(),
-  );
+  const title =
+    titleText(matches(p, "Title,title", "TitleType,b202", "01").first()) ||
+    value(p, "DistinctiveTitle,b028");
   const seriesNode = p.children("Series,series");
   if (seriesNode.length > 1) throw Error("Ambiguous VIZ series association");
   const series =
@@ -214,7 +214,8 @@ function readProduct($: CheerioAPI, p: Nodes): ReleaseCandidate | null {
     coverUrl: null,
     description: null,
     ...date,
-    ...(status === "delayed" && date.date === null && { dateWithdrawn: true }),
+    ...((status === "delayed" || status === "cancelled") &&
+      date.date === null && { dateWithdrawn: true }),
     dateKind: "publication",
     status,
   });
@@ -241,7 +242,7 @@ export function parseVizOnix(xml: string) {
 export function createVizOnix(file: string): MetadataProvider {
   return {
     id: "viz-onix",
-    version: "2",
+    version: "3",
     capabilities: new Set(["getCalendar"]),
     async getCalendar(range) {
       const handle = await open(

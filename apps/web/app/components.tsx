@@ -197,6 +197,11 @@ export function ReleasePage({ id }: { id: string }) {
             {b.publisher} · {b.format} · {b.edition}
           </p>
           <h1>{b.title}</h1>
+          {b.excluded && (
+            <p>
+              Publisher classification excludes this edition from the calendar.
+            </p>
+          )}
           <a href={"#/series/" + b.series_id}>{b.series}</a>
           <p>
             {b.date_kind} · {dateLabel(b.release_date, b.precision)} ·{" "}
@@ -210,6 +215,37 @@ export function ReleasePage({ id }: { id: string }) {
           </div>
         </div>
       </div>
+      {b.listing_issues.length > 0 && (
+        <section>
+          <h2>Publisher listing evidence</h2>
+          {b.listing_issues.map((issue, i) => (
+            <details key={i}>
+              <summary>
+                {issue.issue === "exclusion"
+                  ? "Classification exclusion"
+                  : "Contradictory listing"}{" "}
+                · {new Date(issue.last_seen).toLocaleDateString()}
+              </summary>
+              <p>
+                {sourceCitation(issue.source_url, "Source")} · Parser{" "}
+                {issue.parser_version}
+              </p>
+              <p>
+                First observed {new Date(issue.first_seen).toLocaleString()} ·
+                Last observed {new Date(issue.last_seen).toLocaleString()}
+              </p>
+              <dl>
+                {Object.entries(issue.observation).map(([field, value]) => (
+                  <div key={field}>
+                    <dt>{field}</dt>
+                    <dd>{value === null ? "Unknown" : String(value)}</dd>
+                  </div>
+                ))}
+              </dl>
+            </details>
+          ))}
+        </section>
+      )}
       {b.conflicts?.length > 0 && (
         <section aria-labelledby="identity-conflicts">
           <h2 id="identity-conflicts">Identity conflicts</h2>

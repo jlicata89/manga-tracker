@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import pg from "pg";
 import { randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { readFile } from "node:fs/promises";
+import { readdir, readFile } from "node:fs/promises";
 import type { ReleaseCandidate } from "../packages/providers";
 test("migrations, concurrent synchronization, edition separation, claims and manual ownership", async (t) => {
   const url = new URL(process.env.DATABASE_URL!);
@@ -165,65 +165,214 @@ test("migrations, concurrent synchronization, edition separation, claims and man
       },
     );
     await t.test(
-      "a VIZ indefinite postponement clears the previous date, retains tracking and replays once",
+      "reaffirmations survive late evidence and exact replays",
       async () => {
-        const { parseVizOnix } =
-          await import("../packages/providers/additional/viz-onix");
-        const delivery = (status: string, date: string) =>
-          parseVizOnix(`<ONIXMessage release="2.1"><Product>
-        <RecordReference>postponed</RecordReference><NotificationType>03</NotificationType><ProductForm>BC</ProductForm>
+        const product = { ...r, productId: "reaffirmed" };
+        const first = "2026-10-01",
+          late = "2026-10-02",
+          last = "2026-10-03";
+        const id = await ingest("test", "1", product, first);
+        for (let i = 0; i < 2; i++) {
+          await ingest("test", "1", product, last);
+          await ingest("test", "1", { ...product, title: "Other title" }, late);
+          await ingest("test", "2", product, last);
+        }
+        assert.deepEqual(
+          (
+            await pool.query(
+              "SELECT fetched_at::date AS day, value, parser_version FROM metadata_claims WHERE release_id=$1 AND field='title' ORDER BY fetched_at,parser_version",
+              [id],
+            )
+          ).rows,
+          [
+            { day: first, value: r.title, parser_version: "1" },
+            { day: late, value: "Other title", parser_version: "1" },
+            { day: last, value: r.title, parser_version: "1" },
+            { day: last, value: r.title, parser_version: "2" },
+          ],
+        );
+        assert.equal(
+          (await pool.query("SELECT title FROM releases WHERE id=$1", [id]))
+            .rows[0].title,
+          r.title,
+        );
+      },
+    );
+    await t.test(
+      "a clean classification newer than an exclusion survives a later identity conflict in either arrival order",
+      async () => {
+        const { recordListingIssue } = await import("../packages/db/snapshot");
+        for (const conflictFirst of [false, true]) {
+          const product = {
+            ...r,
+            productId: "classification-" + conflictFirst,
+            isbn: "9780306406157",
+          };
+          const id = await ingest("seven-seas", "1", product, "2026-10-01");
+          await recordListingIssue(
+            "seven-seas",
+            "1",
+            [
+              {
+                productId: product.productId,
+                format: product.format,
+                title: product.title,
+                classification: "Light Novel",
+              },
+            ],
+            "2026-10-02",
+            product.sourceUrl!,
+            "exclusion",
+          );
+          const clean = () => ingest("seven-seas", "1", product, "2026-10-03");
+          const conflict = () =>
+            ingest(
+              "seven-seas",
+              "1",
+              { ...product, isbn: "9783161484100" },
+              "2026-10-04",
+            );
+          if (conflictFirst) {
+            await conflict();
+            await clean();
+          } else {
+            await clean();
+            await conflict();
+          }
+          assert.deepEqual(
+            (
+              await pool.query(
+                "SELECT isbn13,last_seen::date AS latest,classification_seen::date AS classified FROM releases WHERE id=$1 AND id IN (SELECT id FROM catalog_releases)",
+                [id],
+              )
+            ).rows,
+            [
+              {
+                isbn13: product.isbn,
+                latest: "2026-10-04",
+                classified: "2026-10-03",
+              },
+            ],
+          );
+        }
+      },
+    );
+    await t.test(
+      "classification upgrade distinguishes rejected observations from legacy accepted classifications",
+      async () => {
+        const db = await pool.connect();
+        try {
+          await db.query("BEGIN");
+          const legacy = schema + "_upgrade";
+          await db.query("CREATE SCHEMA " + legacy);
+          await db.query("SET LOCAL search_path=" + legacy);
+          const dir = new URL("../packages/db/migrations/", import.meta.url);
+          const migrate = async (name: string) =>
+            db.query(await readFile(new URL(name, dir), "utf8"));
+          for (const name of (await readdir(dir))
+            .filter((n) => n.endsWith(".sql") && n < "012")
+            .sort())
+            await migrate(name);
+          await db.query(`
+          WITH work AS (INSERT INTO works(title) VALUES ('Legacy') RETURNING id),
+          publisher AS (INSERT INTO publishers(name) VALUES('Seven Seas') RETURNING id),
+          series AS (INSERT INTO publication_series(work_id,publisher_id,title,language,market,source,source_id)
+            SELECT work.id,publisher.id,'Legacy','en','US','seven-seas','legacy' FROM work,publisher RETURNING id),
+          edition AS (INSERT INTO editions(series_id,format,label) SELECT id,'print','standard' FROM series RETURNING id)
+          INSERT INTO releases(edition_id,source,source_id,title,date_kind,status,number_label,last_seen)
+            SELECT id,'seven-seas',key,key,'publication','scheduled','1','2026-10-03' FROM edition,unnest(ARRAY['conflict','control']) key;
+          INSERT INTO metadata_claims(release_id,field,value,source,source_url,fetched_at,parser_version)
+            SELECT id,'number','"1"','seven-seas','https://example.org/list','2026-10-01','1' FROM releases;
+          INSERT INTO metadata_claims(release_id,field,value,source,source_url,fetched_at,parser_version)
+            SELECT id,'number','"2"','seven-seas','https://example.org/list','2026-10-03','1' FROM releases WHERE source_id='conflict';
+          INSERT INTO release_identity_conflicts(release_id,field,canonical_value,observed_value,source_url,observed_at)
+            SELECT id,'number','1','2','https://example.org/list','2026-10-03' FROM releases WHERE source_id='conflict';
+        `);
+          await migrate("012_listing_issues.sql");
+          await migrate("013_classification_evidence.sql");
+          await db.query(`INSERT INTO publisher_listing_issues(source,product_id,format,issue,source_url,parser_version,observation,observation_hash,first_seen,last_seen)
+          SELECT source,source_id,'print','exclusion','https://example.org/archive','1','{}',sha256('evidence'),'2026-10-02','2026-10-02' FROM releases`);
+          assert.deepEqual(
+            (await db.query("SELECT source_id FROM catalog_releases")).rows,
+            [{ source_id: "control" }],
+          );
+          assert.equal(
+            (await db.query("SELECT count(*)::int AS count FROM releases"))
+              .rows[0].count,
+            2,
+          );
+        } finally {
+          await db.query("ROLLBACK");
+          db.release();
+        }
+      },
+    );
+    for (const [code, status] of [
+      ["03", "delayed"],
+      ["01", "cancelled"],
+    ])
+      await t.test(
+        "VIZ status " +
+          code +
+          " clears the previous date, retains tracking and replays once",
+        async () => {
+          const { parseVizOnix } =
+            await import("../packages/providers/additional/viz-onix");
+          const delivery = (status: string, date: string) =>
+            parseVizOnix(`<ONIXMessage release="2.1"><Product>
+        <RecordReference>withdrawn-${code}</RecordReference><NotificationType>03</NotificationType><ProductForm>BC</ProductForm>
         <Title><TitleType>01</TitleType><TitleText>Postponed volume</TitleText></Title>
         <Language><LanguageRole>01</LanguageRole><LanguageCode>eng</LanguageCode></Language>
         <Publisher><PublishingRole>01</PublishingRole><PublisherName>VIZ Media LLC</PublisherName></Publisher>
         <CountryOfPublication>US</CountryOfPublication><BASICMainSubject>YAF010010</BASICMainSubject>
         <PublishingStatus>${status}</PublishingStatus>${date}
         </Product></ONIXMessage>`).data[0];
-        const id = await ingest(
-          "viz-onix",
-          "1",
-          delivery("02", "<PublicationDate>20270309</PublicationDate>"),
-          "2026-10-01T00:00:00Z",
-        );
-        await pool.query("INSERT INTO manual_tracking VALUES($1,'owned')", [
-          id,
-        ]);
-        const withheld = delivery("03", "");
-        for (let i = 0; i < 2; i++)
-          await ingest("viz-onix", "1", withheld, "2026-10-02T00:00:00Z");
-        assert.deepEqual(
-          (
-            await pool.query(
-              "SELECT r.status,release_date,precision,m.status AS tracking FROM releases r JOIN manual_tracking m ON m.release_id=r.id WHERE r.id=$1",
-              [id],
-            )
-          ).rows,
-          [
-            {
-              status: "delayed",
-              release_date: null,
-              precision: null,
-              tracking: "owned",
-            },
-          ],
-        );
-        assert.deepEqual(
-          (
-            await pool.query(
-              "SELECT previous_date,new_date,previous_precision,new_precision FROM release_date_changes WHERE release_id=$1",
-              [id],
-            )
-          ).rows,
-          [
-            {
-              previous_date: "2027-03-09",
-              new_date: null,
-              previous_precision: "day",
-              new_precision: null,
-            },
-          ],
-        );
-      },
-    );
+          const id = await ingest(
+            "viz-onix",
+            "1",
+            delivery("02", "<PublicationDate>20270309</PublicationDate>"),
+            "2026-10-01T00:00:00Z",
+          );
+          await pool.query("INSERT INTO manual_tracking VALUES($1,'owned')", [
+            id,
+          ]);
+          const withheld = delivery(code, "");
+          for (let i = 0; i < 2; i++)
+            await ingest("viz-onix", "1", withheld, "2026-10-02T00:00:00Z");
+          assert.deepEqual(
+            (
+              await pool.query(
+                "SELECT r.status,release_date,precision,m.status AS tracking FROM releases r JOIN manual_tracking m ON m.release_id=r.id WHERE r.id=$1",
+                [id],
+              )
+            ).rows,
+            [
+              {
+                status,
+                release_date: null,
+                precision: null,
+                tracking: "owned",
+              },
+            ],
+          );
+          assert.deepEqual(
+            (
+              await pool.query(
+                "SELECT previous_date,new_date,previous_precision,new_precision FROM release_date_changes WHERE release_id=$1",
+                [id],
+              )
+            ).rows,
+            [
+              {
+                previous_date: "2027-03-09",
+                new_date: null,
+                previous_precision: "day",
+                new_precision: null,
+              },
+            ],
+          );
+        },
+      );
     await t.test(
       "identity conflicts advance last_seen and block stale canonical updates",
       async (t) => {

@@ -12,6 +12,7 @@ import {
   PublisherCooldown,
 } from "../packages/providers/transport";
 import { parseSevenSeasListing } from "../packages/providers/publishers";
+import { parseVizOnix } from "../packages/providers/additional/viz-onix";
 
 test(
   "a replacement worker retries the same sync job, retains tracking and records the final outcome",
@@ -232,8 +233,8 @@ test(
         status: "owned",
       });
       const listingUrl = "https://sevenseasentertainment.com/release-dates/";
-      const row = (key: string, title: string, date: string) =>
-        `<tr><td>${date}</td><td><a href="/books/${key}/">${title}</a></td><td>Manga</td><td></td></tr>`;
+      const row = (key: string, title: string, date: string, isbn = "") =>
+        `<tr><td>${date}</td><td><a href="/books/${key}/">${title}</a></td><td>Manga</td><td>${isbn}</td></tr>`;
       const runListing = (rows: string, observed: string) =>
         sync({ name: "seven-seas", updateProgress: async () => {} }, [
           {
@@ -249,6 +250,142 @@ test(
             },
           },
         ]);
+      await t.test(
+        "either order of complementary listing rows yields the same ISBN; inconsistent ISBNs require review",
+        async () => {
+          for (const reverse of [false, true]) {
+            const key = "complementary-" + reverse;
+            const path = "/books/" + key + "/";
+            const rows = ["", "9780306406157"].map((isbn) =>
+              row(key, "Complementary Vol. 1", "2028-01-01", isbn),
+            );
+            const run = (items: string[], at: string) =>
+              runListing((reverse ? [...items].reverse() : items).join(""), at);
+            assert.equal(
+              await run(rows, "2027-01-01"),
+              "1 edition releases checked",
+            );
+            const isbn = async () =>
+              (
+                await pool.query(
+                  "SELECT isbn13 FROM releases WHERE source_id=$1",
+                  [path],
+                )
+              ).rows;
+            assert.deepEqual(await isbn(), [{ isbn13: "9780306406157" }]);
+            assert.match(
+              await run(
+                [
+                  ...rows.slice(1),
+                  row(
+                    key,
+                    "Complementary Vol. 1",
+                    "2028-01-01",
+                    "9783161484100",
+                  ),
+                ],
+                "2027-01-02",
+              ),
+              /Reconcile contradictory/,
+            );
+            assert.deepEqual(await isbn(), [{ isbn13: "9780306406157" }]);
+            assert.equal(
+              (
+                await pool.query(
+                  "SELECT 1 FROM publisher_listing_issues WHERE product_id=$1 AND issue='contradiction'",
+                  [path],
+                )
+              ).rowCount,
+              2,
+            );
+          }
+        },
+      );
+      await t.test(
+        "a VIZ delivery with competing series titles preserves the established name, evidence and follow in either order",
+        async () => {
+          for (const reverse of [false, true]) {
+            const seriesKey = "title-conflict-" + reverse;
+            const book = (num: number, series: string) => `<Product>
+              <RecordReference>${seriesKey}-${num}</RecordReference><NotificationType>03</NotificationType><ProductForm>BC</ProductForm>
+              <Title><TitleType>01</TitleType><TitleText>Volume ${num}</TitleText></Title>
+              <Series><SeriesIdentifier><SeriesIDType>01</SeriesIDType><IDValue>${seriesKey}</IDValue></SeriesIdentifier><TitleOfSeries>${series}</TitleOfSeries></Series>
+              <Language><LanguageRole>01</LanguageRole><LanguageCode>eng</LanguageCode></Language>
+              <Publisher><PublishingRole>01</PublishingRole><PublisherName>VIZ Media</PublisherName></Publisher>
+              <CountryOfPublication>US</CountryOfPublication><BASICMainSubject>YAF010010</BASICMainSubject></Product>`;
+            const deliver = (books: string[], at: string) =>
+              sync({ name: "viz-onix", updateProgress: async () => {} }, [
+                {
+                  ...recovered,
+                  id: "viz-onix",
+                  async getCalendar() {
+                    const xml =
+                      '<ONIXMessage release="2.1">' +
+                      (reverse ? [...books].reverse() : books).join("") +
+                      "</ONIXMessage>";
+                    return {
+                      data: parseVizOnix(xml).data,
+                      fetchedAt: at,
+                      sourceUrl: "urn:fixture:titles:" + at,
+                      warnings: [],
+                    };
+                  },
+                },
+              ]);
+            const series = async () =>
+              (
+                await pool.query(
+                  "SELECT id,title,work_id FROM publication_series WHERE source='viz-onix' AND source_id=$1",
+                  [JSON.stringify(["01", "", seriesKey])],
+                )
+              ).rows[0];
+            const competing = [book(1, "Eastern"), book(2, "Western")];
+            assert.match(
+              await deliver(competing, "2027-01-01"),
+              /Reconcile conflicting viz-onix series titles/,
+            );
+            assert.equal((await series()).title, "Series title pending");
+            await deliver([book(1, "Established")], "2027-01-02");
+            const established = await series();
+            assert.equal(established.title, "Established");
+            await pool.query("INSERT INTO follows(series_id) VALUES ($1)", [
+              established.id,
+            ]);
+            for (let replay = 0; replay < 2; replay++)
+              assert.match(
+                await deliver(competing, "2027-01-03"),
+                /Reconcile conflicting viz-onix series titles/,
+              );
+            assert.deepEqual(await series(), established);
+            assert.equal(
+              (
+                await pool.query("SELECT 1 FROM follows WHERE series_id=$1", [
+                  established.id,
+                ])
+              ).rowCount,
+              1,
+            );
+            assert.equal(
+              (
+                await pool.query(
+                  "SELECT 1 FROM work_aliases WHERE work_id=$1",
+                  [established.work_id],
+                )
+              ).rowCount,
+              0,
+            );
+            const claims = await pool.query(
+              `SELECT c.value FROM metadata_claims c JOIN releases r ON r.id=c.release_id
+               JOIN editions e ON e.id=r.edition_id WHERE e.series_id=$1 AND c.field='series' AND c.source_url=$2 ORDER BY c.value`,
+              [established.id, "urn:fixture:titles:2027-01-03"],
+            );
+            assert.deepEqual(claims.rows, [
+              { value: "Eastern" },
+              { value: "Western" },
+            ]);
+          }
+        },
+      );
       await t.test(
         "contradictory rows retain their evidence and preserve the last unambiguous release on replay",
         async () => {
@@ -343,12 +480,15 @@ test(
           assert.deepEqual(
             (
               await pool.query(
-                `SELECT m.status,c.value FROM releases r JOIN manual_tracking m ON m.release_id=r.id
-          JOIN metadata_claims c ON c.release_id=r.id WHERE r.source_id=$1 AND c.field='classification' AND c.source_url=$2`,
+                `SELECT m.status,c.value,c.fetched_at::date AS observed FROM releases r JOIN manual_tracking m ON m.release_id=r.id
+          JOIN metadata_claims c ON c.release_id=r.id WHERE r.source_id=$1 AND c.field='classification' AND c.source_url=$2 ORDER BY c.fetched_at`,
                 [path, listingUrl],
               )
             ).rows,
-            [{ status: "owned", value: "Light Novel" }],
+            [
+              { status: "owned", value: "Light Novel", observed: "2027-01-02" },
+              { status: "owned", value: "Light Novel", observed: "2027-01-03" },
+            ],
           );
           await runListing(eligible, "2027-01-04");
           await runListing(excluded, "2027-01-03");

@@ -43,6 +43,15 @@ export type Source = {
   run: { state: string; detail: string | null } | null;
 };
 export type Detail = Book & {
+  excluded: boolean;
+  listing_issues: {
+    issue: "contradiction" | "exclusion";
+    source_url: string;
+    parser_version: string;
+    first_seen: string;
+    last_seen: string;
+    observation: Record<string, unknown>;
+  }[];
   claims: {
     field: string;
     value: unknown;

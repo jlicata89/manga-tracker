@@ -106,22 +106,39 @@ test("VIZ imports full and split distinctive product and series titles in the sa
     ],
   );
 });
-test("only indefinite postponement explicitly withdraws an omitted publication date", () => {
+test("VIZ imports standalone distinctive titles alongside type-01 titles", () => {
+  const replaceTitle = (n: number, tag: string) =>
+    book(n).replace(/<Title>.*?<\/Title>/, `<${tag}>Standalone ${n}</${tag}>`);
+  const { data, skipped } = parseVizOnix(
+    feed(book(1), replaceTitle(2, "DistinctiveTitle"), replaceTitle(3, "b028")),
+  );
+  assert.equal(skipped, 0);
+  assert.deepEqual(
+    data.map((r) => [r.productId, r.title]),
+    [
+      ["book-1", "Example volume 1"],
+      ["book-2", "Standalone 2"],
+      ["book-3", "Standalone 3"],
+    ],
+  );
+});
+test("cancellation and indefinite postponement explicitly withdraw an omitted publication date", () => {
   const undated = book(1).replace(
     /<PublicationDate>.*?<\/PublicationDate>/,
     "",
   );
   const record = (xml: string) => parseVizOnix(feed(xml)).data[0];
   assert.equal(record(undated).dateWithdrawn, undefined);
-  assert.equal(
-    record(
-      undated.replace(
-        "<PublishingStatus>02</PublishingStatus>",
-        "<b394>03</b394>",
-      ),
-    ).dateWithdrawn,
-    true,
-  );
+  for (const code of ["01", "03"])
+    assert.equal(
+      record(
+        undated.replace(
+          "<PublishingStatus>02</PublishingStatus>",
+          `<b394>${code}</b394>`,
+        ),
+      ).dateWithdrawn,
+      true,
+    );
 });
 test("VIZ subject classification reads ONIX 2.1 reference and short code tags", () => {
   const main = "<BASICMainSubject>YAF010010</BASICMainSubject>";

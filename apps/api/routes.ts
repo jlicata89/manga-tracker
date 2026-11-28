@@ -52,12 +52,17 @@ const preferences = z.object({
 const trackingBody = z.object({ status: tracking.nullable() });
 const jobParams = z.object({ id: z.string().max(200) });
 const prefix = "/api/v1";
-const columns = `SELECT r.*,s.id series_id,s.title series,p.name publisher,e.format,e.label edition,
+function releaseRows(table: "releases" | "catalog_releases", detail = false) {
+  return `SELECT r.id,r.edition_id,r.source,r.source_id,r.title,r.number_label,r.isbn13,
+ r.release_date,r.precision,r.date_kind,r.status,r.source_url,r.cover_url,r.description,r.first_seen,r.last_seen,
+ ${detail ? "catalog_release_is_excluded(r,e.format) excluded," : ""}
+ s.id series_id,s.title series,p.name publisher,e.format,e.label edition,
  (f.series_id IS NOT NULL) followed,m.status tracking,
  publication_event(r.date_kind,r.status) is_publication,
  (r.status='released' AND publication_event(r.date_kind,r.status) AND upper(publication_period(r.release_date,r.precision))-1<=CURRENT_DATE AND f.series_id IS NOT NULL AND (f.preferred_format IS NULL OR f.preferred_format=e.format) AND (f.preferred_edition IS NULL OR f.preferred_edition=e.label) AND coalesce(m.status,'') NOT IN ('owned','ignored')) inferred_missing,
  EXISTS(SELECT 1 FROM release_date_changes d WHERE d.release_id=r.id) date_changed
- FROM catalog_releases r JOIN editions e ON e.id=r.edition_id JOIN publication_series s ON s.id=e.series_id JOIN publishers p ON p.id=s.publisher_id LEFT JOIN follows f ON f.series_id=s.id LEFT JOIN manual_tracking m ON m.release_id=r.id`;
+ FROM ${table} r JOIN editions e ON e.id=r.edition_id JOIN publication_series s ON s.id=e.series_id JOIN publishers p ON p.id=s.publisher_id LEFT JOIN follows f ON f.series_id=s.id LEFT JOIN manual_tracking m ON m.release_id=r.id`;
+}
 function page<T>(rows: T[], cursor: number, limit: number) {
   return {
     items: rows.slice(0, limit),
@@ -217,9 +222,17 @@ export function catalogRoutes(app: FastifyInstance, queue: Queue) {
     contract(pageOf(release), { query: filter }),
     async (req) => {
       const q = filter.parse(req.query);
+      const scope = q.scope ?? (q.from || q.to ? "calendar" : "all");
+      const table =
+        scope === "all" && q.tracking === "owned"
+          ? "releases"
+          : "catalog_releases";
       const result = await pool.query(
-        `SELECT * FROM (${columns}) a WHERE (($1::date IS NULL AND $2::date IS NULL) OR publication_period(release_date,precision) && daterange($1::date,$2::date,'[]')) AND ($12='all' OR (is_publication AND release_date IS NOT NULL)) AND ($12<>'upcoming' OR (precision='day' AND release_date>=CURRENT_DATE)) AND ($3='' OR publisher=$3) AND ($4::text IS NULL OR format=$4) AND ($5=false OR followed)
- AND (matches_title(title,$6) OR matches_title(series,$6)) AND ($7::uuid IS NULL OR series_id=$7) AND ($8::text IS NULL OR tracking=$8 OR ($8='missing' AND inferred_missing)) AND ($11::text IS NULL OR ($11='new' AND first_seen>=now()-interval '7 days') OR ($11='changed' AND date_changed)) ORDER BY release_date NULLS LAST,title,format,id LIMIT $9 OFFSET $10`,
+        `SELECT * FROM (${releaseRows(table)}) a WHERE (($1::date IS NULL AND $2::date IS NULL) OR publication_period(release_date,precision) && daterange($1::date,$2::date,'[]')) AND ($12='all' OR (is_publication AND release_date IS NOT NULL)) AND ($12<>'upcoming' OR (precision='day' AND release_date>=CURRENT_DATE)) AND ($3='' OR publisher=$3) AND ($4::text IS NULL OR format=$4) AND ($5=false OR followed)
+ AND (matches_title(title,$6) OR matches_title(series,$6) OR EXISTS(
+   SELECT 1 FROM publication_series s JOIN work_aliases alias ON alias.work_id=s.work_id
+   WHERE s.id=a.series_id AND matches_title(alias.title,$6)
+ )) AND ($7::uuid IS NULL OR series_id=$7) AND ($8::text IS NULL OR tracking=$8 OR ($8='missing' AND inferred_missing)) AND ($11::text IS NULL OR ($11='new' AND first_seen>=now()-interval '7 days') OR ($11='changed' AND date_changed)) ORDER BY release_date NULLS LAST,title,format,id LIMIT $9 OFFSET $10`,
         [
           q.from,
           q.to,
@@ -232,7 +245,7 @@ export function catalogRoutes(app: FastifyInstance, queue: Queue) {
           q.limit + 1,
           q.cursor,
           q.activity,
-          q.scope ?? (q.from || q.to ? "calendar" : "all"),
+          scope,
         ],
       );
       return page(result.rows, q.cursor, q.limit);
@@ -243,7 +256,9 @@ export function catalogRoutes(app: FastifyInstance, queue: Queue) {
     contract(releaseDetail, { params, errors: [404] }),
     async (req, reply) => {
       const { id } = params.parse(req.params);
-      const r = (await pool.query(columns + " WHERE r.id=$1", [id])).rows[0];
+      const r = (
+        await pool.query(releaseRows("releases", true) + " WHERE r.id=$1", [id])
+      ).rows[0];
       if (!r) return reply.code(404).send({ error: "not_found" });
       const claims = (
         await pool.query(
@@ -254,6 +269,14 @@ export function catalogRoutes(app: FastifyInstance, queue: Queue) {
       return {
         ...r,
         claims,
+        listing_issues: (
+          await pool.query(
+            `SELECT issue,source_url,parser_version,first_seen,last_seen,observation
+             FROM publisher_listing_issues WHERE source=$1 AND product_id=$2 AND format=$3
+             ORDER BY last_seen DESC, first_seen DESC, issue, source_url, parser_version, observation_hash`,
+            [r.source, r.source_id, r.format],
+          )
+        ).rows,
         conflicts: (
           await pool.query(
             "SELECT field,canonical_value,observed_value,source_url,observed_at FROM release_identity_conflicts WHERE release_id=$1 ORDER BY observed_at DESC",

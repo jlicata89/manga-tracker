@@ -38,7 +38,15 @@ function Dashboard() {
           <div className="stats">
             {Object.entries(data[0]).map(([key, val]) => (
               <article key={key}>
-                <span>{key === "upcoming" ? "Next 30 days" : key}</span>
+                <span>
+                  {key === "owned" ? (
+                    <a href="#/owned">Owned editions</a>
+                  ) : key === "upcoming" ? (
+                    "Next 30 days"
+                  ) : (
+                    key
+                  )}
+                </span>
                 <strong>{val}</strong>
               </article>
             ))}
@@ -70,6 +78,23 @@ function Dashboard() {
       ) : (
         <Wait error={error} />
       )}
+    </>
+  );
+}
+function OwnedEditions() {
+  const { data, error } = useResource(
+    () =>
+      allPages<Book>(
+        "releases",
+        new URLSearchParams({ scope: "all", tracking: "owned" }),
+      ),
+    "owned",
+  );
+  return (
+    <>
+      <a href="#/dashboard">← Dashboard</a>
+      <h1>Owned editions</h1>
+      {data ? <Rows books={data} /> : <Wait error={error} />}
     </>
   );
 }
@@ -109,6 +134,8 @@ export function Workspace({ logout }: { logout: () => void }) {
         <Calendar />
       ) : route === "dashboard" ? (
         <Dashboard />
+      ) : route === "owned" ? (
+        <OwnedEditions />
       ) : route === "series" ? (
         id ? (
           <SeriesPage id={id} />

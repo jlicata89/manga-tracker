@@ -16,8 +16,7 @@ export async function saveClaims(
   await c.query(
     `INSERT INTO metadata_claims(release_id,field,value,source,source_url,fetched_at,parser_version)
  SELECT $1,x.field,x.value,$2,$3,$4,$5 FROM jsonb_to_recordset($6) x(field text,value jsonb)
- WHERE NOT EXISTS (SELECT 1 FROM metadata_claims m WHERE m.release_id=$1 AND m.field=x.field AND m.source=$2 AND m.source_url IS NOT DISTINCT FROM $3 AND m.fetched_at=$4 AND m.value=x.value)
- AND x.value IS DISTINCT FROM (SELECT m.value FROM metadata_claims m WHERE m.release_id=$1 AND m.field=x.field AND m.source=$2 AND m.source_url IS NOT DISTINCT FROM $3 AND m.fetched_at < $4 ORDER BY m.fetched_at DESC, m.id LIMIT 1)`,
+ WHERE NOT EXISTS (SELECT 1 FROM metadata_claims m WHERE m.release_id=$1 AND m.field=x.field AND m.source=$2 AND m.source_url IS NOT DISTINCT FROM $3 AND m.fetched_at=$4 AND m.parser_version=$5 AND m.value=x.value)`,
     [releaseId, source, claimUrl, fetchedAt, version, JSON.stringify(claims)],
   );
 }
@@ -36,6 +35,7 @@ async function createEdition(
   c: PoolClient,
   source: string,
   r: ReleaseCandidate,
+  initialTitle: string,
 ) {
   await c.query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))", [
     JSON.stringify([source, r.seriesId]),
@@ -55,7 +55,7 @@ async function createEdition(
   if (!series) {
     const work = (
       await c.query("INSERT INTO works(title) VALUES($1) RETURNING id", [
-        r.series,
+        initialTitle,
       ])
     ).rows[0];
     series = (
@@ -64,7 +64,7 @@ async function createEdition(
         [
           work.id,
           publisher.id,
-          r.series,
+          initialTitle,
           r.language,
           r.market,
           source,
@@ -90,6 +90,7 @@ export async function ingest(
   fetchedAt: string,
   claimUrl = input.sourceUrl,
   warnings?: Set<string>,
+  seriesTitleConflict = false,
 ) {
   const r = candidate.parse(input);
   const result = await transaction(async (c) => {
@@ -174,6 +175,10 @@ export async function ingest(
       }
       if (prev.stale) {
         await saveClaims(c, prev.id, r, source, version, fetchedAt, claimUrl);
+        await c.query(
+          "UPDATE releases SET classification_seen=$2 WHERE id=$1 AND (classification_seen IS NULL OR classification_seen < $2)",
+          [prev.id, fetchedAt],
+        );
         return prev.id as string;
       }
     }
@@ -200,20 +205,29 @@ export async function ingest(
     const precision = useIncomingEvent
       ? r.precision
       : (prev?.precision ?? null);
-    const editionId = prev?.edition_id ?? (await createEdition(c, source, r));
-    await c.query(
-      `WITH previous AS (
-          SELECT s.id,s.work_id,s.title,s.language FROM publication_series s JOIN editions e ON e.series_id=s.id
+    const pendingTitle = "Series title pending";
+    const editionId =
+      prev?.edition_id ??
+      (await createEdition(
+        c,
+        source,
+        r,
+        seriesTitleConflict ? pendingTitle : r.series,
+      ));
+    if (!seriesTitleConflict)
+      await c.query(
+        `WITH previous AS (
+          SELECT s.id,s.work_id,s.title,s.language,s.title_observed_at FROM publication_series s JOIN editions e ON e.series_id=s.id
           WHERE e.id=$1 AND s.source_id=$2 AND (s.title_observed_at IS NULL OR s.title_observed_at < $3)
           FOR UPDATE OF s
         ), updated AS (
           UPDATE publication_series s SET title=$4,title_observed_at=$3 FROM previous p WHERE s.id=p.id
-          RETURNING p.work_id,p.title,p.language
+          RETURNING p.work_id,p.title,p.language,p.title_observed_at
         )
         INSERT INTO work_aliases(work_id,title,language)
-        SELECT work_id,title,language FROM updated WHERE title<>$4 ON CONFLICT(work_id,title) DO NOTHING`,
-      [editionId, r.seriesId, fetchedAt, r.series],
-    );
+        SELECT work_id,title,language FROM updated WHERE title<>$4 AND (title<>$5 OR title_observed_at IS NOT NULL) ON CONFLICT(work_id,title) DO NOTHING`,
+        [editionId, r.seriesId, fetchedAt, r.series, pendingTitle],
+      );
     const values = [
       editionId,
       source,

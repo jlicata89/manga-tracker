@@ -131,3 +131,38 @@ Migration 011 initializes the series title observation timestamp from claims tha
 The previous image reproduced failures in manual conflict reporting, date withdrawal, stale claims, ONIX split titles, the daily cache boundary, publisher job filtering and dashboard pagination. Verification used the isolated `manga-review-pr1` project with live publisher traffic disabled. `npm run check` passed TypeScript, ESLint and Prettier. `npm test` passed 25/25. `docker compose up -d --build --wait` upgraded the previous database and brought the production build to readiness.
 
 `node --import tsx --test tests/database.integration.ts tests/calendar-api.integration.ts tests/job.integration.ts tests/worker-health.integration.ts` passed 26/26 against PostgreSQL and Redis. After `npm run seed`, `node node_modules/@playwright/test/cli.js test` passed 8/8 in Edge. `node tests/restart.integration.mjs mark`, `docker compose up -d --force-recreate --wait` and `node tests/restart.integration.mjs verify` confirmed that ownership and follows survived recreation and restored the fixture. The next step is the configured automatic re-review, subject to Copilot quota.
+
+## PR #1 follow-up review corrections (MT-12 to MT-21), 28 November
+
+The review of `92a4385` posted on 24 November reported ten findings, MT-12 through MT-21. A correction for them was found uncommitted in the main worktree, last modified on 25 November and not recorded here. It was carried over unchanged into the separate worktree `manga-tracker-pr1-fix`, on top of `4acc8d9`, and the main worktree was left untouched. Its `.factory/config.json` change was not carried over, because `main` already replaces that file. Prettier formatting was then applied to five files. The correction was reviewed against each finding and validated there.
+
+Each finding was reproduced: the new regression tests fail against the unmodified `4acc8d9` (2 unit tests and 12 integration tests) and pass with the correction.
+
+| ID | Correction | Regression |
+|---|---|---|
+| MT-12 | Release detail and the owned-editions list read every release, including excluded ones. Detail reports `excluded`. The dashboard's owned count links to a new owned-editions view. Calendar views still hide exclusions. | Own, exclude, inspect detail and unmark; the calendar and owned-calendar queries stay empty. |
+| MT-13 | Rows for the same product and format merge when their populated fields agree; `unknown` status and date kind count as unpopulated. Only incompatible values need reconciliation. | Both row orders with one missing ISBN; two distinct ISBNs produce a warning. |
+| MT-14 | Claims are stored once per observation (time, value, citation and parser version), so a reaffirmation is no longer suppressed when older evidence arrives later. | A@1, A@3, then B@2, with replays: the latest dated evidence is still A@3. |
+| MT-15 | A stale but clean listing still advances `classification_seen`. Exclusions are compared with that time, not with `last_seen`. | Accepted, exclusion, clean, then conflict, in both arrival orders: same visibility and identity. |
+| MT-16 | Migration 013 clears `classification_seen` where migration 012 copied it from a rejected identity conflict. A cleared time is treated as unknown, so any exclusion applies until a clean listing is observed again. | Upgrade fixture with a rejected day-3 conflict, beside a control with an accepted day-3 classification. |
+| MT-17 | When one delivery gives different names for the same series, the delivery does not change the series title, and the sync warns. A new series first seen that way is created as "Series title pending" until an unambiguous delivery names it. | Both XML orders: warning, established name, aliases and follow preserved. |
+| MT-18 | VIZ publishing status 01 (cancelled) with no date is an explicit withdrawal, like an indefinite postponement. The VIZ parser version is now 3. | Dated announcement, cancellation and replay: null date and precision, exactly one date change. Parser unit test. |
+| MT-19 | A standalone `DistinctiveTitle`/`b028` is used when there is no type-01 title composite. | Mixed delivery with reference and short tags; the unrelated product still imports. |
+| MT-20 | Release detail includes the publisher listing issues for its source, product and format, including contradictions recorded before the release existed. Canonical dates are unchanged. | Contradictory first listing, unambiguous second listing and replay: all dates and citations inspectable, no date change added. |
+| MT-21 | Calendar search also matches the release's work aliases. | A dated volume with a distinctive title is found under both the old and new series names. |
+
+API contract changes: `releaseDetail` gains `excluded` and `listing_issues`. The web client and the API-mocked browser fixture follow them.
+
+Migration impact: `013_classification_evidence.sql` updates only `releases.classification_seen` for Seven Seas releases matched to a rejected identity conflict. It replaces the `catalog_releases` view with one that calls the new function `catalog_release_is_excluded`. No rows are deleted and ownership, follows and date history are untouched. Rolling back requires restoring the 012 view definition; the cleared timestamps are re-established by the next clean listing.
+
+Known limitation: a series whose very first delivery names it inconsistently shows the placeholder title "Series title pending" until a consistent delivery arrives.
+
+Verification on the correction, with `scripts/factory-validate.ps1 -Stage All` from PR #10 in an isolated Compose project (no live catalog, credentials or library):
+- `npm run check` passed TypeScript, ESLint and Prettier, and `npm run build` passed.
+- Unit tests passed 26/26.
+- The guard self-test passed 40/40.
+- The PostgreSQL/API/queue/worker integration suites passed 33/33.
+- Playwright passed 8/8 in Edge.
+- The restart persistence check passed, and teardown left no Docker resources.
+
+Outstanding: independent review of this increment by a provider other than the implementer, merging the current `main` (PR #3 and, once merged, PR #10) into this branch, then owner acceptance. Phase 3 stays gated.

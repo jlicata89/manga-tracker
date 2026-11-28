@@ -6,9 +6,37 @@ import {
   recordListingIssue,
   type ListingObservation,
 } from "../../packages/db/snapshot";
-import type { MetadataProvider } from "../../packages/providers";
+import {
+  candidate,
+  type MetadataProvider,
+  type ReleaseCandidate,
+} from "../../packages/providers";
 import { createPublishers } from "../../packages/providers/publishers";
 const providers = createPublishers(providerCache);
+
+function mergeCandidates(
+  rows: ListingObservation[],
+): ReleaseCandidate | undefined {
+  const first = rows[0];
+  if (!("seriesId" in first)) return;
+  if (rows.length === 1) return first;
+  const merged = new Map<string, unknown>();
+  for (const row of rows) {
+    if (!("seriesId" in row)) return;
+    for (const [field, value] of Object.entries(row)) {
+      if (
+        value == null ||
+        ((field === "status" || field === "dateKind") && value === "unknown")
+      )
+        continue;
+      if (merged.has(field) && merged.get(field) !== value) return;
+      merged.set(field, value);
+    }
+  }
+  // Validate related fields together: a dated observation cannot supplement an explicit withdrawal.
+  return candidate.safeParse({ ...first, ...Object.fromEntries(merged) }).data;
+}
+
 export async function sync(
   job: Pick<Job, "name" | "updateProgress">,
   available: readonly MetadataProvider[] = providers,
@@ -26,6 +54,17 @@ export async function sync(
       scheduledFor,
     );
     for (const message of result.warnings) warnings.add(message);
+    const titles = new Map<string, string>();
+    const disputedSeries = new Set<string>();
+    for (const { seriesId, series } of result.data) {
+      const previous = titles.get(seriesId);
+      if (previous !== undefined && previous !== series) {
+        disputedSeries.add(seriesId);
+        warnings.add(
+          `Reconcile conflicting ${p.id} series titles for ${seriesId}`,
+        );
+      } else titles.set(seriesId, series);
+    }
     const groups = new Map<string, ListingObservation[]>();
     for (const row of [...result.data, ...(result.exclusions ?? [])]) {
       const key = JSON.stringify([row.productId, row.format]);
@@ -35,11 +74,11 @@ export async function sync(
     }
     for (const rows of groups.values()) {
       const row = rows[0];
-      const conflicting = rows.some((other) => !isDeepStrictEqual(row, other));
       const excluded = rows.every((other) => "classification" in other);
+      const merged = mergeCandidates(rows);
       try {
-        if (conflicting || excluded) {
-          if (conflicting)
+        if (!merged) {
+          if (!excluded || rows.some((other) => !isDeepStrictEqual(row, other)))
             warnings.add(
               `Reconcile contradictory ${p.id} listing for ${row.productId} (${row.format})`,
             );
@@ -51,14 +90,15 @@ export async function sync(
             result.sourceUrl,
             excluded ? "exclusion" : "contradiction",
           );
-        } else if ("seriesId" in row) {
+        } else {
           await ingest(
             p.id,
             p.version,
-            row,
+            merged,
             result.fetchedAt,
             result.sourceUrl,
             warnings,
+            disputedSeries.has(merged.seriesId),
           );
         }
       } catch (error) {

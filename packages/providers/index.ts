@@ -52,8 +52,8 @@ export const candidate = z
       !r.dateWithdrawn ||
       (r.date === null &&
         r.dateKind === "publication" &&
-        r.status === "delayed"),
-    "A withdrawn date requires an undated, delayed publication",
+        (r.status === "delayed" || r.status === "cancelled")),
+    "A withdrawn date requires an undated, delayed or cancelled publication",
   );
 export type ReleaseCandidate = z.infer<typeof candidate>;
 export type ProviderResult<T> = {

@@ -29,6 +29,8 @@ const manualBook: Detail = {
   inferred_missing: false,
   is_publication: true,
   conflicts: [],
+  excluded: false,
+  listing_issues: [],
   date_changed: false,
   claims: [],
   changes: [],
