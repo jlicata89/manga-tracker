@@ -166,3 +166,29 @@ Verification on the correction, with `scripts/factory-validate.ps1 -Stage All` f
 - The restart persistence check passed, and teardown left no Docker resources.
 
 Outstanding: independent review of this increment by a provider other than the implementer, merging the current `main` (PR #3 and, once merged, PR #10) into this branch, then owner acceptance. Phase 3 stays gated.
+
+## PR #1 external review corrections (MT-22 to MT-24), 28 November
+
+ChatGPT reviewed `8f5190c` as the external cross-provider reviewer while Codex is quota-blocked. It found MT-12 to MT-21 substantially addressed and reported three findings. Corrections are in `96c743a` and `338d263`.
+
+| ID | Disposition | Change | Regression |
+|---|---|---|---|
+| MT-22 (important) | Resolved | A work created behind a disputed first delivery is titled "Series title pending". The series title update now also renames the work, but only while the work still has the placeholder and the series being renamed was the placeholder (`title_observed_at` NULL). A curated or otherwise established work title is kept. A clean listing that arrives after the disputed one but was fetched earlier now resolves the placeholder too, because series titles carry their own observation time (`observeSeriesTitle`, also called from the stale-listing path). No placeholder alias is created and competing title claims are kept. Migration 014 repairs existing placeholder works whose series all carry one observed, non-placeholder title; it is idempotent. | `job.integration.ts`: both XML orders, an older clean listing arriving after the disputed one, and a curated work title, each checking `works.title`, `publication_series.title`, preserved series and work IDs, follows, aliases and claims. `database.integration.ts`: 014 upgrade fixture with resolved, unresolved, curated and split-title works, applied twice. |
+| MT-23 (minor) | Not applicable to current providers; deferred | Series titles are compared within one page. Seven Seas is the only provider with a cursor, and its two pages are separate documents (the release list and the archive) with their own fetch time and citation, so they are separate observations. VIZ ONIX and Kodansha return one document. Recorded in `apps/worker/sync.ts`; a provider that splits one delivery across pages must compare titles across its pages in its own task. | None needed. |
+| MT-24 (minor) | Resolved | The synthetic seed adds an owned edition that a later publisher classification excludes. | `calendar.e2e.ts`: open it from the dashboard's owned editions, inspect the exclusion notice and the listing evidence, remove ownership, check that it leaves the owned list (API and UI) and stays out of the calendar (API and UI), then restore ownership. |
+
+MT-01 to MT-21 corrections are unchanged. API contracts are unchanged.
+
+Migration impact: `014_resolved_work_titles.sql` updates only `works.title`, only where it equals the placeholder and every series of the work has the same observed title. No rows are deleted. Rolling back the code leaves the repaired titles, which are correct for the previous code too.
+
+Verification of `338d263`, with `scripts/factory-validate.ps1 -Stage All` from PR #10 at `4bdb4bc`, in an isolated Compose project with publisher traffic disabled (no live catalog, credentials, existing volumes or manga files):
+- `npm run check` and `npm run build` passed.
+- Unit tests 26/26.
+- Compose isolation guard self-test 40/40.
+- PostgreSQL, API, queue and worker integration suites 34/34.
+- Playwright 9/9 in Edge.
+- Restart persistence check passed; teardown left no Docker resources.
+
+A first run on `96c743a` failed only in the new browser test, whose locator also matched the metadata-sources list; `338d263` scopes it to the listing evidence section.
+
+Outstanding: external review of the final head by a provider other than Claude; after the owner merges PR #10, merge the latest `main` into this branch and re-run the full suite; owner acceptance. Phase 3 stays gated.
