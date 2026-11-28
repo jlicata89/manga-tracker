@@ -1,0 +1,140 @@
+# Software Factory integration
+
+AGENTS.md is the authoritative instruction source for Codex and Claude Code. CLAUDE.md imports it. This document records verified facts about the installed Software Factory and how this repository uses it. It contains no additional agent rules.
+
+Verified against Software Factory `b731b22` (`C:\software-factory\.worktrees\services`), Codex CLI 0.172.0 and Claude Code 2.1.332 on 27 November 2026. Re-verify after upgrading Software Factory.
+
+## Repository configuration
+
+`.factory/config.json` is read from `origin/main`, not from the task worktree (`RepositoryConfigurationReader`). Configuration changes take effect only after they merge. The supported keys are `baseBranch`, `buildCommands`, `testCommands`, `maxImplementationAttempts`, `maxReviewAttempts`, `maxReviewFixAttempts`, `requireHumanMerge`, `publish` (`manual` or `auto-draft`), `maxQuotaInterruptions`, `smokeTest` and `deployments`. Unknown keys are ignored without warning.
+
+| Setting | Value | Enforcement |
+|---|---|---|
+| `baseBranch` | `main` | Task branches are created from `origin/<repository default branch>` (`factory/<issue>-<slug>`). |
+| `requireHumanMerge` | `true` | Publication opens a draft PR. GitHub sync merges only when this is false. |
+| `publish` | `manual` | A task waits in ReadyForPublish until a human requests publication. |
+| `maxImplementationAttempts` | 5 | Bounds implementation and automatic validation-repair attempts. |
+| `maxReviewAttempts` | 3 | Retries a failed review invocation. |
+| `maxReviewFixAttempts` | 2 | Bounds fix rounds returned to the original implementing agent. |
+| `maxQuotaInterruptions` | 20 | After 20 quota interruptions without a successful attempt, the task moves to NeedsHuman. |
+| `deployments`, `smokeTest` | not set | No deployment provisioning and no factory smoke test. |
+
+## Validation
+
+Each build and test command runs as its own step with a 30-minute timeout, in the task worktree, with the factory's environment. Every command loads `scripts/factory-validate.ps1` from `origin/main` and runs one stage:
+
+| Factory step | Stage | Work |
+|---|---|---|
+| Build | `Static` | `npm ci`, `npm run check` (tsc, ESLint, Prettier), `npm run build` |
+| Test | `Unit` | `npm test` |
+| Test | `Integration` | Guard self-test, removal of stale validation projects, isolated Compose stack, all `tests/*.integration.ts` suites in the API container, synthetic seed, Playwright, restart persistence check |
+
+Loading the script from the base branch keeps the isolation guard and teardown out of the task branch's control. It does not contain the task's code:
+
+- `npm ci` install scripts, `npm run check`, `npm run build`, `npm test`, Playwright and `tests/restart.integration.mjs` all run from the task branch, on the host, as the owner's user.
+- They receive `COMPOSE_PROJECT_NAME` set to the disposable project and a `DOCKER_HOST` that points at a pipe that does not exist, so a bare `docker` or `docker compose` fails instead of reaching the live `manga-tracker` project. This is defense in depth only. A process that names the real endpoint (for example `docker -H npipe:////./pipe/docker_engine`) still reaches the daemon, and nothing stops it reading files or using credentials the owner's account can reach.
+- `refs/remotes/origin/main`, the source of the loaded script, is a local ref shared by every worktree. An unsandboxed agent can move it with `git update-ref` before validation runs.
+
+Review must therefore cover changes to `package.json`, `tests/` and any file that runs during validation.
+
+The commands use the absolute path of Windows PowerShell, because the factory resolves a bare executable name in the task worktree before `PATH`. The script resolves tools with `Get-Command`, which never searches the current directory.
+
+Local use:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/factory-validate.ps1 -Stage All
+```
+
+`-Stage GuardSelfTest` runs only the isolation guard self-test, which needs Docker Compose but starts no containers.
+
+### Integration isolation
+
+The script enforces isolation itself rather than trusting the checked-out compose file:
+
+- Compose project `mtval-<timestamp>-<random>` with `--project-name`, which overrides `name: manga-tracker`. A bare `docker compose` command in any checkout targets the live `manga-tracker` project and its volumes.
+- Image tags unique to the project. The live `manga-tracker-*:local` images are never rebuilt or retagged.
+- A generated `--env-file` with random passwords. The checkout's `.env` is never read and inherited database, Redis and Compose variables are removed. Publisher collection and Comic Vine are disabled.
+- Loopback web port chosen from 3200–3299. The host ports 3000, 3100, 5080, 5432 and 5433 are excluded.
+- The task's `docker-compose.yml` is rendered once with `docker compose config --no-env-resolution`. Restart policies are set to `"no"`, so a stack left by a killed run does not return after a reboot.
+- The rendered configuration is checked against an allowlist, and any key the guard does not know is rejected:
+  - Only the project's own `default` network and named volumes called `<project>_<volume>`, with no `external`, driver or IPAM options, and no aliases.
+  - No bind, pipe or undeclared mounts, `env_file`, secrets or configs.
+  - No `network_mode`, `extra_hosts`, `dns`, `links`, `external_links`, `privileged`, `cap_add`, `security_opt`, `devices`, `pid`, `ipc`, `uts`, `cgroup`, `container_name` or `labels`.
+  - Build contexts inside the checkout, Dockerfiles inside the context, the project's own image tags, and no build `network`, `ssh`, `secrets` or `additional_contexts`.
+  - One published port: web on `127.0.0.1:<port>->3000/tcp`.
+  - `DATABASE_URL` and `REDIS_URL` must point at the project's `postgres` and `redis`. No environment value may name the Docker host (`host.docker.internal`, `host-gateway`, the Docker pipe or socket). Publisher sources and the Comic Vine key must be empty.
+- Every later Compose command (start, exec, restart check) receives the checked configuration on standard input with `--file -`. No file holds it, and the task's compose file is never read again, so test code cannot change what those commands act on.
+- Before any of this, a guard self-test renders a fixed fixture through the real `docker compose config` in 40 cases (one safe baseline and 39 unsafe overrides), and asserts exit code 127 and the expected reason for each rejection. If any case is wrong, the stage stops as operational.
+- Teardown reads no compose file. It removes the containers, networks and volumes labelled with the project (a volume only if its name also starts with `<project>_`), then the two image tags, and reports leftovers. A volume of any other project is never removed, even if the task's compose file names it.
+- Steps share a 22-minute budget and teardown has 5 minutes of its own, inside the factory's 30-minute kill. When the factory kills a run anyway, its `finally` block does not run; the next Integration run removes validation projects, images and temporary directories older than 45 minutes by label and name.
+- The restart check's marker `.local/restart-check.json` is removed before `mark` and during teardown, so an interrupted run cannot fail every later run in the same worktree.
+- If the stack fails to start while another process holds the chosen port, the stage exits 127 instead of reporting a code failure.
+
+Containers can still reach services published on the host, such as the PostgreSQL that listens on `0.0.0.0:5432`, from application code that hardcodes an address. The guard checks configuration, not application code.
+
+Untagged images and build cache from validation builds are not pruned. Docker offers no prune limited to one project, and a global prune would remove other projects' data.
+
+Exit code 127 marks an operational failure (Docker unavailable, missing tool, isolation not established, guard self-test failed). The factory does not spend a repair attempt on it. The factory's `ValidationFailureClassifier` also treats any failure whose output contains `401`, `403`, `permission denied` or `no such file or directory` as operational, whatever the exit code. This repository's tests assert 401 and 403 responses, so a failing authorization test can be misclassified and skip automatic repair.
+
+### Line endings
+
+The host's system Git configuration sets `core.autocrlf=true`. Without `.gitattributes`, a fresh worktree checks out CRLF files and Prettier rejects every file. `.gitattributes` forces LF checkouts.
+
+## Agent routing
+
+Routing is fixed when a task is created from an issue labeled `factory:ready` (`AgentIssueRouter`, `CodexIssueRouter`).
+
+| Labels | Preferred agent | Class |
+|---|---|---|
+| none, or `coding:quick` (legacy `codex:luna`) | Codex | quick (`gpt-6-luna`) |
+| `coding:deep` (legacy `codex:sol`) | Codex | deep (`gpt-6-sol`) |
+| `factory:agent=pi` / `factory:agent=grok` | Pi / Grok | from class label |
+
+- No label routes a task to Claude. Claude implements only through automatic fallback, or when an operator selects it.
+- When the preferred agent is paused, at quota, unauthenticated or unavailable, the first fallback-enabled profile in configuration order is used: Codex, Claude, then Grok. Pi has fallback disabled.
+- A review fix always returns to the original implementing agent. If that agent is unavailable, the task waits for quota.
+- Issue dependencies use a line containing only `Depends on #N` or `Blocked by #N`. They are enforced only between issues that both have factory tasks. A pull request cannot be a dependency, so phase gates rest on the owner withholding `factory:ready`.
+
+## Independent review
+
+Review limitations in the installed version:
+
+1. **Review is opt-in.** It runs only when the issue has the `request-review` label, the phrase "request review" in its title or body, or the implementing agent reports risks. Otherwise the task goes straight from validation to ReadyForPublish.
+2. **Review fails open.** If the configured review profile is unknown, no reviewer is available, or all review attempts fail, the step returns success and the task reaches ReadyForPublish without a review.
+3. **No cross-provider enforcement.** The reviewer is chosen by the same fallback order as implementation, with no comparison to the implementing provider. `ReviewPreferredAgent` is `Claude` (deep class). A task Claude implements through fallback is reviewed by Claude. When Claude is unavailable, Codex can review its own work.
+4. **Review cannot approve a merge.** Findings of severity `high`, or `medium` with `acceptance-criterion` or `user-workflow` impact, go back to the implementer for up to two fix rounds and then require a human. With `requireHumanMerge: true`, every PR is a draft that only the owner merges.
+
+The owner must therefore confirm on the dashboard that a completed review by a different provider exists for the exact head commit before requesting publication or merging.
+
+## Agent permissions
+
+The global profiles in `src/Factory.Orchestrator/appsettings.json` decide agent permissions. A repository cannot override them.
+
+- Claude always runs with `--dangerously-skip-permissions`, with prompt delivery as an argument.
+- Codex runs `exec --approve-for-me`, using the workspace-write sandbox with automatic approval review. Its resume arguments include `--dangerously-bypass-approvals-and-sandbox` but are not used, because `SupportsSessionResume` is false.
+- Grok uses `--permission-mode auto --sandbox workspace` and is a fallback candidate when installed.
+- Agents run as the host Windows user. Worktree isolation is not filesystem, network or credential isolation: an agent can reach the owner's home directory, Git and GitHub credentials, Docker (including the `manga-tracker` project) and other repositories.
+
+`.claude/settings.json` adds project deny rules for secret files, merges, force pushes, destructive Git operations and destructive Docker commands, and asks before pushes, PR and issue edits, and Compose lifecycle commands. Treat it as advisory:
+
+- The command rules are `Bash(...)` prefix rules. They do not cover the PowerShell tool, and simple variants get past them (`docker compose -p manga-tracker down -v`, `docker volume remove`, `gh api .../merge`, `cat .env`).
+- Under `--dangerously-skip-permissions`, `ask` rules never prompt, and whether `deny` rules still apply has not been verified.
+
+No repository-level Codex permission file is added; its sandbox comes from the factory profile.
+
+### Software Factory limitations that block activation
+
+These are properties of the installed Software Factory and the GitHub plan. Changing them is an owner and Software Factory decision, outside this repository:
+
+- `ProcessRunner` resolves a bare command name in the working directory before `PATH`. `RepositoryConfigurationReader`, among 18 call sites, runs bare `git`, and on the verification-resume path its working directory is the task worktree (`TaskExecutor.cs`). A `git.cmd` committed in a task branch could therefore forge `.factory/config.json`, including `requireHumanMerge`. This was verified from source, not exploited.
+- Branch protection and rulesets return HTTP 403 on this repository's plan, and the repository has no CI workflows. Agents run with the owner's `gh` credentials, so only Software Factory's own `requireHumanMerge` check stands between an agent and a merge.
+
+## Activation checklist
+
+1. Merge PR #1 after independent review and owner acceptance (Phase 2 gate). Until then `main` contains no application and validation exits with code 127.
+2. Merge this integration so the validation script and configuration exist on `origin/main`.
+3. Resolve the activation blockers above: bare `git` resolution in Software Factory, and merge protection that does not rest on agent credentials.
+4. Create the `request-review` and `coding:deep` labels.
+5. Decide the review routing: in the global `ReviewPreferredAgent`, choose a provider different from the implementer, and confirm Codex is available (its availability check was timing out on 27 November 2026).
+6. For each approved issue, apply `coding:deep`, `request-review` and then `factory:ready`. Activate prerequisites before dependents.
+7. Before publication, confirm that validation passed and a completed review by a different provider exists for the exact head commit.
