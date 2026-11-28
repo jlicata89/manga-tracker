@@ -191,11 +191,14 @@ test("an owned edition excluded by publisher evidence stays inspectable until ow
     await expect(
       page.getByRole("heading", { name: "Publisher listing evidence" }),
     ).toBeVisible();
-    await page.getByText(/^Classification exclusion/).click();
-    const reason = page
-      .locator("dl div")
-      .filter({ has: page.locator("dt", { hasText: /^classification$/ }) });
-    await expect(reason.locator("dd")).toHaveText(/art book/);
+    const evidence = page.locator("section").filter({
+      has: page.getByRole("heading", { name: "Publisher listing evidence" }),
+    });
+    await evidence.getByText(/^Classification exclusion/).click();
+    await expect(
+      evidence.locator("dt").filter({ hasText: /^classification$/ }),
+    ).toBeVisible();
+    await expect(evidence.getByText("art book", { exact: true })).toBeVisible();
     await expect(page.getByLabel("Manual ownership")).toHaveValue("owned");
 
     await page.getByLabel("Manual ownership").selectOption("");
