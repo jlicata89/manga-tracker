@@ -34,8 +34,11 @@
       - Task code that runs on the host (npm scripts, Playwright, restart script) receives
         COMPOSE_PROJECT_NAME set to the disposable project and an unreachable DOCKER_HOST. This is defense in
         depth: a process that names the real Docker endpoint explicitly still reaches the daemon.
-      - Validation projects older than 45 minutes, left by runs that Software Factory killed before teardown, are
-        removed by label at the start of the stage.
+      - Each run holds an exclusive lease (%TEMP%\mtval-leases\<project>.lease) from before it creates anything
+        until its teardown ends. At the start of the stage, validation projects whose lease is released (their run
+        ended or was killed before teardown) are removed by label. A held or uncheckable lease keeps the project.
+        A project without a lease (from a script that predates leases) is removed only when its name stamp, its
+        temp directories and Docker's creation time for every resource are all older than 45 minutes.
 
     Exit codes:
       0    all requested stages passed
@@ -568,6 +571,8 @@ function Get-ProjectResources([string]$Docker, [string]$Project) {
     return $found
 }
 
+function Get-ProjectImageTags([string]$Project) { return @("${Project}-service:validation", "${Project}-web:validation") }
+
 function Remove-ProjectResources([string]$Docker, [string]$Project, [datetime]$Deadline) {
     if ($Project -notmatch $script:ProjectPattern) { Write-Warning "Refusing to remove resources of '$Project': not a validation project."; return }
     $filter = "label=com.docker.compose.project=$Project"
@@ -581,7 +586,7 @@ function Remove-ProjectResources([string]$Docker, [string]$Project, [datetime]$D
     if ($volumes.Count -gt 0) { Invoke-Tool $Docker (@('volume', 'rm') + $volumes) -AllowFailure -TimeoutMilliseconds (Get-CleanupMilliseconds $Deadline) | Out-Null }
     $networks = @(Get-DockerLines $Docker @('network', 'ls', '-q', '--filter', $filter) (Get-CleanupMilliseconds $Deadline))
     if ($networks.Count -gt 0) { Invoke-Tool $Docker (@('network', 'rm') + $networks) -AllowFailure -TimeoutMilliseconds (Get-CleanupMilliseconds $Deadline) | Out-Null }
-    foreach ($image in @("${Project}-service:validation", "${Project}-web:validation")) {
+    foreach ($image in (Get-ProjectImageTags $Project)) {
         if (@(Get-DockerLines $Docker @('image', 'ls', '-q', $image) (Get-CleanupMilliseconds $Deadline)).Count -gt 0) {
             Invoke-Tool $Docker @('image', 'rm', $image) -AllowFailure -TimeoutMilliseconds (Get-CleanupMilliseconds $Deadline) | Out-Null
         }
@@ -599,33 +604,170 @@ function ConvertFrom-DockerTimestamp([string]$Text) {
     } catch { return $null }
 }
 
-function Test-ProjectResourcesCreatedBefore([string]$Docker, [string]$Project, [datetime]$CutoffUtc) {
-    # True only when every container, volume, network and validation image of the project has a Docker creation
-    # time before the cutoff. An unreadable or unparseable time counts as recent, so the project is kept.
-    $filter = "label=com.docker.compose.project=$Project"
-    $times = @()
-    $containers = @(Get-DockerLines $Docker @('ps', '-a', '-q', '--filter', $filter))
-    if ($containers.Count -gt 0) { $times += @(Get-DockerLines $Docker (@('container', 'inspect', '--format', '{{.Created}}') + $containers)); if ($times.Count -lt $containers.Count) { return $false } }
-    $volumes = @(Get-DockerLines $Docker @('volume', 'ls', '-q', '--filter', $filter))
-    if ($volumes.Count -gt 0) { $before = $times.Count; $times += @(Get-DockerLines $Docker (@('volume', 'inspect', '--format', '{{.CreatedAt}}') + $volumes)); if ($times.Count - $before -lt $volumes.Count) { return $false } }
-    $networks = @(Get-DockerLines $Docker @('network', 'ls', '-q', '--filter', $filter))
-    if ($networks.Count -gt 0) { $before = $times.Count; $times += @(Get-DockerLines $Docker (@('network', 'inspect', '--format', '{{.Created}}') + $networks)); if ($times.Count - $before -lt $networks.Count) { return $false } }
-    foreach ($image in @("${Project}-service:validation", "${Project}-web:validation")) {
-        if (@(Get-DockerLines $Docker @('image', 'ls', '-q', $image)).Count -gt 0) {
-            $imageTimes = @(Get-DockerLines $Docker @('image', 'inspect', '--format', '{{.Created}}', $image))
-            if ($imageTimes.Count -eq 0) { return $false }
-            $times += $imageTimes
-        }
-    }
-    foreach ($text in $times) {
-        $created = ConvertFrom-DockerTimestamp $text
-        if ($null -eq $created -or $created -ge $CutoffUtc) { return $false }
-    }
-    return $true
+function Get-DockerLinesOrNull([string]$Docker, [string[]]$Arguments) {
+    # Like Get-DockerLines, but a failed command returns $null rather than an empty list, so code that decides
+    # whether to delete something can tell "nothing there" from "could not tell".
+    try { $output = Invoke-Tool $Docker $Arguments -CaptureOutput -OperationalOnFailure -TimeoutMilliseconds 60000 }
+    catch [ValidationFailure] { Write-Warning $_.Exception.Message; return $null }
+    if (-not $output) { return , @() }
+    return , @($output -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ })
 }
 
-function Remove-StaleValidationResources([string]$Docker) {
-    Write-Section "Removing validation projects older than $script:StaleProjectMinutes minutes"
+function Get-ProjectTempPaths([string]$Project) {
+    $root = [System.IO.Path]::GetTempPath()
+    return @((Join-Path $root $Project), (Join-Path $root "$Project-guard"))
+}
+
+# ---------------------------------------------------------------------------------------------------------------
+# Run leases. Each Integration run opens %TEMP%\mtval-leases\<project>.lease with no sharing before it creates any
+# file or Docker resource, and keeps it open until teardown has finished. Windows closes the handle when the process
+# exits for any reason, including Software Factory killing the process tree, so a lease file that can be opened
+# belongs to a run that is no longer running. The file stays behind while anything of the project remains, which
+# marks the leftovers as abandoned.
+# ---------------------------------------------------------------------------------------------------------------
+$script:LeaseDirectory = Join-Path ([System.IO.Path]::GetTempPath()) 'mtval-leases'
+
+function Get-LeasePath([string]$Project) { return Join-Path $script:LeaseDirectory "$Project.lease" }
+
+function Enter-ProjectLease([string]$Project) {
+    if ($Project -notmatch $script:ProjectPattern) { Fail-Operational "Refusing to take a lease for '$Project': not a validation project name." }
+    try {
+        $directory = New-Item -ItemType Directory -Path $script:LeaseDirectory -Force
+        if ($directory.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { throw "$script:LeaseDirectory is a link." }
+        $stream = [System.IO.File]::Open((Get-LeasePath $Project), [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+    }
+    catch { Fail-Operational "Could not take the validation lease for ${Project}: $($_.Exception.Message)" }
+    $note = (New-Object System.Text.UTF8Encoding($false)).GetBytes("pid=$PID started=$([DateTime]::UtcNow.ToString('o'))`n")
+    $stream.Write($note, 0, $note.Length)
+    $stream.Flush()
+    return $stream
+}
+
+function Get-ProjectLeaseState([string]$Project) {
+    # Held: a running validation owns the project. Released: the file exists but no process has it open, so its run
+    # has ended. None: no lease file, so the project comes from a script that predates leases. Unknown: the lease
+    # could not be checked, which is treated like Held.
+    try {
+        $stream = [System.IO.File]::Open((Get-LeasePath $Project), [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::None)
+        $stream.Dispose()
+        return 'Released'
+    }
+    catch {
+        $exception = $_.Exception
+        while ($exception -is [System.Management.Automation.MethodInvocationException] -and $null -ne $exception.InnerException) { $exception = $exception.InnerException }
+        if ($exception -is [System.IO.FileNotFoundException] -or $exception -is [System.IO.DirectoryNotFoundException]) { return 'None' }
+        # 32 is ERROR_SHARING_VIOLATION and 33 is ERROR_LOCK_VIOLATION: another process has the file open.
+        if ($exception -is [System.IO.IOException] -and (($exception.HResult -band 0xFFFF) -in @(32, 33))) { return 'Held' }
+        return 'Unknown'
+    }
+}
+
+function Get-ProjectResidueCount([string]$Docker, [string]$Project) {
+    # Containers, volumes, networks, validation images and temp directories left for the project, or $null when
+    # Docker could not be asked.
+    $filter = "label=com.docker.compose.project=$Project"
+    $count = 0
+    foreach ($list in @(@('ps', '-a', '-q'), @('volume', 'ls', '-q'), @('network', 'ls', '-q'))) {
+        $ids = Get-DockerLinesOrNull $Docker ($list + @('--filter', $filter))
+        if ($null -eq $ids) { return $null }
+        $count += $ids.Count
+    }
+    foreach ($image in (Get-ProjectImageTags $Project)) {
+        $ids = Get-DockerLinesOrNull $Docker @('image', 'ls', '-q', $image)
+        if ($null -eq $ids) { return $null }
+        $count += $ids.Count
+    }
+    foreach ($path in (Get-ProjectTempPaths $Project)) { if (Test-Path -LiteralPath $path) { $count++ } }
+    return $count
+}
+
+function Exit-ProjectLease([string]$Docker, $Stream, [string]$Project) {
+    $Stream.Dispose()
+    try {
+        $residue = Get-ProjectResidueCount $Docker $Project
+        if ($residue -eq 0) { Remove-Item -LiteralPath (Get-LeasePath $Project) -Force -ErrorAction Stop }
+        else { Write-Host "Keeping the released lease of $Project, so the next Integration run removes its leftovers." }
+    }
+    catch { Write-Warning "Could not remove the lease of ${Project}: $($_.Exception.Message)" }
+}
+
+function Get-ProjectResourceAge([string]$Docker, [string]$Project, [datetime]$CutoffUtc) {
+    # 'Old' only when every container, volume, network and validation image of the project has a Docker creation time
+    # before the cutoff. 'Recent' when one is at or after it. 'Unknown' when Docker could not list or inspect a
+    # resource, or reported a time this script cannot parse.
+    $filter = "label=com.docker.compose.project=$Project"
+    $times = New-Object System.Collections.Generic.List[string]
+    $kinds = @(
+        @{ List = @('ps', '-a', '-q'); Inspect = @('container', 'inspect', '--format', '{{.Created}}') },
+        @{ List = @('volume', 'ls', '-q'); Inspect = @('volume', 'inspect', '--format', '{{.CreatedAt}}') },
+        @{ List = @('network', 'ls', '-q'); Inspect = @('network', 'inspect', '--format', '{{.Created}}') }
+    )
+    foreach ($kind in $kinds) {
+        $ids = Get-DockerLinesOrNull $Docker ($kind.List + @('--filter', $filter))
+        if ($null -eq $ids) { return 'Unknown' }
+        if ($ids.Count -eq 0) { continue }
+        $found = Get-DockerLinesOrNull $Docker ($kind.Inspect + $ids)
+        if ($null -eq $found -or $found.Count -ne $ids.Count) { return 'Unknown' }
+        $times.AddRange([string[]]$found)
+    }
+    foreach ($image in (Get-ProjectImageTags $Project)) {
+        $present = Get-DockerLinesOrNull $Docker @('image', 'ls', '-q', $image)
+        if ($null -eq $present) { return 'Unknown' }
+        if ($present.Count -eq 0) { continue }
+        $found = Get-DockerLinesOrNull $Docker @('image', 'inspect', '--format', '{{.Created}}', $image)
+        if ($null -eq $found -or $found.Count -ne 1) { return 'Unknown' }
+        $times.Add($found[0])
+    }
+    $age = 'Old'
+    foreach ($text in $times) {
+        $created = ConvertFrom-DockerTimestamp $text
+        if ($null -eq $created) { return 'Unknown' }
+        if ($created -ge $CutoffUtc) { $age = 'Recent' }
+    }
+    return $age
+}
+
+function New-CleanupDecision([bool]$Remove, [string]$Reason, [bool]$Warn = $false) {
+    return [pscustomobject]@{ Remove = $Remove; Reason = $Reason; Warn = $Warn }
+}
+
+function Get-StaleProjectDecision([string]$Docker, [string]$Project, [datetime]$CutoffUtc) {
+    if ($Project -notmatch $script:ProjectPattern) { return New-CleanupDecision $false 'it is not a validation project name' }
+    $stamp = $Matches[1]
+    if ($Project -eq $script:ComposeProject) { return New-CleanupDecision $false 'it is this run' }
+    switch (Get-ProjectLeaseState $Project) {
+        'Held' { return New-CleanupDecision $false 'its validation run is still active (lease held)' }
+        'Unknown' { return New-CleanupDecision $false 'its lease could not be checked' $true }
+        'Released' { return New-CleanupDecision $true 'its validation run has ended (lease released)' }
+    }
+    # No lease: the project comes from a script that predates leases. Its name may carry a local-time stamp, and a
+    # fully cached build gives its images the creation time of an earlier build, so no single clue is trusted. That
+    # script creates the project's temp directory before it builds, so an active run always has a recent one.
+    $minutes = $script:StaleProjectMinutes
+    if ((Get-ProjectCreatedUtc $stamp) -ge $CutoffUtc) { return New-CleanupDecision $false 'it has no lease and its name is recent' }
+    foreach ($path in (Get-ProjectTempPaths $Project)) {
+        try {
+            if (-not (Test-Path -LiteralPath $path)) { continue }
+            $created = (Get-Item -LiteralPath $path -Force -ErrorAction Stop).CreationTimeUtc
+        }
+        catch { return New-CleanupDecision $false "it has no lease and its temporary directory could not be checked" $true }
+        if ($created -ge $CutoffUtc) { return New-CleanupDecision $false "it has no lease and its temporary directory was created within the last $minutes minutes" }
+    }
+    switch (Get-ProjectResourceAge $Docker $Project $CutoffUtc) {
+        'Recent' { return New-CleanupDecision $false "it has no lease and Docker reports a resource created within the last $minutes minutes" }
+        'Unknown' { return New-CleanupDecision $false 'it has no lease and Docker did not report a readable creation time for every resource' $true }
+    }
+    return New-CleanupDecision $true "it has no lease, and its name, temporary directories and Docker creation times are all older than $minutes minutes"
+}
+
+function Remove-StaleValidationResources {
+    param(
+        [Parameter(Mandatory)] [string]$Docker,
+        [datetime]$CutoffUtc = [DateTime]::UtcNow.AddMinutes(-$script:StaleProjectMinutes),
+        # Limits cleanup to these project names. Only the cleanup tests use it.
+        [string[]]$OnlyProjects
+    )
+    Write-Section 'Removing abandoned validation projects'
     $deadline = [DateTime]::UtcNow.AddMilliseconds((Get-RemainingMilliseconds 4))
     $format = '{{.Label "com.docker.compose.project"}}'
     $projects = @{}
@@ -635,30 +777,32 @@ function Remove-StaleValidationResources([string]$Docker) {
     foreach ($repository in @(Get-DockerLines $Docker @('image', 'ls', '--filter', 'reference=mtval-*', '--format', '{{.Repository}}'))) {
         $projects[($repository -replace '-(service|web)$', '')] = $true
     }
-    $cutoff = [DateTime]::UtcNow.AddMinutes(-$script:StaleProjectMinutes)
+    foreach ($directory in @(Get-ChildItem -LiteralPath ([System.IO.Path]::GetTempPath()) -Directory -Filter 'mtval-*' -ErrorAction SilentlyContinue)) {
+        $projects[($directory.Name -replace '-guard$', '')] = $true
+    }
+    foreach ($lease in @(Get-ChildItem -LiteralPath $script:LeaseDirectory -File -Filter 'mtval-*.lease' -ErrorAction SilentlyContinue)) {
+        $projects[$lease.BaseName] = $true
+    }
     $removed = 0
-    foreach ($name in @($projects.Keys)) {
+    foreach ($name in @($projects.Keys | Sort-Object)) {
         if ($name -notmatch $script:ProjectPattern -or $name -eq $script:ComposeProject) { continue }
-        $created = Get-ProjectCreatedUtc $Matches[1]
-        if ($created -ge $cutoff) { continue }
-        # Scripts before the UTC change stamped project names with local time, which on a host west of UTC reads
-        # as hours too old. Docker's own creation times are absolute, so a project is removed only when they agree.
-        if (-not (Test-ProjectResourcesCreatedBefore $Docker $name $cutoff)) {
-            Write-Host "Keeping validation project ${name}: its name looks stale, but Docker reports resources created within the last $script:StaleProjectMinutes minutes"
+        if ($PSBoundParameters.ContainsKey('OnlyProjects') -and $OnlyProjects -notcontains $name) { continue }
+        $decision = Get-StaleProjectDecision $Docker $name $CutoffUtc
+        if (-not $decision.Remove) {
+            $message = "Keeping validation project ${name}: $($decision.Reason)."
+            if ($decision.Warn) { Write-Warning "$message If no validation is running, see 'Stale cleanup' in docs/software-factory.md to remove it by hand." }
+            else { Write-Host $message }
             continue
         }
-        Write-Host "Removing stale validation project $name"
+        Write-Host "Removing validation project ${name}: $($decision.Reason)."
         Remove-ProjectResources $Docker $name $deadline
+        foreach ($path in (Get-ProjectTempPaths $name)) { Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction SilentlyContinue }
+        $residue = Get-ProjectResidueCount $Docker $name
+        if ($residue -eq 0) { Remove-Item -LiteralPath (Get-LeasePath $name) -Force -ErrorAction SilentlyContinue }
+        else { Write-Warning "Validation project $name still has resources after cleanup; the next Integration run tries again." }
         $removed++
     }
-    foreach ($directory in @(Get-ChildItem -LiteralPath ([System.IO.Path]::GetTempPath()) -Directory -Filter 'mtval-*' -ErrorAction SilentlyContinue)) {
-        $base = $directory.Name -replace '-guard$', ''
-        if ($base -match $script:ProjectPattern -and $base -ne $script:ComposeProject -and
-            (Get-ProjectCreatedUtc $Matches[1]) -lt $cutoff -and $directory.CreationTimeUtc -lt $cutoff) {
-            Remove-Item -LiteralPath $directory.FullName -Recurse -Force -ErrorAction SilentlyContinue
-        }
-    }
-    Write-Host "Stale validation projects removed: $removed"
+    Write-Host "Abandoned validation projects removed: $removed"
 }
 
 function Remove-RestartMarker {
@@ -688,9 +832,20 @@ function Invoke-IntegrationStage {
     $node = Resolve-Tool 'node.exe'
     Invoke-Tool $docker @('info', '--format', '{{.ServerVersion}}') -TimeoutMilliseconds 60000 -OperationalOnFailure | Out-Null
     Invoke-Tool $docker @('compose', 'version') -TimeoutMilliseconds 60000 -OperationalOnFailure | Out-Null
-    Invoke-GuardSelfTest $docker
-    Remove-StaleValidationResources $docker
+    # The lease is taken before anything of this project exists and is held until teardown has finished, so a
+    # concurrent run's cleanup never treats this project as abandoned.
+    $lease = Enter-ProjectLease $script:ComposeProject
+    try {
+        Invoke-GuardSelfTest $docker
+        Remove-StaleValidationResources $docker
+        Invoke-IsolatedStack $docker $node
+    }
+    finally {
+        Exit-ProjectLease $docker $lease $script:ComposeProject
+    }
+}
 
+function Invoke-IsolatedStack([string]$docker, [string]$node) {
     $project = $script:ComposeProject
     if (@(Get-ProjectResources $docker $project).Count -gt 0) { Fail-Operational "Docker resources already exist for project $project." }
     $port = Get-FreeLoopbackPort
@@ -753,7 +908,7 @@ function Invoke-IntegrationStage {
         $teardownDeadline = [DateTime]::UtcNow.AddMinutes($script:TeardownMinutes)
         if ($started) { Remove-ProjectResources $docker $project $teardownDeadline }
         $leftovers = @(Get-ProjectResources $docker $project)
-        if ($leftovers.Count -gt 0) { Write-Warning "Project $project left $($leftovers.Count) Docker resource(s); the next Integration run removes them after $script:StaleProjectMinutes minutes." }
+        if ($leftovers.Count -gt 0) { Write-Warning "Project $project left $($leftovers.Count) Docker resource(s); the next Integration run removes them once this run has exited." }
         else { Write-Host "No Docker resources remain for $project." }
         try { Remove-RestartMarker } catch { Write-Warning $_.Exception.Message }
         Remove-Item -LiteralPath $tempDirectory -Recurse -Force -ErrorAction SilentlyContinue

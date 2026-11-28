@@ -26,7 +26,17 @@ Verified against Software Factory `b731b22` (`C:\software-factory\.worktrees\ser
 
 Each build and test command runs as its own step with a 30-minute timeout, in the task worktree, with the factory's environment. Every command downloads `scripts/factory-validate.ps1` from `main` on GitHub (`gh api .../contents/scripts/factory-validate.ps1?ref=main`, by the absolute path of `gh.exe`) and runs one stage. If the download fails, the command exits 127.
 
-The download makes validation depend on GitHub. The factory must be able to run `gh` as an authenticated user with access to this repository: the factory passes its own environment to validation commands (`ValidateStep`), and its services run as the owner's Windows user, so they use the owner's `gh` keyring login (verified on 28 November 2026 with `gh auth status`; `scripts/start.ps1` sets no `GH_*` or `GITHUB_TOKEN` variables). An expired login, a changed account, a GitHub outage or rate limiting makes every Static, Unit and Integration step exit 127. The factory treats exit code 127 as operational, so it does not spend implementation attempts on it, but no task can pass validation until `gh` works again. Check `gh auth status` first when every validation step reports `could not be read from main on GitHub`.
+The download makes validation depend on GitHub's API, network access from the factory host, and an authenticated `gh`. The factory must be able to run `gh` as an authenticated user with access to this repository: the factory passes its own environment to validation commands (`ValidateStep`), and its services run as the owner's Windows user, so they use the owner's `gh` keyring login (verified on 28 November 2026 with `gh auth status`; `scripts/start.ps1` sets no `GH_*` or `GITHUB_TOKEN` variables). An expired login, a changed account, a GitHub outage or rate limiting makes every Static, Unit and Integration step exit 127. The factory treats exit code 127 as operational, so it does not spend implementation attempts on it, but no task can pass validation until `gh` works again. Check `gh auth status` first when every validation step reports `could not be read from main on GitHub`. The repository is public, so the download would also work without authentication, but only within GitHub's limit of 60 unauthenticated API requests an hour; the commands keep using `gh` so that a factory running many tasks does not hit it.
+
+Validation has these other operational dependencies:
+
+- Docker Desktop with Compose v2, for the Integration stage
+- Node.js at `C:\Program Files\nodejs`
+- the npm registry, for `npm ci`
+- Docker Hub, for base images not already cached
+- Microsoft Edge (or `BROWSER_CHANNEL`), for Playwright
+
+A missing tool or an unreachable Docker daemon exits 127. An npm registry or Docker Hub outage during `npm ci` or the image build is reported as a validation failure (exit 1), because the script cannot tell it from a broken lockfile or Dockerfile.
 
 The repository name `jlicata89/manga-tracker` is written into each of the three commands on purpose: a name taken from the local Git remote could be changed by an agent. Renaming or transferring the repository requires updating all three commands, and a fork keeps loading the script from this repository until it changes them.
 
@@ -36,7 +46,7 @@ The stages:
 |---|---|---|
 | Build | `Static` | `npm ci`, `npm run check` (tsc, ESLint, Prettier), `npm run build` |
 | Test | `Unit` | `npm test` |
-| Test | `Integration` | Guard self-test, removal of stale validation projects, isolated Compose stack, all `tests/*.integration.ts` suites in the API container, synthetic seed, Playwright, restart persistence check |
+| Test | `Integration` | Guard self-test, removal of abandoned validation projects, isolated Compose stack, all `tests/*.integration.ts` suites in the API container, synthetic seed, Playwright, restart persistence check |
 
 Loading the script from the base branch keeps the isolation guard and teardown out of the task branch's control. It does not contain the task's code:
 
@@ -75,7 +85,7 @@ The script enforces isolation itself rather than trusting the checked-out compos
 - Every later Compose command (start, exec, restart check) receives the checked configuration on standard input with `--file -`. No file holds it, and the task's compose file is never read again, so test code cannot change what those commands act on.
 - Before any of this, a guard self-test renders a fixed fixture through the real `docker compose config` in 40 cases (one safe baseline and 39 unsafe overrides), and asserts exit code 127 and the expected reason for each rejection. If any case is wrong, the stage stops as operational.
 - Teardown reads no compose file. It removes the containers, networks and volumes labelled with the project (a volume only if its name also starts with `<project>_`), then the two image tags, and reports leftovers. A volume of any other project is never removed, even if the task's compose file names it.
-- Steps share a 22-minute budget and teardown has 5 minutes of its own, inside the factory's 30-minute kill. When the factory kills a run anyway, its `finally` block does not run; the next Integration run removes validation projects, images and temporary directories older than 45 minutes by label and name. A project counts as stale only when both the UTC timestamp in its name and the creation time Docker reports for each of its containers, volumes, networks and images are past the cutoff, so a run started by an older script, whose name carries local time, is never removed while it is still running.
+- Steps share a 22-minute budget and teardown has 5 minutes of its own, inside the factory's 30-minute kill. When the factory kills a run anyway, its `finally` block does not run; the next Integration run removes what it left. See [Stale cleanup](#stale-cleanup).
 - The restart check's marker `.local/restart-check.json` is removed before `mark` and during teardown, so an interrupted run cannot fail every later run in the same worktree.
 - If the stack fails to start while another process holds the chosen port, the stage exits 127 instead of reporting a code failure.
 
@@ -84,6 +94,44 @@ Containers can still reach services published on the host, such as the PostgreSQ
 Untagged images and build cache from validation builds are not pruned. Docker offers no prune limited to one project, and a global prune would remove other projects' data.
 
 Exit code 127 marks an operational failure (Docker unavailable, missing tool, isolation not established, guard self-test failed). The factory does not spend a repair attempt on it. The factory's `ValidationFailureClassifier` also treats any failure whose output contains `401`, `403`, `permission denied` or `no such file or directory` as operational, whatever the exit code. This repository's tests assert 401 and 403 responses, so a failing authorization test can be misclassified and skip automatic repair.
+
+### Stale cleanup
+
+Each Integration run takes a lease before it creates anything. It opens `%TEMP%\mtval-leases\<project>.lease` with no sharing, and keeps it open until its teardown has finished. Windows closes the handle when the process exits for any reason, including the factory killing the process tree. So the lease shows whether the run that owns a project is still running. The lease file is deleted once nothing of the project remains, and kept while leftovers exist.
+
+At the start of each Integration run, the script finds every validation project other than its own, by Docker label, `mtval-*` image tag, temp directory or lease file. It decides each one as follows:
+
+| Lease | Decision |
+|---|---|
+| Held by a running process | Kept |
+| Cannot be checked (for example, the path is not a file or access is denied) | Kept, with a warning |
+| Released (its run has ended or was killed) | Removed, whatever the resources' creation times |
+| None: the project comes from a script that predates leases | Removed only when all of these are older than 45 minutes: the UTC stamp in its name, the creation time of its temp directories, and the creation time Docker reports for every container, volume, network and image. Any unreadable time keeps it, with a warning |
+
+The fallback for projects without a lease covers the transition from older scripts:
+
+- Their names carry local time, which on a host west of UTC looks hours older than it is.
+- A fully cached build gives its images the creation time of an earlier build.
+
+Those scripts create the project's temp directory before they build, so an active run always has a recent one.
+
+Removal only touches:
+
+- resources labelled `com.docker.compose.project=<project>`, for a name matching `mtval-<14 digits>-<6 hex>`;
+- among those, volumes only when their names also start with `<project>_`;
+- the two tags `<project>-service:validation` and `<project>-web:validation`. Removing a tag does not remove an image that other tags still use.
+
+A project kept with a warning is never removed automatically; it stays until removed by hand. If no validation is running:
+
+1. List its containers, volumes and networks with `docker ps -a`, `docker volume ls` and `docker network ls`, filtered by `label=com.docker.compose.project=<project>`, and remove them by ID.
+2. Remove the two image tags.
+3. Delete `%TEMP%\<project>`, `%TEMP%\<project>-guard` and `%TEMP%\mtval-leases\<project>.lease`.
+
+`scripts/tests/factory-validate.cleanup.tests.ps1` tests this against the local Docker daemon. It needs `nginx:latest` and `redis:7-alpine` already present, and pulls nothing. It limits cleanup to its own throwaway projects, and checks that every other Docker resource, temp directory and lease is unchanged:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/tests/factory-validate.cleanup.tests.ps1
+```
 
 ### Line endings
 
@@ -137,7 +185,8 @@ These are properties of the installed Software Factory and the GitHub plan. Chan
 
 - `ProcessRunner` resolves a bare command name in the working directory before `PATH`. `RepositoryConfigurationReader`, among 18 call sites, runs bare `git`, and on the verification-resume path its working directory is the task worktree (`TaskExecutor.cs`). A `git.cmd` committed in a task branch could therefore forge `.factory/config.json`, including `requireHumanMerge`. This was verified from source, and the local patch's regression test reproduces it against `b731b22`.
 - The factory's own `git` commands (for example the merge during base-branch synchronization) run hooks from the repository cache's shared hooks directory, which agents can write to.
-- Branch protection and rulesets return HTTP 403 on this repository's plan. Agents run with the owner's `gh` credentials, so only Software Factory's own `requireHumanMerge` check stands between an agent and a merge. The owner decided on 28 November 2026 not to add merge protection yet.
+- Agents run with the owner's `gh` credentials, so only Software Factory's own `requireHumanMerge` check stands between an agent and a merge.
+- The repository became public on 28 November 2026, which makes rulesets available on the Free plan. None protects `main` yet: a `main` ruleset exists but is disabled. A ruleset alone does not separate the factory from the owner while both use the same GitHub account.
 
 ### Local Software Factory patch
 
@@ -152,7 +201,26 @@ Branch `local/security-hardening` (commit `eb961cf`, on `b731b22`) in the worktr
 
 ### Continuous integration
 
-`.github/workflows/validate.yml` runs the `Static` and `Unit` stages on a Windows runner for pull requests to `main`, pushes to `main` and manual runs. It is informational, not a required check, because `main` has no branch protection. While a branch has no `package.json` and `package-lock.json` (the case for `main` until PR #1 merges), the `Static and unit validation` check shows as skipped, not passed, and the run summary says validation did not run. Superseded pull request runs are cancelled; runs for pushes to `main` are not. Windows runners use private-repository Actions minutes at twice the Linux rate.
+`.github/workflows/validate.yml` runs the `Static` and `Unit` stages on a Windows runner for pull requests to `main`, pushes to `main` and manual runs. It is not yet a required check. Superseded pull request runs are cancelled; runs for pushes to `main` are not. Actions minutes are free for public repositories.
+
+The `Detect application` job decides whether validation runs:
+
+| Change has `package.json` and `package-lock.json` | Base commit has them | Result |
+|---|---|---|
+| Yes | Any | `Static and unit validation` runs |
+| No | No (`main` before PR #1 merges) | `Static and unit validation` is skipped, and the run summary says validation did not run |
+| No | Yes | `Detect application` fails, because a change must not remove the application |
+
+The base commit is the pull request base, or the previous `main` for a push. A manual run has no base, so it skips when the application is missing.
+
+GitHub treats a skipped required check as passing. The third row is what makes requiring the checks safe once PR #1 has merged: from then on, no change can skip validation by removing the application.
+
+The transition:
+
+1. Merge PR #1 after review and owner acceptance. The run for its merge commit on `main` must show `Static and unit validation` as passed, not skipped.
+2. Open any later pull request, and confirm that both checks run and pass.
+3. In a ruleset for `main`, add both `Detect application` and `Static and unit validation` as required status checks (see the activation checklist).
+4. Leave the skip path in place. Once `main` has the application, no pull request or push to `main` can reach it.
 
 ## Activation checklist
 

@@ -4,10 +4,10 @@ name: Validate
 # matching the Windows PowerShell 5.1 host that Software Factory uses. The Integration stage needs a local Docker
 # daemon and is not run here.
 #
-# This check is informational: main has no branch protection, so it is not a required status check.
-#
-# While the branch has no application (package.json and package-lock.json), the validation job is skipped, so its
-# check shows as skipped rather than passed. Only the detection job succeeds.
+# While the base commit has no application (package.json and package-lock.json), as on main before PR #1 merges,
+# the validation job is skipped, so its check shows as skipped rather than passed. Once the base has the
+# application, a change without it fails 'Detect application' instead of skipping, so both checks can then be made
+# required: GitHub treats a skipped required check as passing, and this rule keeps that from becoming a bypass.
 
 on:
   pull_request:
@@ -40,15 +40,29 @@ jobs:
       - name: Detect application
         id: app
         shell: bash
+        env:
+          # The commit this change is measured against: the pull request base, or the previous main for a push.
+          # Empty for manual runs.
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
           if [ -f package.json ] && [ -f package-lock.json ]; then
             echo "present=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "present=false" >> "$GITHUB_OUTPUT"
-            message='package.json or package-lock.json is missing; the application has not been merged into this branch. Static and unit validation did NOT run.'
-            echo "::notice::$message"
-            echo "**Validation skipped:** $message" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
           fi
+          if [ -n "$BASE_SHA" ] && [ "$BASE_SHA" != "0000000000000000000000000000000000000000" ]; then
+            if ! git fetch --quiet --depth=1 origin "$BASE_SHA"; then
+              echo "::error::Could not fetch base commit $BASE_SHA to check whether it has the application."
+              exit 1
+            fi
+            if git cat-file -e "$BASE_SHA:package.json" 2>/dev/null || git cat-file -e "$BASE_SHA:package-lock.json" 2>/dev/null; then
+              echo "::error::package.json or package-lock.json is missing, but base commit $BASE_SHA has the application. A change must not remove it."
+              exit 1
+            fi
+          fi
+          echo "present=false" >> "$GITHUB_OUTPUT"
+          message='package.json or package-lock.json is missing here and in the base commit; the application has not been merged yet. Static and unit validation did NOT run.'
+          echo "::notice::$message"
+          echo "**Validation skipped:** $message" >> "$GITHUB_STEP_SUMMARY"
 
   validate:
     name: Static and unit validation
