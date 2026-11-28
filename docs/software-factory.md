@@ -161,7 +161,14 @@ Review limitations in the installed version (the local patch removes the first t
 3. **No cross-provider enforcement.** The reviewer is chosen by the same fallback order as implementation, with no comparison to the implementing provider. `ReviewPreferredAgent` is `Claude` (deep class). A task Claude implements through fallback is reviewed by Claude. When Claude is unavailable, Codex can review its own work.
 4. **Review cannot approve a merge.** Findings of severity `high`, or `medium` with `acceptance-criterion` or `user-workflow` impact, go back to the implementer for up to two fix rounds and then require a human. With `requireHumanMerge: true`, every PR is a draft that only the owner merges.
 
-The owner must therefore confirm on the dashboard that a completed review by a different provider exists for the exact head commit before requesting publication or merging.
+How review evidence relates to the published commit, verified from source at `b731b22` and the patch:
+
+- Within one run, each review fix is validated again, and the validated head is reset before the next review, so the last review of a run always follows its last validation.
+- Publication refuses to push a worktree whose `HEAD` differs from the validated head, or that has uncommitted changes. A reviewer that changes the branch therefore blocks publication instead of slipping changes in.
+- A review result is stored without the commit it reviewed. Neither the dashboard nor publication can show or check that a review covers the exact head commit.
+- After publication, anything with push access can update the pull request branch. Software Factory's merge guard compares the pull request head with the validated head only for merges it performs itself. With `requireHumanMerge: true` the owner merges on GitHub, and that guard does not apply.
+
+The owner must therefore confirm on the dashboard that a completed review by a different provider exists for the exact head commit before requesting publication or merging. A ruleset that dismisses stale approvals and requires approval of the most recent push ties the owner's GitHub approval to the head commit.
 
 ## Agent permissions
 
@@ -190,14 +197,15 @@ These are properties of the installed Software Factory and the GitHub plan. Chan
 
 ### Local Software Factory patch
 
-Branch `local/security-hardening` (commit `eb961cf`, on `b731b22`) in the worktree `C:\software-factory-hardening` addresses the first two limitations and the review gaps. It is local only and not deployed:
+Branch `local/security-hardening` in the worktree `C:\software-factory-hardening` addresses the first two limitations and the review gaps. It has two commits on `b731b22`, `eb961cf` and `85bf068`, and is local only and not deployed:
 
 - Bare command names are resolved only against fully qualified `PATH` directories, never the working directory.
 - `.factory/config.json` is read in the bare repository cache, and on the verification-resume path the cache is fetched again first.
 - Every factory `git` process runs with hooks and `core.fsmonitor` disabled. Git LFS `pre-push` uploads would therefore not run for factory pushes; this repository does not use LFS.
 - `requireIndependentReview`: mandatory review, never by the implementing provider, and fail closed.
+- `scripts/start.ps1` refuses to start the services when the commit the services worktree was reset to lacks `scripts/local-patch.json`, which only the patched branch carries (`85bf068`).
 
-`scripts/start.ps1` hard-resets `.worktrees/services` to the upstream `origin/main` on every start, so running the patch requires the owner to change how the services worktree is provisioned. What stays open even with the patch: agents still run as the owner's Windows user, so they can modify the factory itself, its database, the repository cache configuration (for example a credential helper) and the owner's `gh` login. Only a separate account or sandbox for agents closes that.
+`scripts/start.ps1` hard-resets `.worktrees/services` to `origin/main` on every start. Running the patch therefore means pointing `origin` of `C:\software-factory` at a controlled remote whose `main` is the patched branch. The guard then stops a start if `origin` is pointed back at the upstream, or if that `main` is reset to an upstream commit. What stays open even with the patch: agents still run as the owner's Windows user, so they can modify the factory itself, its database, the repository cache configuration (for example a credential helper) and the owner's `gh` login. Only a separate account or sandbox for agents closes that.
 
 ### Continuous integration
 
@@ -224,10 +232,25 @@ The transition:
 
 ## Activation checklist
 
-1. Merge PR #1 after independent review and owner acceptance (Phase 2 gate). Until then `main` contains no application and validation exits with code 127.
-2. Merge this integration so the validation script and configuration exist on `main` (done: PR #3).
-3. Resolve the activation blockers above: review and deploy the local Software Factory patch (or an equivalent upstream fix), and decide on merge protection that does not rest on agent credentials.
-4. Create the `request-review` and `coding:deep` labels.
-5. Confirm a second provider is available for review. With the patch and `requireIndependentReview`, a task whose only available reviewer shares the implementer's provider stops for a human. Codex's availability check was timing out on 27 November 2026.
-6. For each approved issue, apply `coding:deep`, `request-review` and then `factory:ready`. Activate prerequisites before dependents.
-7. Before publication, confirm that validation passed and a completed review by a different provider exists for the exact head commit.
+Each step is an owner action or decision. Nothing here is done by an agent, and no label is applied until the step that names it.
+
+1. **PR #10** (this validation change): independent review and owner merge.
+2. **PR #1** (Phase 2): independent review by a different provider, owner acceptance and merge. Then verify the real English release calendar on Docker. Until PR #1 merges, `main` has no application and every factory validation exits 127. Decide whether issue #9 (live source verification) must also finish before Phase 3 starts.
+3. **Software Factory patch**: deploy `local/security-hardening` from a controlled remote, so `scripts/start.ps1` cannot reset to the unpatched upstream (see [Local Software Factory patch](#local-software-factory-patch)). Then confirm that the review step runs and records a reviewer of a different provider on a pilot task.
+4. **Credentials**: give the factory its own identity. Use a separate Windows account for the factory services, whose `gh` login is a GitHub machine user with Write (not Admin) access to this repository. While agents run as the owner's Windows user, they can read the owner's `gh` keyring token, and no ruleset can tell them apart from the owner.
+5. **Ruleset for `main`**, once step 4 is done. Replace the disabled `main` ruleset with one that has:
+   - deletion and force-push protection;
+   - pull requests required, with 1 approval;
+   - stale approvals dismissed on push;
+   - approval of the most recent push required;
+   - after PR #1 merges, the required status checks `Detect application` and `Static and unit validation`;
+   - no code-owner rule, because the repository has no `CODEOWNERS`;
+   - the repository admin role as the only bypass actor, with bypass mode `pull_request`.
+
+   With one human account, an approval requirement without that bypass would block every pull request the owner opens, because an author cannot approve their own pull request. The machine user has no bypass, so it can neither push to `main` nor merge without the owner's approval.
+6. **Second provider**: confirm a second provider is available for review. With the patch and `requireIndependentReview`, a task whose only available reviewer shares the implementer's provider stops for a human. Codex's availability check was timing out on 27 November 2026.
+7. **Labels**: create `factory:ready`, `request-review` and `coding:deep`. None exists yet.
+8. **Pilot**: apply `coding:deep`, `request-review` and then `factory:ready` to issue #4 only. Before publication, confirm that validation passed and that a completed review by a different provider exists for the exact head commit. The factory does not record which commit a review saw (see [Independent review](#independent-review)).
+9. **Remaining Phase 3 issues**, one at a time and only after the previous one is merged and accepted: #5 (depends on #4), #6 (depends on #5), #7 (depends on #4, #5 and #6), then #8 (depends on #5, #6 and #7).
+
+Issue #9 is never labelled `factory:ready`. It needs owner-held access and runs interactively, separately from the factory.
