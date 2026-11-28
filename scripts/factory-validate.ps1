@@ -62,7 +62,7 @@ Set-StrictMode -Version 3
 $ErrorActionPreference = 'Stop'
 
 $script:OperationalExit = 127
-$script:Deadline = (Get-Date).AddMinutes($BudgetMinutes)
+$script:Deadline = [DateTime]::UtcNow.AddMinutes($BudgetMinutes)
 $script:TeardownMinutes = 5
 $script:StaleProjectMinutes = 45
 $RepoRoot = (Resolve-Path -LiteralPath $RepoRoot).Path
@@ -79,9 +79,14 @@ function Write-Section([string]$Text) { Write-Host ''; Write-Host "==== $Text ==
 $script:ProjectPattern = '^mtval-(\d{14})-[0-9a-f]{6}$'
 function New-ProjectName {
     $suffix = -join ((1..6) | ForEach-Object { '{0:x}' -f (Get-Random -Maximum 16) })
-    $name = 'mtval-' + (Get-Date -Format 'yyyyMMddHHmmss') + '-' + $suffix
+    # UTC, so the stale-project age check is not thrown off by a daylight-saving change.
+    $name = 'mtval-' + [DateTime]::UtcNow.ToString('yyyyMMddHHmmss', [System.Globalization.CultureInfo]::InvariantCulture) + '-' + $suffix
     if ($name -notmatch $script:ProjectPattern) { Fail-Operational "Generated project name '$name' is invalid." }
     return $name
+}
+function Get-ProjectCreatedUtc([string]$Stamp) {
+    $styles = [System.Globalization.DateTimeStyles]::AssumeUniversal -bor [System.Globalization.DateTimeStyles]::AdjustToUniversal
+    return [datetime]::ParseExact($Stamp, 'yyyyMMddHHmmss', [System.Globalization.CultureInfo]::InvariantCulture, $styles)
 }
 # One disposable project name per execution. Every child process receives it as COMPOSE_PROJECT_NAME, so a bare
 # 'docker compose' in task code never defaults to the live 'manga-tracker' project.
@@ -129,13 +134,13 @@ function ConvertTo-CommandLine([string[]]$Arguments) {
 }
 
 function Get-RemainingMilliseconds([int]$CapMinutes) {
-    $remaining = [int][Math]::Floor(($script:Deadline - (Get-Date)).TotalMilliseconds)
+    $remaining = [int][Math]::Floor(($script:Deadline - [DateTime]::UtcNow).TotalMilliseconds)
     if ($remaining -le 0) { Fail-Validation "Validation time budget of $BudgetMinutes minutes was exhausted." }
     return [Math]::Min($remaining, $CapMinutes * 60000)
 }
 
 function Get-CleanupMilliseconds([datetime]$Deadline, [int]$CapSeconds = 60) {
-    $remaining = [int][Math]::Floor(($Deadline - (Get-Date)).TotalMilliseconds)
+    $remaining = [int][Math]::Floor(($Deadline - [DateTime]::UtcNow).TotalMilliseconds)
     return [Math]::Max(5000, [Math]::Min($remaining, $CapSeconds * 1000))
 }
 
@@ -585,7 +590,7 @@ function Remove-ProjectResources([string]$Docker, [string]$Project, [datetime]$D
 
 function Remove-StaleValidationResources([string]$Docker) {
     Write-Section "Removing validation projects older than $script:StaleProjectMinutes minutes"
-    $deadline = (Get-Date).AddMilliseconds((Get-RemainingMilliseconds 4))
+    $deadline = [DateTime]::UtcNow.AddMilliseconds((Get-RemainingMilliseconds 4))
     $format = '{{.Label "com.docker.compose.project"}}'
     $projects = @{}
     foreach ($kind in @(@('ps', '-a'), @('volume', 'ls'), @('network', 'ls'))) {
@@ -594,11 +599,11 @@ function Remove-StaleValidationResources([string]$Docker) {
     foreach ($repository in @(Get-DockerLines $Docker @('image', 'ls', '--filter', 'reference=mtval-*', '--format', '{{.Repository}}'))) {
         $projects[($repository -replace '-(service|web)$', '')] = $true
     }
-    $cutoff = (Get-Date).AddMinutes(-$script:StaleProjectMinutes)
+    $cutoff = [DateTime]::UtcNow.AddMinutes(-$script:StaleProjectMinutes)
     $removed = 0
     foreach ($name in @($projects.Keys)) {
         if ($name -notmatch $script:ProjectPattern -or $name -eq $script:ComposeProject) { continue }
-        $created = [datetime]::ParseExact($Matches[1], 'yyyyMMddHHmmss', [System.Globalization.CultureInfo]::InvariantCulture)
+        $created = Get-ProjectCreatedUtc $Matches[1]
         if ($created -ge $cutoff) { continue }
         Write-Host "Removing stale validation project $name"
         Remove-ProjectResources $Docker $name $deadline
@@ -607,7 +612,7 @@ function Remove-StaleValidationResources([string]$Docker) {
     foreach ($directory in @(Get-ChildItem -LiteralPath ([System.IO.Path]::GetTempPath()) -Directory -Filter 'mtval-*' -ErrorAction SilentlyContinue)) {
         $base = $directory.Name -replace '-guard$', ''
         if ($base -match $script:ProjectPattern -and $base -ne $script:ComposeProject -and
-            [datetime]::ParseExact($Matches[1], 'yyyyMMddHHmmss', [System.Globalization.CultureInfo]::InvariantCulture) -lt $cutoff) {
+            (Get-ProjectCreatedUtc $Matches[1]) -lt $cutoff) {
             Remove-Item -LiteralPath $directory.FullName -Recurse -Force -ErrorAction SilentlyContinue
         }
     }
@@ -703,7 +708,7 @@ function Invoke-IntegrationStage {
     }
     finally {
         Write-Section "Teardown of disposable project $project"
-        $teardownDeadline = (Get-Date).AddMinutes($script:TeardownMinutes)
+        $teardownDeadline = [DateTime]::UtcNow.AddMinutes($script:TeardownMinutes)
         if ($started) { Remove-ProjectResources $docker $project $teardownDeadline }
         $leftovers = @(Get-ProjectResources $docker $project)
         if ($leftovers.Count -gt 0) { Write-Warning "Project $project left $($leftovers.Count) Docker resource(s); the next Integration run removes them after $script:StaleProjectMinutes minutes." }

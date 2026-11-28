@@ -1,0 +1,58 @@
+name: Validate
+
+# Runs the repository's own Static and Unit validation stages (scripts/factory-validate.ps1) on a Windows runner,
+# matching the Windows PowerShell 5.1 host that Software Factory uses. The Integration stage needs a local Docker
+# daemon and is not run here.
+#
+# This check is informational: main has no branch protection, so it is not a required status check.
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: validate-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    name: Static and unit validation
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Detect application
+        id: app
+        shell: powershell
+        run: |
+          $present = (Test-Path -LiteralPath 'package.json') -and (Test-Path -LiteralPath 'package-lock.json')
+          "present=$($present.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
+          if (-not $present) { Write-Host '::notice::package.json or package-lock.json is missing; the application has not been merged into this branch, so validation was skipped.' }
+
+      - name: Set up Node.js
+        if: steps.app.outputs.present == 'true'
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          # Matches the node:24 base image in the Dockerfile.
+          node-version: 24
+          cache: npm
+
+      - name: Static stage
+        if: steps.app.outputs.present == 'true'
+        shell: powershell
+        run: powershell -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/factory-validate.ps1 -Stage Static; exit $LASTEXITCODE
+
+      - name: Unit stage
+        if: steps.app.outputs.present == 'true'
+        shell: powershell
+        run: powershell -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/factory-validate.ps1 -Stage Unit; exit $LASTEXITCODE

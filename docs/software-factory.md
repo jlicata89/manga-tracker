@@ -8,6 +8,8 @@ Verified against Software Factory `b731b22` (`C:\software-factory\.worktrees\ser
 
 `.factory/config.json` is read from `origin/main`, not from the task worktree (`RepositoryConfigurationReader`). Configuration changes take effect only after they merge. The supported keys are `baseBranch`, `buildCommands`, `testCommands`, `maxImplementationAttempts`, `maxReviewAttempts`, `maxReviewFixAttempts`, `requireHumanMerge`, `publish` (`manual` or `auto-draft`), `maxQuotaInterruptions`, `smokeTest` and `deployments`. Unknown keys are ignored without warning.
 
+`requireIndependentReview` is not a key of the installed `b731b22`, which ignores it. It is added by the owner's local Software Factory patch (see [Local Software Factory patch](#local-software-factory-patch)) and has an effect only when the factory runs that patch.
+
 | Setting | Value | Enforcement |
 |---|---|---|
 | `baseBranch` | `main` | Task branches are created from `origin/<repository default branch>` (`factory/<issue>-<slug>`). |
@@ -18,10 +20,11 @@ Verified against Software Factory `b731b22` (`C:\software-factory\.worktrees\ser
 | `maxReviewFixAttempts` | 2 | Bounds fix rounds returned to the original implementing agent. |
 | `maxQuotaInterruptions` | 20 | After 20 quota interruptions without a successful attempt, the task moves to NeedsHuman. |
 | `deployments`, `smokeTest` | not set | No deployment provisioning and no factory smoke test. |
+| `requireIndependentReview` | `true` | Local patch only. Every task is reviewed by a provider other than the implementer's, and a review that cannot run or fails moves the task to NeedsHuman. Ignored by the installed `b731b22`. |
 
 ## Validation
 
-Each build and test command runs as its own step with a 30-minute timeout, in the task worktree, with the factory's environment. Every command loads `scripts/factory-validate.ps1` from `origin/main` and runs one stage:
+Each build and test command runs as its own step with a 30-minute timeout, in the task worktree, with the factory's environment. Every command downloads `scripts/factory-validate.ps1` from `main` on GitHub (`gh api .../contents/scripts/factory-validate.ps1?ref=main`, by the absolute path of `gh.exe`) and runs one stage. If the download fails, the command exits 127:
 
 | Factory step | Stage | Work |
 |---|---|---|
@@ -33,11 +36,11 @@ Loading the script from the base branch keeps the isolation guard and teardown o
 
 - `npm ci` install scripts, `npm run check`, `npm run build`, `npm test`, Playwright and `tests/restart.integration.mjs` all run from the task branch, on the host, as the owner's user.
 - They receive `COMPOSE_PROJECT_NAME` set to the disposable project and a `DOCKER_HOST` that points at a pipe that does not exist, so a bare `docker` or `docker compose` fails instead of reaching the live `manga-tracker` project. This is defense in depth only. A process that names the real endpoint (for example `docker -H npipe:////./pipe/docker_engine`) still reaches the daemon, and nothing stops it reading files or using credentials the owner's account can reach.
-- `refs/remotes/origin/main`, the source of the loaded script, is a local ref shared by every worktree. An unsandboxed agent can move it with `git update-ref` before validation runs.
+- The script is read from GitHub, not from the local `refs/remotes/origin/main`, which every worktree shares and an agent could move with `git update-ref` before validation. GitHub's `main` is still only as trustworthy as push access to it: without branch protection, anything holding the owner's `gh` credentials can push to `main` directly.
 
 Review must therefore cover changes to `package.json`, `tests/` and any file that runs during validation.
 
-The commands use the absolute path of Windows PowerShell, because the factory resolves a bare executable name in the task worktree before `PATH`. The script resolves tools with `Get-Command`, which never searches the current directory.
+The commands use the absolute paths of Windows PowerShell and `gh.exe`, because the installed factory resolves a bare executable name in the task worktree before `PATH`. The script resolves tools with `Get-Command`, which never searches the current directory.
 
 Local use:
 
@@ -66,7 +69,7 @@ The script enforces isolation itself rather than trusting the checked-out compos
 - Every later Compose command (start, exec, restart check) receives the checked configuration on standard input with `--file -`. No file holds it, and the task's compose file is never read again, so test code cannot change what those commands act on.
 - Before any of this, a guard self-test renders a fixed fixture through the real `docker compose config` in 40 cases (one safe baseline and 39 unsafe overrides), and asserts exit code 127 and the expected reason for each rejection. If any case is wrong, the stage stops as operational.
 - Teardown reads no compose file. It removes the containers, networks and volumes labelled with the project (a volume only if its name also starts with `<project>_`), then the two image tags, and reports leftovers. A volume of any other project is never removed, even if the task's compose file names it.
-- Steps share a 22-minute budget and teardown has 5 minutes of its own, inside the factory's 30-minute kill. When the factory kills a run anyway, its `finally` block does not run; the next Integration run removes validation projects, images and temporary directories older than 45 minutes by label and name.
+- Steps share a 22-minute budget and teardown has 5 minutes of its own, inside the factory's 30-minute kill. When the factory kills a run anyway, its `finally` block does not run; the next Integration run removes validation projects, images and temporary directories older than 45 minutes (by the UTC timestamp in the project name) by label and name.
 - The restart check's marker `.local/restart-check.json` is removed before `mark` and during teardown, so an interrupted run cannot fail every later run in the same worktree.
 - If the stack fails to start while another process holds the chosen port, the stage exits 127 instead of reporting a code failure.
 
@@ -97,7 +100,7 @@ Routing is fixed when a task is created from an issue labeled `factory:ready` (`
 
 ## Independent review
 
-Review limitations in the installed version:
+Review limitations in the installed version (the local patch removes the first three when `requireIndependentReview` is true):
 
 1. **Review is opt-in.** It runs only when the issue has the `request-review` label, the phrase "request review" in its title or body, or the implementing agent reports risks. Otherwise the task goes straight from validation to ReadyForPublish.
 2. **Review fails open.** If the configured review profile is unknown, no reviewer is available, or all review attempts fail, the step returns success and the task reaches ReadyForPublish without a review.
@@ -126,15 +129,31 @@ No repository-level Codex permission file is added; its sandbox comes from the f
 
 These are properties of the installed Software Factory and the GitHub plan. Changing them is an owner and Software Factory decision, outside this repository:
 
-- `ProcessRunner` resolves a bare command name in the working directory before `PATH`. `RepositoryConfigurationReader`, among 18 call sites, runs bare `git`, and on the verification-resume path its working directory is the task worktree (`TaskExecutor.cs`). A `git.cmd` committed in a task branch could therefore forge `.factory/config.json`, including `requireHumanMerge`. This was verified from source, not exploited.
-- Branch protection and rulesets return HTTP 403 on this repository's plan, and the repository has no CI workflows. Agents run with the owner's `gh` credentials, so only Software Factory's own `requireHumanMerge` check stands between an agent and a merge.
+- `ProcessRunner` resolves a bare command name in the working directory before `PATH`. `RepositoryConfigurationReader`, among 18 call sites, runs bare `git`, and on the verification-resume path its working directory is the task worktree (`TaskExecutor.cs`). A `git.cmd` committed in a task branch could therefore forge `.factory/config.json`, including `requireHumanMerge`. This was verified from source, and the local patch's regression test reproduces it against `b731b22`.
+- The factory's own `git` commands (for example the merge during base-branch synchronization) run hooks from the repository cache's shared hooks directory, which agents can write to.
+- Branch protection and rulesets return HTTP 403 on this repository's plan. Agents run with the owner's `gh` credentials, so only Software Factory's own `requireHumanMerge` check stands between an agent and a merge. The owner decided on 28 November 2026 not to add merge protection yet.
+
+### Local Software Factory patch
+
+Branch `local/security-hardening` (commit `eb961cf`, on `b731b22`) in the worktree `C:\software-factory-hardening` addresses the first two limitations and the review gaps. It is local only and not deployed:
+
+- Bare command names are resolved only against fully qualified `PATH` directories, never the working directory.
+- `.factory/config.json` is read in the bare repository cache, and on the verification-resume path the cache is fetched again first.
+- Every factory `git` process runs with hooks and `core.fsmonitor` disabled. Git LFS `pre-push` uploads would therefore not run for factory pushes; this repository does not use LFS.
+- `requireIndependentReview`: mandatory review, never by the implementing provider, and fail closed.
+
+`scripts/start.ps1` hard-resets `.worktrees/services` to the upstream `origin/main` on every start, so running the patch requires the owner to change how the services worktree is provisioned. What stays open even with the patch: agents still run as the owner's Windows user, so they can modify the factory itself, its database, the repository cache configuration (for example a credential helper) and the owner's `gh` login. Only a separate account or sandbox for agents closes that.
+
+### Continuous integration
+
+`.github/workflows/validate.yml` runs the `Static` and `Unit` stages on a Windows runner for pull requests to `main`, pushes to `main` and manual runs. It is informational, not a required check, because `main` has no branch protection. It skips with a notice while `main` has no `package.json`, which is the case until PR #1 merges. Windows runners use private-repository Actions minutes at twice the Linux rate.
 
 ## Activation checklist
 
 1. Merge PR #1 after independent review and owner acceptance (Phase 2 gate). Until then `main` contains no application and validation exits with code 127.
-2. Merge this integration so the validation script and configuration exist on `origin/main`.
-3. Resolve the activation blockers above: bare `git` resolution in Software Factory, and merge protection that does not rest on agent credentials.
+2. Merge this integration so the validation script and configuration exist on `main` (done: PR #3).
+3. Resolve the activation blockers above: review and deploy the local Software Factory patch (or an equivalent upstream fix), and decide on merge protection that does not rest on agent credentials.
 4. Create the `request-review` and `coding:deep` labels.
-5. Decide the review routing: in the global `ReviewPreferredAgent`, choose a provider different from the implementer, and confirm Codex is available (its availability check was timing out on 27 November 2026).
+5. Confirm a second provider is available for review. With the patch and `requireIndependentReview`, a task whose only available reviewer shares the implementer's provider stops for a human. Codex's availability check was timing out on 27 November 2026.
 6. For each approved issue, apply `coding:deep`, `request-review` and then `factory:ready`. Activate prerequisites before dependents.
 7. Before publication, confirm that validation passed and a completed review by a different provider exists for the exact head commit.
