@@ -48,7 +48,7 @@ The stages:
 | Test | `Unit` | `npm test` |
 | Test | `Integration` | Guard self-test, removal of abandoned validation projects, isolated Compose stack, all `tests/*.integration.ts` suites in the API container, synthetic seed, Playwright, restart persistence check |
 
-Each command downloads the script separately, so the three stages of one validation pass use whatever `main` holds when each starts. A merge to `main` during a pass can therefore run Static under one version of the validation policy and Integration under the next. Pinning the stages to one commit is not done in `.factory/config.json`: the only commit a command could pin to without help is one derived from the task worktree (its merge base with `origin/main`), and an agent can move those refs, which would let a task choose an older validation policy. A safe pin needs Software Factory to resolve the base commit itself and pass it to every command of the pass. That is a non-blocking follow-up; in practice only an owner merge to `main` changes the script, so the window is a merge during a running pass.
+Each command downloads the script separately, so the three stages of one validation pass use whatever `main` holds when each starts. A merge to `main` during a pass can therefore run Static under one version of the validation policy and Integration under the next. Pinning the stages to one commit is not done in `.factory/config.json`: the only commit a command could pin to without help is one derived from the task worktree (its merge base with `origin/main`), and an agent can move those refs, which would let a task choose an older validation policy. A safe pin needs Software Factory to resolve the base commit itself and pass it to every command of the pass. That is a non-blocking follow-up, issue #11; in practice only an owner merge to `main` changes the script, so the window is a merge during a running pass.
 
 Validation commands, and the task code they run, do not receive `GH_TOKEN`, `GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN`, `GITHUB_ENTERPRISE_TOKEN`, `ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`, `OPENAI_API_KEY`, `CODEX_API_KEY` or any `Factory__*` variable (`Factory__ConnectionString` holds the factory database password). The `gh` keyring login is not an environment variable, so task code running as the same Windows user can still use it; only a separate account closes that.
 
@@ -186,14 +186,21 @@ Review limitations in the installed version (the local patch removes the first t
 3. **No cross-provider enforcement.** The reviewer is chosen by the same fallback order as implementation, with no comparison to the implementing provider. `ReviewPreferredAgent` is `Claude` (deep class). A task Claude implements through fallback is reviewed by Claude. When Claude is unavailable, Codex can review its own work.
 4. **Review cannot approve a merge.** Findings of severity `high`, or `medium` with `acceptance-criterion` or `user-workflow` impact, go back to the implementer for up to two fix rounds and then require a human. With `requireHumanMerge: true`, every PR is a draft that only the owner merges.
 
-How review evidence relates to the published commit, verified from source at `b731b22` and the patch:
+How review evidence relates to the published commit.
 
-- Within one run, each review fix is validated again, and the validated head is reset before the next review, so the last review of a run always follows its last validation.
-- Publication refuses to push a worktree whose `HEAD` differs from the validated head, or that has uncommitted changes. A reviewer that changes the branch therefore blocks publication instead of slipping changes in.
-- A review result is stored without the commit it reviewed. Neither the dashboard nor publication can show or check that a review covers the exact head commit.
-- After publication, anything with push access can update the pull request branch. Software Factory's merge guard compares the pull request head with the validated head only for merges it performs itself. With `requireHumanMerge: true` the owner merges on GitHub, and that guard does not apply.
+Installed version (`b731b22`):
 
-The owner must therefore confirm on the dashboard that a completed review by a different provider exists for the exact head commit before requesting publication or merging. A ruleset that dismisses stale approvals and requires approval of the most recent push ties the owner's GitHub approval to the head commit.
+- Within one run, each review fix is validated again before the next review, so the last review of a run follows its last validation.
+- Publication refuses to push a worktree whose `HEAD` differs from the validated head, or that has uncommitted changes.
+- A review is stored without the commit it reviewed, so neither the dashboard nor publication can check that a review covers the exact head commit.
+
+With the local patch (`6c0e7e6`):
+
+- The orchestrator records the worktree's `HEAD` before the review agent runs, and requires it to be clean and at the commit the run validated. If the reviewer commits or leaves changes, its review is discarded and the task needs a human.
+- Each review stores the reviewed commit, the configured provider of the reviewing agent and the implementing provider. Validation stores its run with the validated commit.
+- With `requireIndependentReview`, a task reaches ReadyForPublish, and publication pushes, only when the worktree is clean at the validated commit and the latest review of that commit, from the same run, accepted it and came from another provider. A review fix, retry or base-branch merge produces a new commit or run that needs its own review.
+
+After publication, anything with push access can update the pull request branch. Software Factory's merge guard compares the pull request head with the validated head only for merges it performs itself. With `requireHumanMerge: true` the owner merges on GitHub, where the ruleset below ties the approval to the most recent push.
 
 ## Agent permissions
 
@@ -218,19 +225,22 @@ These are properties of the installed Software Factory and the GitHub plan. Chan
 - `ProcessRunner` resolves a bare command name in the working directory before `PATH`. `RepositoryConfigurationReader`, among 18 call sites, runs bare `git`, and on the verification-resume path its working directory is the task worktree (`TaskExecutor.cs`). A `git.cmd` committed in a task branch could therefore forge `.factory/config.json`, including `requireHumanMerge`. This was verified from source, and the local patch's regression test reproduces it against `b731b22`.
 - The factory's own `git` commands (for example the merge during base-branch synchronization) run hooks from the repository cache's shared hooks directory, which agents can write to.
 - Agents run with the owner's `gh` credentials, so only Software Factory's own `requireHumanMerge` check stands between an agent and a merge.
-- The repository became public on 28 November 2026, which makes rulesets available on the Free plan. None protects `main` yet: a `main` ruleset exists but is disabled. A ruleset alone does not separate the factory from the owner while both use the same GitHub account.
+- The repository became public on 28 November 2026, which makes rulesets available on the Free plan. None protects `main` yet: a `main` ruleset exists but is disabled. A ruleset alone does not separate the factory from the owner while both use the same GitHub account (see [Ruleset for `main`](#ruleset-for-main)).
 
 ### Local Software Factory patch
 
-Branch `local/security-hardening` in the worktree `C:\software-factory-hardening` addresses the first two limitations and the review gaps. It has two commits on `b731b22`, `eb961cf` and `85bf068`, and is local only and not deployed:
+Branch `local/security-hardening` in the worktree `C:\software-factory-hardening` addresses the first two limitations and the review gaps. It has four commits on `b731b22` (`eb961cf`, `85bf068`, `0e2041b`, `6c0e7e6`), is local only and not deployed:
 
 - Bare command names are resolved only against fully qualified `PATH` directories, never the working directory.
 - `.factory/config.json` is read in the bare repository cache, and on the verification-resume path the cache is fetched again first.
 - Every factory `git` process runs with hooks and `core.fsmonitor` disabled. Git LFS `pre-push` uploads would therefore not run for factory pushes; this repository does not use LFS.
 - `requireIndependentReview`: mandatory review, never by the implementing provider, and fail closed.
+- Review evidence bound to the exact commit, checked before ReadyForPublish and again before the push (`6c0e7e6`, migration `047_review_commit_binding.sql`, nullable columns only).
 - `scripts/start.ps1` refuses to start the services when the commit the services worktree was reset to lacks `scripts/local-patch.json`, which only the patched branch carries (`85bf068`).
 
-`scripts/start.ps1` hard-resets `.worktrees/services` to `origin/main` on every start. Running the patch therefore means pointing `origin` of `C:\software-factory` at a controlled remote whose `main` is the patched branch. The guard then stops a start if `origin` is pointed back at the upstream, or if that `main` is reset to an upstream commit. What stays open even with the patch: agents still run as the owner's Windows user, so they can modify the factory itself, its database, the repository cache configuration (for example a credential helper) and the owner's `gh` login. Only a separate account or sandbox for agents closes that.
+`scripts/start.ps1` hard-resets `.worktrees/services` to `origin/main` on every start. Running the patch therefore means pointing `origin` of `C:\software-factory` at a controlled remote (`C:\software-factory-remote.git`) whose `main` is the patched branch. The deployment, backup verification, account separation, verification and rollback steps are in that branch's `docs/local-deployment.md`.
+
+What stays open even with the patch: agents run as child processes of the services, under the same Windows account. They can change the services worktree and its build output, the factory database and that account's `gh` login. A separate Windows account for the factory keeps them away from the owner's credentials and files, not away from the services.
 
 ### Continuous integration
 
@@ -255,27 +265,75 @@ The transition:
 3. In a ruleset for `main`, add both `Detect application` and `Static and unit validation` as required status checks (see the activation checklist).
 4. Leave the skip path in place. Once `main` has the application, no pull request or push to `main` can reach it.
 
+## Ruleset for `main`
+
+Rulesets are available because the repository is public. Replace the disabled `main` ruleset with this one only after PR #1 has merged and both checks have run and passed on `main` (a required check that has never run blocks every pull request):
+
+```powershell
+$ruleset = @'
+{
+  "name": "main protection",
+  "target": "branch",
+  "enforcement": "active",
+  "conditions": { "ref_name": { "include": ["~DEFAULT_BRANCH"], "exclude": [] } },
+  "bypass_actors": [ { "actor_id": 5, "actor_type": "RepositoryRole", "bypass_mode": "pull_request" } ],
+  "rules": [
+    { "type": "deletion" },
+    { "type": "non_fast_forward" },
+    { "type": "pull_request", "parameters": {
+        "required_approving_review_count": 1,
+        "dismiss_stale_reviews_on_push": true,
+        "require_code_owner_review": false,
+        "require_last_push_approval": true,
+        "required_review_thread_resolution": true,
+        "allowed_merge_methods": ["merge", "squash", "rebase"] } },
+    { "type": "required_status_checks", "parameters": {
+        "strict_required_status_checks_policy": false,
+        "required_status_checks": [ { "context": "Detect application" }, { "context": "Static and unit validation" } ] } }
+  ]
+}
+'@
+$ruleset | gh api -X POST repos/jlicata89/manga-tracker/rulesets --input -
+gh api repos/jlicata89/manga-tracker/rulesets --jq '.[] | [.id, .name, .enforcement] | @tsv'
+```
+
+Then delete or keep disabled the old `main` ruleset (`gh api -X DELETE repos/jlicata89/manga-tracker/rulesets/<id>`), after checking its id in the list.
+
+- Actor id 5 is the repository admin role. With `bypass_mode: pull_request`, the owner can merge their own pull request without a second approver (GitHub does not let an author approve their own pull request), but cannot push to `main` directly. The owner also keeps full admin access, so they can disable the ruleset in an emergency (Settings, Rules, Rulesets, or `gh api -X PUT repos/jlicata89/manga-tracker/rulesets/<id> -f enforcement=disabled`).
+- The factory's machine user has Write access and no bypass. It cannot push to `main`, and its pull requests need the owner's approval of the latest push and passing checks. Copilot review stays in its own ruleset.
+- Before PR #1 merges, create it without the `required_status_checks` rule, then add that rule after the first green run on `main`.
+
+## Factory smoke test
+
+Before activating any Manga Tracker issue, run one task end to end against a disposable repository:
+
+1. Create a private repository from a minimal template (for example `owner/sf-smoke`) with a one-file change to make and a `.factory/config.json` whose build and test commands are fast and offline, `requireIndependentReview: true`, `publish: manual`, `requireHumanMerge: true`.
+2. Register it in the factory, open one issue, apply `factory:ready` and `request-review` to that issue only.
+3. Check, in order:
+   - the issue is synchronized and a task created;
+   - the task worktree is under `factory-data/worktrees/<owner>/sf-smoke/`, on its own `factory/...` branch;
+   - one implementation run by one provider, then build and test steps;
+   - one review by the other provider, and `factory.agent_review` shows `reviewed_head_commit` equal to the task's `validated_head_commit` and different provider columns;
+   - the task rests in ReadyForPublish; a manual commit in its worktree then makes a publication request fail without pushing;
+   - after resetting that commit by hand, publication opens a draft pull request, and only the owner merges it;
+   - after the merge the task completes and its worktree is cleaned up;
+   - stopping and starting the factory between steps leaves the task's state unchanged.
+4. If Codex is unavailable, the run shows Claude implementing and the task waiting in NeedsHuman for an independent reviewer. That proves the fail-closed path, not a live cross-provider run. A live cross-provider pass needs both providers available.
+
+The orchestrator's automated tests cover the same sequence with fake agents and a fake store; they do not exercise live providers or GitHub.
+
 ## Activation checklist
 
-Each step is an owner action or decision. Nothing here is done by an agent, and no label is applied until the step that names it.
+Each step is an owner action or decision. Nothing here is done by an agent, and no label is applied to an issue until the step that names it.
 
 1. **PR #10** (this validation change): independent review and owner merge.
-2. **PR #1** (Phase 2): independent review by a different provider, owner acceptance and merge. Then verify the real English release calendar on Docker. Until PR #1 merges, `main` has no application and every factory validation exits 127. Decide whether issue #9 (live source verification) must also finish before Phase 3 starts.
-3. **Software Factory patch**: deploy `local/security-hardening` from a controlled remote, so `scripts/start.ps1` cannot reset to the unpatched upstream (see [Local Software Factory patch](#local-software-factory-patch)). Then confirm that the review step runs and records a reviewer of a different provider on a pilot task.
-4. **Credentials**: give the factory its own identity. Use a separate Windows account for the factory services, whose `gh` login is a GitHub machine user with Write (not Admin) access to this repository. While agents run as the owner's Windows user, they can read the owner's `gh` keyring token, and no ruleset can tell them apart from the owner. Move Integration validation to the new account with [Changing the validation account](#changing-the-validation-account); until then, the new account's Integration runs stop with exit code 127.
-5. **Ruleset for `main`**, once step 4 is done. Replace the disabled `main` ruleset with one that has:
-   - deletion and force-push protection;
-   - pull requests required, with 1 approval;
-   - stale approvals dismissed on push;
-   - approval of the most recent push required;
-   - after PR #1 merges, the required status checks `Detect application` and `Static and unit validation`;
-   - no code-owner rule, because the repository has no `CODEOWNERS`;
-   - the repository admin role as the only bypass actor, with bypass mode `pull_request`.
-
-   With one human account, an approval requirement without that bypass would block every pull request the owner opens, because an author cannot approve their own pull request. The machine user has no bypass, so it can neither push to `main` nor merge without the owner's approval.
-6. **Second provider**: confirm a second provider is available for review. With the patch and `requireIndependentReview`, a task whose only available reviewer shares the implementer's provider stops for a human. Codex's availability check was timing out on 27 November 2026.
-7. **Labels**: create `factory:ready`, `request-review` and `coding:deep`. None exists yet.
-8. **Pilot**: apply `coding:deep`, `request-review` and then `factory:ready` to issue #4 only. Before publication, confirm that validation passed and that a completed review by a different provider exists for the exact head commit. The factory does not record which commit a review saw (see [Independent review](#independent-review)).
+2. **PR #1** (Phase 2): merge the latest `main` into it, re-run full validation, independent review of the resulting head by a provider other than Claude, owner acceptance and merge. Then verify the real English release calendar on Docker. Until PR #1 merges, `main` has no application and every factory validation exits 127. Issue #9 (live source verification) has no technical dependency from any Phase 3 issue; whether it must finish first is an owner decision.
+3. **Ruleset for `main`**: create it as above; add the required checks after PR #1's merge commit has a green run.
+4. **Software Factory patch**: independent review of `b731b22..6c0e7e6`, then deploy from the controlled remote per `docs/local-deployment.md` on that branch.
+5. **Credentials**: a separate Windows account for the factory, whose `gh` login is a GitHub machine user with Write (not Admin) access to this repository, invited as a collaborator. Move Integration validation to it with [Changing the validation account](#changing-the-validation-account).
+6. **Second provider**: confirm Codex (or another non-Claude provider) is available. Without it, every task stops in NeedsHuman after implementation.
+7. **Factory smoke test**: as above, on a disposable repository.
+8. **Pilot**: apply `coding:deep`, `request-review` and then `factory:ready` to issue #4 only. Task concurrency stays 1 (`Factory__TaskConcurrency`).
 9. **Remaining Phase 3 issues**, one at a time and only after the previous one is merged and accepted: #5 (depends on #4), #6 (depends on #5), #7 (depends on #4, #5 and #6), then #8 (depends on #5, #6 and #7).
 
-Issue #9 is never labelled `factory:ready`. It needs owner-held access and runs interactively, separately from the factory.
+The labels `factory:ready`, `request-review` and `coding:deep` exist (created 28 November 2026) and are on no issue. Issue #9 is never labelled `factory:ready`; it needs owner-held access and runs interactively, separately from the factory. Issue #11 (pinning validation stages to one commit) is a non-blocking Software Factory follow-up.
