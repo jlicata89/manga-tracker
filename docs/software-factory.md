@@ -24,7 +24,13 @@ Verified against Software Factory `b731b22` (`C:\software-factory\.worktrees\ser
 
 ## Validation
 
-Each build and test command runs as its own step with a 30-minute timeout, in the task worktree, with the factory's environment. Every command downloads `scripts/factory-validate.ps1` from `main` on GitHub (`gh api .../contents/scripts/factory-validate.ps1?ref=main`, by the absolute path of `gh.exe`) and runs one stage. If the download fails, the command exits 127:
+Each build and test command runs as its own step with a 30-minute timeout, in the task worktree, with the factory's environment. Every command downloads `scripts/factory-validate.ps1` from `main` on GitHub (`gh api .../contents/scripts/factory-validate.ps1?ref=main`, by the absolute path of `gh.exe`) and runs one stage. If the download fails, the command exits 127.
+
+The download makes validation depend on GitHub. The factory must be able to run `gh` as an authenticated user with access to this repository: the factory passes its own environment to validation commands (`ValidateStep`), and its services run as the owner's Windows user, so they use the owner's `gh` keyring login (verified on 28 November 2026 with `gh auth status`; `scripts/start.ps1` sets no `GH_*` or `GITHUB_TOKEN` variables). An expired login, a changed account, a GitHub outage or rate limiting makes every Static, Unit and Integration step exit 127. The factory treats exit code 127 as operational, so it does not spend implementation attempts on it, but no task can pass validation until `gh` works again. Check `gh auth status` first when every validation step reports `could not be read from main on GitHub`.
+
+The repository name `jlicata89/manga-tracker` is written into each of the three commands on purpose: a name taken from the local Git remote could be changed by an agent. Renaming or transferring the repository requires updating all three commands, and a fork keeps loading the script from this repository until it changes them.
+
+The stages:
 
 | Factory step | Stage | Work |
 |---|---|---|
@@ -69,7 +75,7 @@ The script enforces isolation itself rather than trusting the checked-out compos
 - Every later Compose command (start, exec, restart check) receives the checked configuration on standard input with `--file -`. No file holds it, and the task's compose file is never read again, so test code cannot change what those commands act on.
 - Before any of this, a guard self-test renders a fixed fixture through the real `docker compose config` in 40 cases (one safe baseline and 39 unsafe overrides), and asserts exit code 127 and the expected reason for each rejection. If any case is wrong, the stage stops as operational.
 - Teardown reads no compose file. It removes the containers, networks and volumes labelled with the project (a volume only if its name also starts with `<project>_`), then the two image tags, and reports leftovers. A volume of any other project is never removed, even if the task's compose file names it.
-- Steps share a 22-minute budget and teardown has 5 minutes of its own, inside the factory's 30-minute kill. When the factory kills a run anyway, its `finally` block does not run; the next Integration run removes validation projects, images and temporary directories older than 45 minutes (by the UTC timestamp in the project name) by label and name.
+- Steps share a 22-minute budget and teardown has 5 minutes of its own, inside the factory's 30-minute kill. When the factory kills a run anyway, its `finally` block does not run; the next Integration run removes validation projects, images and temporary directories older than 45 minutes by label and name. A project counts as stale only when both the UTC timestamp in its name and the creation time Docker reports for each of its containers, volumes, networks and images are past the cutoff, so a run started by an older script, whose name carries local time, is never removed while it is still running.
 - The restart check's marker `.local/restart-check.json` is removed before `mark` and during teardown, so an interrupted run cannot fail every later run in the same worktree.
 - If the stack fails to start while another process holds the chosen port, the stage exits 127 instead of reporting a code failure.
 
@@ -146,7 +152,7 @@ Branch `local/security-hardening` (commit `eb961cf`, on `b731b22`) in the worktr
 
 ### Continuous integration
 
-`.github/workflows/validate.yml` runs the `Static` and `Unit` stages on a Windows runner for pull requests to `main`, pushes to `main` and manual runs. It is informational, not a required check, because `main` has no branch protection. It skips with a notice while `main` has no `package.json`, which is the case until PR #1 merges. Windows runners use private-repository Actions minutes at twice the Linux rate.
+`.github/workflows/validate.yml` runs the `Static` and `Unit` stages on a Windows runner for pull requests to `main`, pushes to `main` and manual runs. It is informational, not a required check, because `main` has no branch protection. While a branch has no `package.json` and `package-lock.json` (the case for `main` until PR #1 merges), the `Static and unit validation` check shows as skipped, not passed, and the run summary says validation did not run. Superseded pull request runs are cancelled; runs for pushes to `main` are not. Windows runners use private-repository Actions minutes at twice the Linux rate.
 
 ## Activation checklist
 

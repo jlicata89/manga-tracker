@@ -5,6 +5,9 @@ name: Validate
 # daemon and is not run here.
 #
 # This check is informational: main has no branch protection, so it is not a required status check.
+#
+# While the branch has no application (package.json and package-lock.json), the validation job is skipped, so its
+# check shows as skipped rather than passed. Only the detection job succeeds.
 
 on:
   pull_request:
@@ -18,13 +21,16 @@ permissions:
 
 concurrency:
   group: validate-${{ github.ref }}
-  cancel-in-progress: true
+  # Superseded pull request runs are cancelled; every push to main keeps its own result.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  validate:
-    name: Static and unit validation
-    runs-on: windows-latest
-    timeout-minutes: 30
+  detect:
+    name: Detect application
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      present: ${{ steps.app.outputs.present }}
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -33,14 +39,30 @@ jobs:
 
       - name: Detect application
         id: app
-        shell: powershell
+        shell: bash
         run: |
-          $present = (Test-Path -LiteralPath 'package.json') -and (Test-Path -LiteralPath 'package-lock.json')
-          "present=$($present.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
-          if (-not $present) { Write-Host '::notice::package.json or package-lock.json is missing; the application has not been merged into this branch, so validation was skipped.' }
+          if [ -f package.json ] && [ -f package-lock.json ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            message='package.json or package-lock.json is missing; the application has not been merged into this branch. Static and unit validation did NOT run.'
+            echo "::notice::$message"
+            echo "**Validation skipped:** $message" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  validate:
+    name: Static and unit validation
+    needs: detect
+    if: needs.detect.outputs.present == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up Node.js
-        if: steps.app.outputs.present == 'true'
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           # Matches the node:24 base image in the Dockerfile.
@@ -48,11 +70,9 @@ jobs:
           cache: npm
 
       - name: Static stage
-        if: steps.app.outputs.present == 'true'
         shell: powershell
         run: powershell -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/factory-validate.ps1 -Stage Static; exit $LASTEXITCODE
 
       - name: Unit stage
-        if: steps.app.outputs.present == 'true'
         shell: powershell
         run: powershell -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/factory-validate.ps1 -Stage Unit; exit $LASTEXITCODE

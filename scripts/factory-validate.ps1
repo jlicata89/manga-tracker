@@ -588,6 +588,42 @@ function Remove-ProjectResources([string]$Docker, [string]$Project, [datetime]$D
     }
 }
 
+function ConvertFrom-DockerTimestamp([string]$Text) {
+    # Containers, volumes and images report RFC 3339 ('2026-11-28T14:51:04.404022505Z'); networks report Go's default
+    # format ('2026-11-28 14:51:04.404022505 +0000 UTC'). Both can carry nine fractional digits, which .NET cannot
+    # parse, so the fraction is dropped; seconds are enough.
+    if ($Text -notmatch '^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})(?:\.\d+)?\s*(Z|[+-]\d{2}:?\d{2})(?:\s+[A-Za-z]+)?$') { return $null }
+    $offset = if ($Matches[3] -eq 'Z') { '+00:00' } else { $Matches[3] -replace '^([+-]\d{2}):?(\d{2})$', '$1:$2' }
+    try {
+        return [DateTimeOffset]::ParseExact("$($Matches[1])T$($Matches[2])$offset", 'yyyy-MM-ddTHH:mm:sszzz', [System.Globalization.CultureInfo]::InvariantCulture).UtcDateTime
+    } catch { return $null }
+}
+
+function Test-ProjectResourcesCreatedBefore([string]$Docker, [string]$Project, [datetime]$CutoffUtc) {
+    # True only when every container, volume, network and validation image of the project has a Docker creation
+    # time before the cutoff. An unreadable or unparseable time counts as recent, so the project is kept.
+    $filter = "label=com.docker.compose.project=$Project"
+    $times = @()
+    $containers = @(Get-DockerLines $Docker @('ps', '-a', '-q', '--filter', $filter))
+    if ($containers.Count -gt 0) { $times += @(Get-DockerLines $Docker (@('container', 'inspect', '--format', '{{.Created}}') + $containers)); if ($times.Count -lt $containers.Count) { return $false } }
+    $volumes = @(Get-DockerLines $Docker @('volume', 'ls', '-q', '--filter', $filter))
+    if ($volumes.Count -gt 0) { $before = $times.Count; $times += @(Get-DockerLines $Docker (@('volume', 'inspect', '--format', '{{.CreatedAt}}') + $volumes)); if ($times.Count - $before -lt $volumes.Count) { return $false } }
+    $networks = @(Get-DockerLines $Docker @('network', 'ls', '-q', '--filter', $filter))
+    if ($networks.Count -gt 0) { $before = $times.Count; $times += @(Get-DockerLines $Docker (@('network', 'inspect', '--format', '{{.Created}}') + $networks)); if ($times.Count - $before -lt $networks.Count) { return $false } }
+    foreach ($image in @("${Project}-service:validation", "${Project}-web:validation")) {
+        if (@(Get-DockerLines $Docker @('image', 'ls', '-q', $image)).Count -gt 0) {
+            $imageTimes = @(Get-DockerLines $Docker @('image', 'inspect', '--format', '{{.Created}}', $image))
+            if ($imageTimes.Count -eq 0) { return $false }
+            $times += $imageTimes
+        }
+    }
+    foreach ($text in $times) {
+        $created = ConvertFrom-DockerTimestamp $text
+        if ($null -eq $created -or $created -ge $CutoffUtc) { return $false }
+    }
+    return $true
+}
+
 function Remove-StaleValidationResources([string]$Docker) {
     Write-Section "Removing validation projects older than $script:StaleProjectMinutes minutes"
     $deadline = [DateTime]::UtcNow.AddMilliseconds((Get-RemainingMilliseconds 4))
@@ -605,6 +641,12 @@ function Remove-StaleValidationResources([string]$Docker) {
         if ($name -notmatch $script:ProjectPattern -or $name -eq $script:ComposeProject) { continue }
         $created = Get-ProjectCreatedUtc $Matches[1]
         if ($created -ge $cutoff) { continue }
+        # Scripts before the UTC change stamped project names with local time, which on a host west of UTC reads
+        # as hours too old. Docker's own creation times are absolute, so a project is removed only when they agree.
+        if (-not (Test-ProjectResourcesCreatedBefore $Docker $name $cutoff)) {
+            Write-Host "Keeping validation project ${name}: its name looks stale, but Docker reports resources created within the last $script:StaleProjectMinutes minutes"
+            continue
+        }
         Write-Host "Removing stale validation project $name"
         Remove-ProjectResources $Docker $name $deadline
         $removed++
@@ -612,7 +654,7 @@ function Remove-StaleValidationResources([string]$Docker) {
     foreach ($directory in @(Get-ChildItem -LiteralPath ([System.IO.Path]::GetTempPath()) -Directory -Filter 'mtval-*' -ErrorAction SilentlyContinue)) {
         $base = $directory.Name -replace '-guard$', ''
         if ($base -match $script:ProjectPattern -and $base -ne $script:ComposeProject -and
-            (Get-ProjectCreatedUtc $Matches[1]) -lt $cutoff) {
+            (Get-ProjectCreatedUtc $Matches[1]) -lt $cutoff -and $directory.CreationTimeUtc -lt $cutoff) {
             Remove-Item -LiteralPath $directory.FullName -Recurse -Force -ErrorAction SilentlyContinue
         }
     }
