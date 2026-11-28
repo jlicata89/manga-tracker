@@ -48,6 +48,10 @@ The stages:
 | Test | `Unit` | `npm test` |
 | Test | `Integration` | Guard self-test, removal of abandoned validation projects, isolated Compose stack, all `tests/*.integration.ts` suites in the API container, synthetic seed, Playwright, restart persistence check |
 
+Each command downloads the script separately, so the three stages of one validation pass use whatever `main` holds when each starts. A merge to `main` during a pass can therefore run Static under one version of the validation policy and Integration under the next. Pinning the stages to one commit is not done in `.factory/config.json`: the only commit a command could pin to without help is one derived from the task worktree (its merge base with `origin/main`), and an agent can move those refs, which would let a task choose an older validation policy. A safe pin needs Software Factory to resolve the base commit itself and pass it to every command of the pass. That is a non-blocking follow-up; in practice only an owner merge to `main` changes the script, so the window is a merge during a running pass.
+
+Validation commands, and the task code they run, do not receive `GH_TOKEN`, `GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN`, `GITHUB_ENTERPRISE_TOKEN`, `ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`, `OPENAI_API_KEY`, `CODEX_API_KEY` or any `Factory__*` variable (`Factory__ConnectionString` holds the factory database password). The `gh` keyring login is not an environment variable, so task code running as the same Windows user can still use it; only a separate account closes that.
+
 Loading the script from the base branch keeps the isolation guard and teardown out of the task branch's control. It does not contain the task's code:
 
 - `npm ci` install scripts, `npm run check`, `npm run build`, `npm test`, Playwright and `tests/restart.integration.mjs` all run from the task branch, on the host, as the owner's user.
@@ -121,13 +125,34 @@ Removal only touches:
 - among those, volumes only when their names also start with `<project>_`;
 - the two tags `<project>-service:validation` and `<project>-web:validation`. Removing a tag does not remove an image that other tags still use.
 
+### Validation account
+
+Leases and temp directories are in the running account's `%TEMP%`, which other Windows accounts cannot see. If two accounts validated against the same Docker daemon, each would see the other's active projects as unleased leftovers, and the 45-minute fallback could remove a long run of the other account. Only one Windows account may therefore run Integration validation against a Docker daemon:
+
+- The first Integration run creates the volume `mtval-validation-owner` with the label `mtval.validation-owner=<account SID>`. When two runs create it at once, Docker keeps the labels of the first.
+- Every Integration run checks that label before it takes its lease. A run from another account, a marker without the label, or a Docker command that fails stops the stage with exit code 127, before it creates or removes anything.
+- Cleanup of abandoned projects refuses to run unless that check passed in the same run.
+- The marker matches no validation project name, so cleanup never removes it.
+
+#### Changing the validation account
+
+Do this when Software Factory moves to its own Windows account, or when validation moves back:
+
+1. Stop Software Factory (`scripts\stop.ps1`), and make sure no `factory-validate.ps1` runs from either account (`Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" | Where-Object CommandLine -match 'factory-validate'`).
+2. As the current owner account, confirm that no validation project is running: `docker ps --filter label=com.docker.compose.project --format '{{.Label "com.docker.compose.project"}} {{.Status}}'` lists no `mtval-*` project with status `Up`.
+3. Record the current owner: `docker volume inspect --format '{{json .Labels}}' mtval-validation-owner`.
+4. Remove the marker: `docker volume rm mtval-validation-owner`. Only this volume; leave every other volume in place.
+5. Run one Integration stage as the new account. It claims the daemon and prints `Validation owner verified`.
+
+Projects left by the previous account have no lease the new account can see. The new account removes them only under the conservative no-lease rule (name, temp directories and every Docker creation time older than 45 minutes). The previous account's `%TEMP%\mtval-*` directories and leases are never removed by the new account; delete them from the previous account if wanted.
+
 A project kept with a warning is never removed automatically; it stays until removed by hand. If no validation is running:
 
 1. List its containers, volumes and networks with `docker ps -a`, `docker volume ls` and `docker network ls`, filtered by `label=com.docker.compose.project=<project>`, and remove them by ID.
 2. Remove the two image tags.
 3. Delete `%TEMP%\<project>`, `%TEMP%\<project>-guard` and `%TEMP%\mtval-leases\<project>.lease`.
 
-`scripts/tests/factory-validate.cleanup.tests.ps1` tests this against the local Docker daemon. It needs `nginx:latest` and `redis:7-alpine` already present, and pulls nothing. It limits cleanup to its own throwaway projects, and checks that every other Docker resource, temp directory and lease is unchanged:
+`scripts/tests/factory-validate.cleanup.tests.ps1` tests this against the local Docker daemon. It needs `nginx:latest` and `redis:7-alpine` already present, and pulls nothing. It limits cleanup to its own throwaway projects, uses its own throwaway owner markers (never `mtval-validation-owner`), and checks that every other Docker resource, temp directory and lease is unchanged. It also covers a second account's run stopping before cleanup, fail-closed marker checks, temp directories that contain or are junctions, and credential scrubbing:
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/tests/factory-validate.cleanup.tests.ps1
@@ -209,7 +234,7 @@ Branch `local/security-hardening` in the worktree `C:\software-factory-hardening
 
 ### Continuous integration
 
-`.github/workflows/validate.yml` runs the `Static` and `Unit` stages on a Windows runner for pull requests to `main`, pushes to `main` and manual runs. It is not yet a required check. Superseded pull request runs are cancelled; runs for pushes to `main` are not. Actions minutes are free for public repositories.
+`.github/workflows/validate.yml` runs the `Static` and `Unit` stages on a Windows runner for pull requests to `main`, pushes to `main` and manual runs. It is not yet a required check. A GitHub concurrency group holds one running and one pending run, and a newer pending run replaces the older pending one whatever `cancel-in-progress` says. Pull request runs share a group per branch, so a superseded run is cancelled. Push and manual runs get a group per commit, so every push to `main` runs to completion. Actions minutes are free for public repositories.
 
 The `Detect application` job decides whether validation runs:
 
@@ -237,7 +262,7 @@ Each step is an owner action or decision. Nothing here is done by an agent, and 
 1. **PR #10** (this validation change): independent review and owner merge.
 2. **PR #1** (Phase 2): independent review by a different provider, owner acceptance and merge. Then verify the real English release calendar on Docker. Until PR #1 merges, `main` has no application and every factory validation exits 127. Decide whether issue #9 (live source verification) must also finish before Phase 3 starts.
 3. **Software Factory patch**: deploy `local/security-hardening` from a controlled remote, so `scripts/start.ps1` cannot reset to the unpatched upstream (see [Local Software Factory patch](#local-software-factory-patch)). Then confirm that the review step runs and records a reviewer of a different provider on a pilot task.
-4. **Credentials**: give the factory its own identity. Use a separate Windows account for the factory services, whose `gh` login is a GitHub machine user with Write (not Admin) access to this repository. While agents run as the owner's Windows user, they can read the owner's `gh` keyring token, and no ruleset can tell them apart from the owner.
+4. **Credentials**: give the factory its own identity. Use a separate Windows account for the factory services, whose `gh` login is a GitHub machine user with Write (not Admin) access to this repository. While agents run as the owner's Windows user, they can read the owner's `gh` keyring token, and no ruleset can tell them apart from the owner. Move Integration validation to the new account with [Changing the validation account](#changing-the-validation-account); until then, the new account's Integration runs stop with exit code 127.
 5. **Ruleset for `main`**, once step 4 is done. Replace the disabled `main` ruleset with one that has:
    - deletion and force-push protection;
    - pull requests required, with 1 approval;

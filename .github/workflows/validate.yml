@@ -20,8 +20,10 @@ permissions:
   contents: read
 
 concurrency:
-  group: validate-${{ github.ref }}
-  # Superseded pull request runs are cancelled; every push to main keeps its own result.
+  # A group holds one running and one pending run, and a newer pending run replaces the older one whatever
+  # cancel-in-progress says. Pull requests share a group per branch, so a superseded run is cancelled. Pushes and
+  # manual runs get a group per commit, so every push to main runs and keeps its own result.
+  group: validate-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:

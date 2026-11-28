@@ -11,6 +11,10 @@
       - a project with fresh Docker resources behind an old-looking name
       - abandoned projects, with and without a lease, including cached images
       - a lease that cannot be checked
+      - the validation owner: the first account claims the daemon, a second account's run stops before cleanup
+        (so the owner's projects survive), and an unlabelled marker or an unreachable daemon fails closed. Test
+        marker volumes are used; the real 'mtval-validation-owner' marker is never created or changed.
+      - temp directories that contain, or are, junctions to a directory outside them
       - unrelated resources: other Compose projects, non-validation names, a volume labelled for a validation project
         but named outside it, and every Docker resource that existed before the test
 
@@ -120,11 +124,22 @@ try {
     Assert-That 'Go default format with an offset' ((ConvertFrom-DockerTimestamp '2026-11-28 09:51:04 -0500 EST') -eq [datetime]'2026-11-28T14:51:04')
     Assert-That 'unparseable text' ($null -eq (ConvertFrom-DockerTimestamp 'yesterday'))
 
+    Write-Host '==== Credential scrubbing ===='
+    $probe = @{ GH_TOKEN = 'probe'; Factory__ConnectionString = 'probe'; FACTORY__OTHER = 'probe'; MTVALTEST_KEEP = 'probe' }
+    foreach ($key in $probe.Keys) { Set-Item -Path "Env:$key" -Value $probe[$key] }
+    try { $info = New-ToolStartInfo 'C:\Windows\System32\cmd.exe' @('/c', 'exit') @{} $true $false }
+    finally { foreach ($key in $probe.Keys) { Remove-Item -Path "Env:$key" -ErrorAction SilentlyContinue } }
+    Assert-That 'GitHub tokens are not passed to child processes' (-not $info.EnvironmentVariables.ContainsKey('GH_TOKEN'))
+    Assert-That 'Software Factory settings are not passed to child processes, whatever their case' (-not $info.EnvironmentVariables.ContainsKey('Factory__ConnectionString') -and -not $info.EnvironmentVariables.ContainsKey('FACTORY__OTHER'))
+    Assert-That 'other variables are passed through' ($info.EnvironmentVariables['MTVALTEST_KEEP'] -eq 'probe')
+
     Write-Host '==== Integration stage order ===='
     $stage = $ast.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Invoke-IntegrationStage' }, $false).Body.Extent.Text
     $leaseAt = $stage.IndexOf('Enter-ProjectLease'); $guardAt = $stage.IndexOf('Invoke-GuardSelfTest'); $stackAt = $stage.IndexOf('Invoke-IsolatedStack')
     Assert-That 'the lease is taken before the guard self-test and the stack create anything' ($leaseAt -ge 0 -and $leaseAt -lt $guardAt -and $guardAt -lt $stackAt)
     Assert-That 'the lease is released in a finally block' ($stage -match '(?s)finally\s*\{\s*Exit-ProjectLease')
+    $ownerAt = $stage.IndexOf('Assert-ValidationOwner')
+    Assert-That 'the validation owner is verified before the lease is taken' ($ownerAt -ge 0 -and $ownerAt -lt $leaseAt)
 
     # Old-looking names: 300 minutes is what a local-time stamp from US Eastern looks like after the UTC change.
     $active = New-TestProject 180          # active run holding its lease, cached images only
@@ -135,13 +150,59 @@ try {
     $legacyRecent = New-TestProject 5      # pre-lease script, recent name
     $unknown = New-TestProject 180         # lease path that cannot be opened as a file
     $foreignVolume = New-TestProject 5     # lease released; its only volume is named outside the project
-    $names = @($active, $legacyActive, $legacyFresh, $legacyAbandoned, $released, $legacyRecent, $unknown, $foreignVolume)
+    $otherAccount = New-TestProject 300    # another account's active run: no lease or temp dir visible from here
+    $junctioned = New-TestProject 300      # released lease; temp directories hold links to a directory outside
+    $names = @($active, $legacyActive, $legacyFresh, $legacyAbandoned, $released, $legacyRecent, $unknown, $foreignVolume, $otherAccount, $junctioned)
     $decoyVolume = "mtvaltest-decoy-" + (Get-Random -Maximum 999999)
     $decoyNetwork = "mtvaltest-decoy-net-" + (Get-Random -Maximum 999999)
     $decoyTag = "mtval-notaproject-service:validation"
-    $exclude = $names + @($decoyVolume, $decoyNetwork, 'mtval-notaproject')
+    $suffix = Get-Random -Maximum 999999
+    $ownMarker = "mtvaltest-owner-own-$suffix"; $foreignMarker = "mtvaltest-owner-foreign-$suffix"; $unlabelledMarker = "mtvaltest-owner-unlabelled-$suffix"
+    $outside = Join-Path ([System.IO.Path]::GetTempPath()) "mtvaltest-outside-$suffix"
+    $exclude = $names + @($decoyVolume, $decoyNetwork, 'mtval-notaproject', "mtvaltest-owner-", "mtvaltest-outside-")
     New-Item -ItemType Directory -Path $script:LeaseDirectory -Force | Out-Null
     $before = Get-UnrelatedSnapshot $exclude
+
+    Write-Host '==== Validation owner (one Windows account per Docker daemon) ===='
+    function Get-Failure([scriptblock]$Block) { try { & $Block | Out-Null; return $null } catch [ValidationFailure] { return $_.Exception } }
+    $me = Get-ValidationIdentity
+    $otherSid = 'S-1-5-21-1000000000-1000000000-1000000000-1999'
+    $created.Volumes += @($ownMarker, $foreignMarker, $unlabelledMarker)
+    Add-CachedImages $otherAccount
+    $script:OwnerVerified = $false
+    $failure = Get-Failure { Remove-StaleValidationResources -Docker $docker -OnlyProjects @($otherAccount) }
+    Assert-That 'cleanup refuses to run before the owner is verified' ($null -ne $failure -and $failure.ExitCode -eq 127)
+
+    $script:OwnerMarkerVolume = $ownMarker
+    $failure = Get-Failure { Assert-ValidationOwner $docker }
+    Assert-That 'the first run claims the daemon for its account' ($null -eq $failure -and $script:OwnerVerified -and (Get-ValidationOwner $docker) -eq $me)
+    $script:OwnerVerified = $false
+    $failure = Get-Failure { Assert-ValidationOwner $docker }
+    Assert-That 'a later run of the same account is accepted' ($null -eq $failure -and $script:OwnerVerified)
+
+    Invoke-Docker @('volume', 'create', '--label', "$script:OwnerLabel=$otherSid", $foreignMarker) | Out-Null
+    $script:OwnerMarkerVolume = $foreignMarker; $script:OwnerVerified = $false
+    $failure = Get-Failure { Assert-ValidationOwner $docker; Remove-StaleValidationResources -Docker $docker -OnlyProjects @($otherAccount) }
+    Assert-That 'a run from a second account stops with an operational failure' ($null -ne $failure -and $failure.ExitCode -eq 127 -and $failure.Message -match 'belongs to the Windows account')
+    Assert-That 'that run removes nothing, so the owning account''s unleased-looking project survives' ((Get-Residue $otherAccount) -eq 2 -and -not $script:OwnerVerified)
+    Assert-That 'the owning account''s claim is not replaced' ((Get-ValidationOwner $docker) -eq $otherSid)
+
+    Invoke-Docker @('volume', 'create', $unlabelledMarker) | Out-Null
+    $script:OwnerMarkerVolume = $unlabelledMarker
+    $failure = Get-Failure { Assert-ValidationOwner $docker }
+    Assert-That 'a marker without an owner label fails closed' ($null -ne $failure -and $failure.ExitCode -eq 127 -and -not $script:OwnerVerified)
+
+    $savedHost = $env:DOCKER_HOST
+    $env:DOCKER_HOST = "npipe:////./pipe/mtvaltest-no-daemon-$suffix"
+    try {
+        $script:OwnerMarkerVolume = $ownMarker
+        $failure = Get-Failure { Assert-ValidationOwner $docker }
+    }
+    finally { if ($null -eq $savedHost) { Remove-Item Env:DOCKER_HOST -ErrorAction SilentlyContinue } else { $env:DOCKER_HOST = $savedHost } }
+    Assert-That 'an unreachable Docker daemon fails closed' ($null -ne $failure -and $failure.ExitCode -eq 127 -and -not $script:OwnerVerified)
+
+    $script:OwnerMarkerVolume = $ownMarker
+    Assert-ValidationOwner $docker
 
     Write-Host '==== Lease states ===='
     Assert-That 'no lease file reads as None' ((Get-ProjectLeaseState $active) -eq 'None')
@@ -170,6 +231,15 @@ try {
     Add-FreshResources $released; Add-CachedImages $released; Add-TempDirectory $released
     Add-FreshResources $legacyRecent
     Add-CachedImages $unknown
+    # Temp directories that hold a junction to a directory outside them, and one that is itself a junction.
+    (Enter-ProjectLease $junctioned).Dispose()
+    $script:created.Paths += (Get-LeasePath $junctioned)
+    New-Item -ItemType Directory -Path $outside | Out-Null; $script:created.Paths += $outside
+    Set-Content -LiteralPath (Join-Path $outside 'keep.txt') -Value 'must survive'
+    $junctionedPaths = Get-ProjectTempPaths $junctioned
+    New-Item -ItemType Directory -Path $junctionedPaths[0] | Out-Null; $script:created.Paths += $junctionedPaths[0]
+    New-Item -ItemType Junction -Path (Join-Path $junctionedPaths[0] 'link') -Target $outside | Out-Null
+    New-Item -ItemType Junction -Path $junctionedPaths[1] -Target $outside | Out-Null; $script:created.Paths += $junctionedPaths[1]
     # A volume labelled for a validation project but named outside it, and resources of non-validation projects.
     Invoke-Docker @('volume', 'create', '--label', "com.docker.compose.project=$foreignVolume", $decoyVolume) | Out-Null; $created.Volumes += $decoyVolume
     Invoke-Docker @('network', 'create', '--label', 'com.docker.compose.project=mtval-notaproject', $decoyNetwork) | Out-Null; $created.Networks += $decoyNetwork
@@ -190,6 +260,8 @@ try {
     Assert-That 'a non-validation Compose project is left in place' (@(& $docker network ls -q --filter "name=^${decoyNetwork}$").Count -eq 1)
     Assert-That 'an mtval- image outside the project pattern is left in place' (@(& $docker image ls -q $decoyTag).Count -eq 1)
     Assert-That 'the image behind the removed cached tags still exists' (@(& $docker image ls -q 'redis:7-alpine').Count -eq 1)
+    Assert-That 'temp directories holding or being junctions are removed' ((Get-Residue $junctioned) -eq 0)
+    Assert-That 'the directory those junctions point to and its file are untouched' (Test-Path -LiteralPath (Join-Path $outside 'keep.txt'))
 
     Write-Host '==== Cleanup after the active run is killed ===='
     & taskkill.exe /PID $holder.Id /T /F 2>&1 | Out-Null
@@ -224,7 +296,7 @@ finally {
     foreach ($name in $created.Volumes) { & $docker volume rm $name *> $null }
     foreach ($name in $created.Networks) { & $docker network rm $name *> $null }
     foreach ($tag in $created.Tags) { & $docker image rm $tag *> $null }
-    foreach ($path in $created.Paths) { Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction SilentlyContinue }
+    foreach ($path in $created.Paths) { Remove-ValidationDirectory $path }
 }
 
 Write-Host ''

@@ -39,6 +39,10 @@
         ended or was killed before teardown) are removed by label. A held or uncheckable lease keeps the project.
         A project without a lease (from a script that predates leases) is removed only when its name stamp, its
         temp directories and Docker's creation time for every resource are all older than 45 minutes.
+      - Leases and temp directories are per Windows account, so only one account may run Integration validation
+        against a Docker daemon. The first run records its account SID on the 'mtval-validation-owner' volume;
+        a run from any other account, or one that cannot read that marker, stops with exit code 127 before it
+        creates or removes anything.
 
     Exit codes:
       0    all requested stages passed
@@ -102,8 +106,13 @@ $script:ScrubbedVariables = @(
     'DATABASE_URL', 'REDIS_URL', 'POSTGRES_PASSWORD', 'ADMIN_PASSWORD', 'APP_URL', 'WEB_PORT', 'API_BASE_URL',
     'PUBLISHER_SOURCES', 'COMICVINE_API_KEY', 'VIZ_ONIX_FILE', 'LIBRARY_PATH', 'HOLDING_PATH', 'JOB_INTERVAL_MS',
     'LOG_LEVEL', 'COMPOSE_FILE', 'COMPOSE_PROJECT_NAME', 'COMPOSE_PROFILES', 'COMPOSE_ENV_FILES',
-    'COMPOSE_PATH_SEPARATOR', 'PGHOST', 'PGPORT', 'PGUSER', 'PGPASSWORD', 'PGDATABASE'
+    'COMPOSE_PATH_SEPARATOR', 'PGHOST', 'PGPORT', 'PGUSER', 'PGPASSWORD', 'PGDATABASE',
+    # Credentials of the host account. Validation and the code under test need none of them.
+    'GH_TOKEN', 'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN',
+    'ANTHROPIC_API_KEY', 'CLAUDE_CODE_OAUTH_TOKEN', 'OPENAI_API_KEY', 'CODEX_API_KEY'
 )
+# Software Factory's own settings (Factory__ConnectionString holds its database password) are removed by prefix.
+$script:ScrubbedPrefixes = @('Factory__')
 
 function Test-PathUnder([string]$Path, [string]$Root) {
     try { $full = [System.IO.Path]::GetFullPath($Path).TrimEnd('\') } catch { return $false }
@@ -156,6 +165,11 @@ function New-ToolStartInfo([string]$Executable, [string[]]$Arguments, [hashtable
     $info.RedirectStandardOutput = $Capture
     $info.RedirectStandardInput = $RedirectInput
     foreach ($name in $script:ScrubbedVariables) { if ($info.EnvironmentVariables.ContainsKey($name)) { $info.EnvironmentVariables.Remove($name) } }
+    foreach ($name in @($info.EnvironmentVariables.Keys)) {
+        foreach ($prefix in $script:ScrubbedPrefixes) {
+            if ($name.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)) { $info.EnvironmentVariables.Remove($name); break }
+        }
+    }
     $info.EnvironmentVariables['COMPOSE_PROJECT_NAME'] = $script:ComposeProject
     if ($TaskCode) {
         # Task-branch code has no reason to reach Docker. Point the default endpoint at a pipe that does not exist.
@@ -555,7 +569,7 @@ function Invoke-GuardSelfTest([string]$Docker) {
         Write-Host "Compose isolation guard self-test: $($cases.Count) of $($cases.Count) cases as expected."
     }
     finally {
-        Remove-Item -LiteralPath $fixtureRoot -Recurse -Force -ErrorAction SilentlyContinue
+        Remove-ValidationDirectory $fixtureRoot
     }
 }
 
@@ -727,6 +741,63 @@ function Get-ProjectResourceAge([string]$Docker, [string]$Project, [datetime]$Cu
     return $age
 }
 
+# ---------------------------------------------------------------------------------------------------------------
+# Validation owner. Leases and temp directories live in the running Windows account's %TEMP%, so another account
+# cannot see them, and its active projects would look like unleased leftovers. Only one Windows account may
+# therefore run Integration validation against a Docker daemon. The first run records its account SID as a label on
+# the volume below; Docker keeps the first creator's labels when two runs create it at once. A run from any other
+# account, or one that cannot read the marker, stops before it creates or removes anything. See 'Changing the
+# validation account' in docs/software-factory.md to move validation to another account.
+# ---------------------------------------------------------------------------------------------------------------
+$script:OwnerMarkerVolume = 'mtval-validation-owner'
+$script:OwnerLabel = 'mtval.validation-owner'
+$script:OwnerVerified = $false
+
+function Get-ValidationIdentity { return [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value }
+
+function Get-ValidationOwner([string]$Docker) {
+    # The SID recorded on the marker volume, '' when the marker has no owner label, or $null when it is absent.
+    # Throws ValidationFailure when Docker cannot be asked.
+    $names = Get-DockerLinesOrNull $Docker @('volume', 'ls', '-q', '--filter', "name=$script:OwnerMarkerVolume")
+    if ($null -eq $names) { Fail-Operational 'Could not list Docker volumes to check the validation owner.' }
+    if ($names -notcontains $script:OwnerMarkerVolume) { return $null }
+    $labels = Get-DockerLinesOrNull $Docker @('volume', 'inspect', '--format', '{{json .Labels}}', $script:OwnerMarkerVolume)
+    if ($null -eq $labels -or $labels.Count -ne 1) { Fail-Operational "Could not read the labels of the $script:OwnerMarkerVolume volume." }
+    try { $parsed = $labels[0] | ConvertFrom-Json } catch { Fail-Operational "The labels of the $script:OwnerMarkerVolume volume are not readable." }
+    $value = if ($null -ne $parsed) { Get-PropertyValue $parsed $script:OwnerLabel } else { $null }
+    if ($null -eq $value) { return '' }
+    return [string]$value
+}
+
+function Assert-ValidationOwner([string]$Docker) {
+    $me = Get-ValidationIdentity
+    if (-not $me) { Fail-Operational 'Could not determine the SID of the Windows account running validation.' }
+    $owner = Get-ValidationOwner $Docker
+    if ($null -eq $owner) {
+        Invoke-Tool $Docker @('volume', 'create', '--label', "$script:OwnerLabel=$me", '--label', 'mtval.purpose=validation-owner-marker', $script:OwnerMarkerVolume) -TimeoutMilliseconds 60000 -OperationalOnFailure | Out-Null
+        $owner = Get-ValidationOwner $Docker
+        if ($null -eq $owner) { Fail-Operational "The $script:OwnerMarkerVolume volume could not be created." }
+    }
+    if ($owner -eq '') { Fail-Operational "The $script:OwnerMarkerVolume volume has no $script:OwnerLabel label, so the validation account cannot be verified. See 'Changing the validation account' in docs/software-factory.md." }
+    if ($owner -ne $me) {
+        Fail-Operational "Integration validation on this Docker daemon belongs to the Windows account $owner, not to this account ($me). Its runs cannot be seen from here, so this run stops before creating or removing anything. See 'Changing the validation account' in docs/software-factory.md."
+    }
+    $script:OwnerVerified = $true
+    Write-Host "Validation owner verified: this Windows account ($me) owns Integration validation on this Docker daemon."
+}
+
+function Remove-ValidationDirectory([string]$Path) {
+    # Removes a validation temp directory. A link at the top is removed as a link, and Remove-Item does not descend
+    # into links below it, so nothing outside the directory is deleted.
+    if (-not (Test-Path -LiteralPath $Path)) { return }
+    try {
+        $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+        if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { [System.IO.Directory]::Delete($Path, $false); return }
+        Remove-Item -LiteralPath $Path -Recurse -Force -ErrorAction Stop
+    }
+    catch { Write-Warning "Could not remove ${Path}: $($_.Exception.Message)" }
+}
+
 function New-CleanupDecision([bool]$Remove, [string]$Reason, [bool]$Warn = $false) {
     return [pscustomobject]@{ Remove = $Remove; Reason = $Reason; Warn = $Warn }
 }
@@ -768,6 +839,9 @@ function Remove-StaleValidationResources {
         [string[]]$OnlyProjects
     )
     Write-Section 'Removing abandoned validation projects'
+    # Projects of another Windows account would have no visible lease or temp directory, so cleanup runs only for
+    # the account that owns validation on this daemon.
+    if (-not $script:OwnerVerified) { Fail-Operational 'Refusing to remove abandoned projects before the validation owner is verified.' }
     $deadline = [DateTime]::UtcNow.AddMilliseconds((Get-RemainingMilliseconds 4))
     $format = '{{.Label "com.docker.compose.project"}}'
     $projects = @{}
@@ -796,7 +870,7 @@ function Remove-StaleValidationResources {
         }
         Write-Host "Removing validation project ${name}: $($decision.Reason)."
         Remove-ProjectResources $Docker $name $deadline
-        foreach ($path in (Get-ProjectTempPaths $name)) { Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction SilentlyContinue }
+        foreach ($path in (Get-ProjectTempPaths $name)) { Remove-ValidationDirectory $path }
         $residue = Get-ProjectResidueCount $Docker $name
         if ($residue -eq 0) { Remove-Item -LiteralPath (Get-LeasePath $name) -Force -ErrorAction SilentlyContinue }
         else { Write-Warning "Validation project $name still has resources after cleanup; the next Integration run tries again." }
@@ -832,6 +906,7 @@ function Invoke-IntegrationStage {
     $node = Resolve-Tool 'node.exe'
     Invoke-Tool $docker @('info', '--format', '{{.ServerVersion}}') -TimeoutMilliseconds 60000 -OperationalOnFailure | Out-Null
     Invoke-Tool $docker @('compose', 'version') -TimeoutMilliseconds 60000 -OperationalOnFailure | Out-Null
+    Assert-ValidationOwner $docker
     # The lease is taken before anything of this project exists and is held until teardown has finished, so a
     # concurrent run's cleanup never treats this project as abandoned.
     $lease = Enter-ProjectLease $script:ComposeProject
@@ -911,7 +986,7 @@ function Invoke-IsolatedStack([string]$docker, [string]$node) {
         if ($leftovers.Count -gt 0) { Write-Warning "Project $project left $($leftovers.Count) Docker resource(s); the next Integration run removes them once this run has exited." }
         else { Write-Host "No Docker resources remain for $project." }
         try { Remove-RestartMarker } catch { Write-Warning $_.Exception.Message }
-        Remove-Item -LiteralPath $tempDirectory -Recurse -Force -ErrorAction SilentlyContinue
+        Remove-ValidationDirectory $tempDirectory
     }
 }
 
