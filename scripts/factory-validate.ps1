@@ -34,8 +34,15 @@
       - Task code that runs on the host (npm scripts, Playwright, restart script) receives
         COMPOSE_PROJECT_NAME set to the disposable project and an unreachable DOCKER_HOST. This is defense in
         depth: a process that names the real Docker endpoint explicitly still reaches the daemon.
-      - Validation projects older than 45 minutes, left by runs that Software Factory killed before teardown, are
-        removed by label at the start of the stage.
+      - Each run holds an exclusive lease (%TEMP%\mtval-leases\<project>.lease) from before it creates anything
+        until its teardown ends. At the start of the stage, validation projects whose lease is released (their run
+        ended or was killed before teardown) are removed by label. A held or uncheckable lease keeps the project.
+        A project without a lease (from a script that predates leases) is removed only when its name stamp, its
+        temp directories and Docker's creation time for every resource are all older than 45 minutes.
+      - Leases and temp directories are per Windows account, so only one account may run Integration validation
+        against a Docker daemon. The first run records its account SID on the 'mtval-validation-owner' volume;
+        a run from any other account, or one that cannot read that marker, stops with exit code 127 before it
+        creates or removes anything.
 
     Exit codes:
       0    all requested stages passed
@@ -62,7 +69,7 @@ Set-StrictMode -Version 3
 $ErrorActionPreference = 'Stop'
 
 $script:OperationalExit = 127
-$script:Deadline = (Get-Date).AddMinutes($BudgetMinutes)
+$script:Deadline = [DateTime]::UtcNow.AddMinutes($BudgetMinutes)
 $script:TeardownMinutes = 5
 $script:StaleProjectMinutes = 45
 $RepoRoot = (Resolve-Path -LiteralPath $RepoRoot).Path
@@ -79,9 +86,14 @@ function Write-Section([string]$Text) { Write-Host ''; Write-Host "==== $Text ==
 $script:ProjectPattern = '^mtval-(\d{14})-[0-9a-f]{6}$'
 function New-ProjectName {
     $suffix = -join ((1..6) | ForEach-Object { '{0:x}' -f (Get-Random -Maximum 16) })
-    $name = 'mtval-' + (Get-Date -Format 'yyyyMMddHHmmss') + '-' + $suffix
+    # UTC, so the stale-project age check is not thrown off by a daylight-saving change.
+    $name = 'mtval-' + [DateTime]::UtcNow.ToString('yyyyMMddHHmmss', [System.Globalization.CultureInfo]::InvariantCulture) + '-' + $suffix
     if ($name -notmatch $script:ProjectPattern) { Fail-Operational "Generated project name '$name' is invalid." }
     return $name
+}
+function Get-ProjectCreatedUtc([string]$Stamp) {
+    $styles = [System.Globalization.DateTimeStyles]::AssumeUniversal -bor [System.Globalization.DateTimeStyles]::AdjustToUniversal
+    return [datetime]::ParseExact($Stamp, 'yyyyMMddHHmmss', [System.Globalization.CultureInfo]::InvariantCulture, $styles)
 }
 # One disposable project name per execution. Every child process receives it as COMPOSE_PROJECT_NAME, so a bare
 # 'docker compose' in task code never defaults to the live 'manga-tracker' project.
@@ -94,8 +106,13 @@ $script:ScrubbedVariables = @(
     'DATABASE_URL', 'REDIS_URL', 'POSTGRES_PASSWORD', 'ADMIN_PASSWORD', 'APP_URL', 'WEB_PORT', 'API_BASE_URL',
     'PUBLISHER_SOURCES', 'COMICVINE_API_KEY', 'VIZ_ONIX_FILE', 'LIBRARY_PATH', 'HOLDING_PATH', 'JOB_INTERVAL_MS',
     'LOG_LEVEL', 'COMPOSE_FILE', 'COMPOSE_PROJECT_NAME', 'COMPOSE_PROFILES', 'COMPOSE_ENV_FILES',
-    'COMPOSE_PATH_SEPARATOR', 'PGHOST', 'PGPORT', 'PGUSER', 'PGPASSWORD', 'PGDATABASE'
+    'COMPOSE_PATH_SEPARATOR', 'PGHOST', 'PGPORT', 'PGUSER', 'PGPASSWORD', 'PGDATABASE',
+    # Credentials of the host account. Validation and the code under test need none of them.
+    'GH_TOKEN', 'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN',
+    'ANTHROPIC_API_KEY', 'CLAUDE_CODE_OAUTH_TOKEN', 'OPENAI_API_KEY', 'CODEX_API_KEY'
 )
+# Software Factory's own settings (Factory__ConnectionString holds its database password) are removed by prefix.
+$script:ScrubbedPrefixes = @('Factory__')
 
 function Test-PathUnder([string]$Path, [string]$Root) {
     try { $full = [System.IO.Path]::GetFullPath($Path).TrimEnd('\') } catch { return $false }
@@ -129,13 +146,13 @@ function ConvertTo-CommandLine([string[]]$Arguments) {
 }
 
 function Get-RemainingMilliseconds([int]$CapMinutes) {
-    $remaining = [int][Math]::Floor(($script:Deadline - (Get-Date)).TotalMilliseconds)
+    $remaining = [int][Math]::Floor(($script:Deadline - [DateTime]::UtcNow).TotalMilliseconds)
     if ($remaining -le 0) { Fail-Validation "Validation time budget of $BudgetMinutes minutes was exhausted." }
     return [Math]::Min($remaining, $CapMinutes * 60000)
 }
 
 function Get-CleanupMilliseconds([datetime]$Deadline, [int]$CapSeconds = 60) {
-    $remaining = [int][Math]::Floor(($Deadline - (Get-Date)).TotalMilliseconds)
+    $remaining = [int][Math]::Floor(($Deadline - [DateTime]::UtcNow).TotalMilliseconds)
     return [Math]::Max(5000, [Math]::Min($remaining, $CapSeconds * 1000))
 }
 
@@ -148,6 +165,11 @@ function New-ToolStartInfo([string]$Executable, [string[]]$Arguments, [hashtable
     $info.RedirectStandardOutput = $Capture
     $info.RedirectStandardInput = $RedirectInput
     foreach ($name in $script:ScrubbedVariables) { if ($info.EnvironmentVariables.ContainsKey($name)) { $info.EnvironmentVariables.Remove($name) } }
+    foreach ($name in @($info.EnvironmentVariables.Keys)) {
+        foreach ($prefix in $script:ScrubbedPrefixes) {
+            if ($name.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)) { $info.EnvironmentVariables.Remove($name); break }
+        }
+    }
     $info.EnvironmentVariables['COMPOSE_PROJECT_NAME'] = $script:ComposeProject
     if ($TaskCode) {
         # Task-branch code has no reason to reach Docker. Point the default endpoint at a pipe that does not exist.
@@ -547,7 +569,7 @@ function Invoke-GuardSelfTest([string]$Docker) {
         Write-Host "Compose isolation guard self-test: $($cases.Count) of $($cases.Count) cases as expected."
     }
     finally {
-        Remove-Item -LiteralPath $fixtureRoot -Recurse -Force -ErrorAction SilentlyContinue
+        Remove-ValidationDirectory $fixtureRoot
     }
 }
 
@@ -563,6 +585,8 @@ function Get-ProjectResources([string]$Docker, [string]$Project) {
     return $found
 }
 
+function Get-ProjectImageTags([string]$Project) { return @("${Project}-service:validation", "${Project}-web:validation") }
+
 function Remove-ProjectResources([string]$Docker, [string]$Project, [datetime]$Deadline) {
     if ($Project -notmatch $script:ProjectPattern) { Write-Warning "Refusing to remove resources of '$Project': not a validation project."; return }
     $filter = "label=com.docker.compose.project=$Project"
@@ -576,16 +600,249 @@ function Remove-ProjectResources([string]$Docker, [string]$Project, [datetime]$D
     if ($volumes.Count -gt 0) { Invoke-Tool $Docker (@('volume', 'rm') + $volumes) -AllowFailure -TimeoutMilliseconds (Get-CleanupMilliseconds $Deadline) | Out-Null }
     $networks = @(Get-DockerLines $Docker @('network', 'ls', '-q', '--filter', $filter) (Get-CleanupMilliseconds $Deadline))
     if ($networks.Count -gt 0) { Invoke-Tool $Docker (@('network', 'rm') + $networks) -AllowFailure -TimeoutMilliseconds (Get-CleanupMilliseconds $Deadline) | Out-Null }
-    foreach ($image in @("${Project}-service:validation", "${Project}-web:validation")) {
+    foreach ($image in (Get-ProjectImageTags $Project)) {
         if (@(Get-DockerLines $Docker @('image', 'ls', '-q', $image) (Get-CleanupMilliseconds $Deadline)).Count -gt 0) {
             Invoke-Tool $Docker @('image', 'rm', $image) -AllowFailure -TimeoutMilliseconds (Get-CleanupMilliseconds $Deadline) | Out-Null
         }
     }
 }
 
-function Remove-StaleValidationResources([string]$Docker) {
-    Write-Section "Removing validation projects older than $script:StaleProjectMinutes minutes"
-    $deadline = (Get-Date).AddMilliseconds((Get-RemainingMilliseconds 4))
+function ConvertFrom-DockerTimestamp([string]$Text) {
+    # Containers, volumes and images report RFC 3339 ('2026-11-28T14:51:04.404022505Z'); networks report Go's default
+    # format ('2026-11-28 14:51:04.404022505 +0000 UTC'). Both can carry nine fractional digits, which .NET cannot
+    # parse, so the fraction is dropped; seconds are enough.
+    if ($Text -notmatch '^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})(?:\.\d+)?\s*(Z|[+-]\d{2}:?\d{2})(?:\s+[A-Za-z]+)?$') { return $null }
+    $offset = if ($Matches[3] -eq 'Z') { '+00:00' } else { $Matches[3] -replace '^([+-]\d{2}):?(\d{2})$', '$1:$2' }
+    try {
+        return [DateTimeOffset]::ParseExact("$($Matches[1])T$($Matches[2])$offset", 'yyyy-MM-ddTHH:mm:sszzz', [System.Globalization.CultureInfo]::InvariantCulture).UtcDateTime
+    } catch { return $null }
+}
+
+function Get-DockerLinesOrNull([string]$Docker, [string[]]$Arguments) {
+    # Like Get-DockerLines, but a failed command returns $null rather than an empty list, so code that decides
+    # whether to delete something can tell "nothing there" from "could not tell".
+    try { $output = Invoke-Tool $Docker $Arguments -CaptureOutput -OperationalOnFailure -TimeoutMilliseconds 60000 }
+    catch [ValidationFailure] { Write-Warning $_.Exception.Message; return $null }
+    if (-not $output) { return , @() }
+    return , @($output -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+}
+
+function Get-ProjectTempPaths([string]$Project) {
+    $root = [System.IO.Path]::GetTempPath()
+    return @((Join-Path $root $Project), (Join-Path $root "$Project-guard"))
+}
+
+# ---------------------------------------------------------------------------------------------------------------
+# Run leases. Each Integration run opens %TEMP%\mtval-leases\<project>.lease with no sharing before it creates any
+# file or Docker resource, and keeps it open until teardown has finished. Windows closes the handle when the process
+# exits for any reason, including Software Factory killing the process tree, so a lease file that can be opened
+# belongs to a run that is no longer running. The file stays behind while anything of the project remains, which
+# marks the leftovers as abandoned.
+# ---------------------------------------------------------------------------------------------------------------
+$script:LeaseDirectory = Join-Path ([System.IO.Path]::GetTempPath()) 'mtval-leases'
+
+function Get-LeasePath([string]$Project) { return Join-Path $script:LeaseDirectory "$Project.lease" }
+
+function Enter-ProjectLease([string]$Project) {
+    if ($Project -notmatch $script:ProjectPattern) { Fail-Operational "Refusing to take a lease for '$Project': not a validation project name." }
+    try {
+        $directory = New-Item -ItemType Directory -Path $script:LeaseDirectory -Force
+        if ($directory.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { throw "$script:LeaseDirectory is a link." }
+        $stream = [System.IO.File]::Open((Get-LeasePath $Project), [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+    }
+    catch { Fail-Operational "Could not take the validation lease for ${Project}: $($_.Exception.Message)" }
+    $note = (New-Object System.Text.UTF8Encoding($false)).GetBytes("pid=$PID started=$([DateTime]::UtcNow.ToString('o'))`n")
+    $stream.Write($note, 0, $note.Length)
+    $stream.Flush()
+    return $stream
+}
+
+function Get-ProjectLeaseState([string]$Project) {
+    # Held: a running validation owns the project. Released: the file exists but no process has it open, so its run
+    # has ended. None: no lease file, so the project comes from a script that predates leases. Unknown: the lease
+    # could not be checked, which is treated like Held.
+    try {
+        $stream = [System.IO.File]::Open((Get-LeasePath $Project), [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::None)
+        $stream.Dispose()
+        return 'Released'
+    }
+    catch {
+        $exception = $_.Exception
+        while ($exception -is [System.Management.Automation.MethodInvocationException] -and $null -ne $exception.InnerException) { $exception = $exception.InnerException }
+        if ($exception -is [System.IO.FileNotFoundException] -or $exception -is [System.IO.DirectoryNotFoundException]) { return 'None' }
+        # 32 is ERROR_SHARING_VIOLATION and 33 is ERROR_LOCK_VIOLATION: another process has the file open.
+        if ($exception -is [System.IO.IOException] -and (($exception.HResult -band 0xFFFF) -in @(32, 33))) { return 'Held' }
+        return 'Unknown'
+    }
+}
+
+function Get-ProjectResidueCount([string]$Docker, [string]$Project) {
+    # Containers, volumes, networks, validation images and temp directories left for the project, or $null when
+    # Docker could not be asked.
+    $filter = "label=com.docker.compose.project=$Project"
+    $count = 0
+    foreach ($list in @(@('ps', '-a', '-q'), @('volume', 'ls', '-q'), @('network', 'ls', '-q'))) {
+        $ids = Get-DockerLinesOrNull $Docker ($list + @('--filter', $filter))
+        if ($null -eq $ids) { return $null }
+        $count += $ids.Count
+    }
+    foreach ($image in (Get-ProjectImageTags $Project)) {
+        $ids = Get-DockerLinesOrNull $Docker @('image', 'ls', '-q', $image)
+        if ($null -eq $ids) { return $null }
+        $count += $ids.Count
+    }
+    foreach ($path in (Get-ProjectTempPaths $Project)) { if (Test-Path -LiteralPath $path) { $count++ } }
+    return $count
+}
+
+function Exit-ProjectLease([string]$Docker, $Stream, [string]$Project) {
+    $Stream.Dispose()
+    try {
+        $residue = Get-ProjectResidueCount $Docker $Project
+        if ($residue -eq 0) { Remove-Item -LiteralPath (Get-LeasePath $Project) -Force -ErrorAction Stop }
+        else { Write-Host "Keeping the released lease of $Project, so the next Integration run removes its leftovers." }
+    }
+    catch { Write-Warning "Could not remove the lease of ${Project}: $($_.Exception.Message)" }
+}
+
+function Get-ProjectResourceAge([string]$Docker, [string]$Project, [datetime]$CutoffUtc) {
+    # 'Old' only when every container, volume, network and validation image of the project has a Docker creation time
+    # before the cutoff. 'Recent' when one is at or after it. 'Unknown' when Docker could not list or inspect a
+    # resource, or reported a time this script cannot parse.
+    $filter = "label=com.docker.compose.project=$Project"
+    $times = New-Object System.Collections.Generic.List[string]
+    $kinds = @(
+        @{ List = @('ps', '-a', '-q'); Inspect = @('container', 'inspect', '--format', '{{.Created}}') },
+        @{ List = @('volume', 'ls', '-q'); Inspect = @('volume', 'inspect', '--format', '{{.CreatedAt}}') },
+        @{ List = @('network', 'ls', '-q'); Inspect = @('network', 'inspect', '--format', '{{.Created}}') }
+    )
+    foreach ($kind in $kinds) {
+        $ids = Get-DockerLinesOrNull $Docker ($kind.List + @('--filter', $filter))
+        if ($null -eq $ids) { return 'Unknown' }
+        if ($ids.Count -eq 0) { continue }
+        $found = Get-DockerLinesOrNull $Docker ($kind.Inspect + $ids)
+        if ($null -eq $found -or $found.Count -ne $ids.Count) { return 'Unknown' }
+        $times.AddRange([string[]]$found)
+    }
+    foreach ($image in (Get-ProjectImageTags $Project)) {
+        $present = Get-DockerLinesOrNull $Docker @('image', 'ls', '-q', $image)
+        if ($null -eq $present) { return 'Unknown' }
+        if ($present.Count -eq 0) { continue }
+        $found = Get-DockerLinesOrNull $Docker @('image', 'inspect', '--format', '{{.Created}}', $image)
+        if ($null -eq $found -or $found.Count -ne 1) { return 'Unknown' }
+        $times.Add($found[0])
+    }
+    $age = 'Old'
+    foreach ($text in $times) {
+        $created = ConvertFrom-DockerTimestamp $text
+        if ($null -eq $created) { return 'Unknown' }
+        if ($created -ge $CutoffUtc) { $age = 'Recent' }
+    }
+    return $age
+}
+
+# ---------------------------------------------------------------------------------------------------------------
+# Validation owner. Leases and temp directories live in the running Windows account's %TEMP%, so another account
+# cannot see them, and its active projects would look like unleased leftovers. Only one Windows account may
+# therefore run Integration validation against a Docker daemon. The first run records its account SID as a label on
+# the volume below; Docker keeps the first creator's labels when two runs create it at once. A run from any other
+# account, or one that cannot read the marker, stops before it creates or removes anything. See 'Changing the
+# validation account' in docs/software-factory.md to move validation to another account.
+# ---------------------------------------------------------------------------------------------------------------
+$script:OwnerMarkerVolume = 'mtval-validation-owner'
+$script:OwnerLabel = 'mtval.validation-owner'
+$script:OwnerVerified = $false
+
+function Get-ValidationIdentity { return [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value }
+
+function Get-ValidationOwner([string]$Docker) {
+    # The SID recorded on the marker volume, '' when the marker has no owner label, or $null when it is absent.
+    # Throws ValidationFailure when Docker cannot be asked.
+    $names = Get-DockerLinesOrNull $Docker @('volume', 'ls', '-q', '--filter', "name=$script:OwnerMarkerVolume")
+    if ($null -eq $names) { Fail-Operational 'Could not list Docker volumes to check the validation owner.' }
+    if ($names -notcontains $script:OwnerMarkerVolume) { return $null }
+    $labels = Get-DockerLinesOrNull $Docker @('volume', 'inspect', '--format', '{{json .Labels}}', $script:OwnerMarkerVolume)
+    if ($null -eq $labels -or $labels.Count -ne 1) { Fail-Operational "Could not read the labels of the $script:OwnerMarkerVolume volume." }
+    try { $parsed = $labels[0] | ConvertFrom-Json } catch { Fail-Operational "The labels of the $script:OwnerMarkerVolume volume are not readable." }
+    $value = if ($null -ne $parsed) { Get-PropertyValue $parsed $script:OwnerLabel } else { $null }
+    if ($null -eq $value) { return '' }
+    return [string]$value
+}
+
+function Assert-ValidationOwner([string]$Docker) {
+    $me = Get-ValidationIdentity
+    if (-not $me) { Fail-Operational 'Could not determine the SID of the Windows account running validation.' }
+    $owner = Get-ValidationOwner $Docker
+    if ($null -eq $owner) {
+        Invoke-Tool $Docker @('volume', 'create', '--label', "$script:OwnerLabel=$me", '--label', 'mtval.purpose=validation-owner-marker', $script:OwnerMarkerVolume) -TimeoutMilliseconds 60000 -OperationalOnFailure | Out-Null
+        $owner = Get-ValidationOwner $Docker
+        if ($null -eq $owner) { Fail-Operational "The $script:OwnerMarkerVolume volume could not be created." }
+    }
+    if ($owner -eq '') { Fail-Operational "The $script:OwnerMarkerVolume volume has no $script:OwnerLabel label, so the validation account cannot be verified. See 'Changing the validation account' in docs/software-factory.md." }
+    if ($owner -ne $me) {
+        Fail-Operational "Integration validation on this Docker daemon belongs to the Windows account $owner, not to this account ($me). Its runs cannot be seen from here, so this run stops before creating or removing anything. See 'Changing the validation account' in docs/software-factory.md."
+    }
+    $script:OwnerVerified = $true
+    Write-Host "Validation owner verified: this Windows account ($me) owns Integration validation on this Docker daemon."
+}
+
+function Remove-ValidationDirectory([string]$Path) {
+    # Removes a validation temp directory. A link at the top is removed as a link, and Remove-Item does not descend
+    # into links below it, so nothing outside the directory is deleted.
+    if (-not (Test-Path -LiteralPath $Path)) { return }
+    try {
+        $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+        if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { [System.IO.Directory]::Delete($Path, $false); return }
+        Remove-Item -LiteralPath $Path -Recurse -Force -ErrorAction Stop
+    }
+    catch { Write-Warning "Could not remove ${Path}: $($_.Exception.Message)" }
+}
+
+function New-CleanupDecision([bool]$Remove, [string]$Reason, [bool]$Warn = $false) {
+    return [pscustomobject]@{ Remove = $Remove; Reason = $Reason; Warn = $Warn }
+}
+
+function Get-StaleProjectDecision([string]$Docker, [string]$Project, [datetime]$CutoffUtc) {
+    if ($Project -notmatch $script:ProjectPattern) { return New-CleanupDecision $false 'it is not a validation project name' }
+    $stamp = $Matches[1]
+    if ($Project -eq $script:ComposeProject) { return New-CleanupDecision $false 'it is this run' }
+    switch (Get-ProjectLeaseState $Project) {
+        'Held' { return New-CleanupDecision $false 'its validation run is still active (lease held)' }
+        'Unknown' { return New-CleanupDecision $false 'its lease could not be checked' $true }
+        'Released' { return New-CleanupDecision $true 'its validation run has ended (lease released)' }
+    }
+    # No lease: the project comes from a script that predates leases. Its name may carry a local-time stamp, and a
+    # fully cached build gives its images the creation time of an earlier build, so no single clue is trusted. That
+    # script creates the project's temp directory before it builds, so an active run always has a recent one.
+    $minutes = $script:StaleProjectMinutes
+    if ((Get-ProjectCreatedUtc $stamp) -ge $CutoffUtc) { return New-CleanupDecision $false 'it has no lease and its name is recent' }
+    foreach ($path in (Get-ProjectTempPaths $Project)) {
+        try {
+            if (-not (Test-Path -LiteralPath $path)) { continue }
+            $created = (Get-Item -LiteralPath $path -Force -ErrorAction Stop).CreationTimeUtc
+        }
+        catch { return New-CleanupDecision $false "it has no lease and its temporary directory could not be checked" $true }
+        if ($created -ge $CutoffUtc) { return New-CleanupDecision $false "it has no lease and its temporary directory was created within the last $minutes minutes" }
+    }
+    switch (Get-ProjectResourceAge $Docker $Project $CutoffUtc) {
+        'Recent' { return New-CleanupDecision $false "it has no lease and Docker reports a resource created within the last $minutes minutes" }
+        'Unknown' { return New-CleanupDecision $false 'it has no lease and Docker did not report a readable creation time for every resource' $true }
+    }
+    return New-CleanupDecision $true "it has no lease, and its name, temporary directories and Docker creation times are all older than $minutes minutes"
+}
+
+function Remove-StaleValidationResources {
+    param(
+        [Parameter(Mandatory)] [string]$Docker,
+        [datetime]$CutoffUtc = [DateTime]::UtcNow.AddMinutes(-$script:StaleProjectMinutes),
+        # Limits cleanup to these project names. Only the cleanup tests use it.
+        [string[]]$OnlyProjects
+    )
+    Write-Section 'Removing abandoned validation projects'
+    # Projects of another Windows account would have no visible lease or temp directory, so cleanup runs only for
+    # the account that owns validation on this daemon.
+    if (-not $script:OwnerVerified) { Fail-Operational 'Refusing to remove abandoned projects before the validation owner is verified.' }
+    $deadline = [DateTime]::UtcNow.AddMilliseconds((Get-RemainingMilliseconds 4))
     $format = '{{.Label "com.docker.compose.project"}}'
     $projects = @{}
     foreach ($kind in @(@('ps', '-a'), @('volume', 'ls'), @('network', 'ls'))) {
@@ -594,24 +851,32 @@ function Remove-StaleValidationResources([string]$Docker) {
     foreach ($repository in @(Get-DockerLines $Docker @('image', 'ls', '--filter', 'reference=mtval-*', '--format', '{{.Repository}}'))) {
         $projects[($repository -replace '-(service|web)$', '')] = $true
     }
-    $cutoff = (Get-Date).AddMinutes(-$script:StaleProjectMinutes)
+    foreach ($directory in @(Get-ChildItem -LiteralPath ([System.IO.Path]::GetTempPath()) -Directory -Filter 'mtval-*' -ErrorAction SilentlyContinue)) {
+        $projects[($directory.Name -replace '-guard$', '')] = $true
+    }
+    foreach ($lease in @(Get-ChildItem -LiteralPath $script:LeaseDirectory -File -Filter 'mtval-*.lease' -ErrorAction SilentlyContinue)) {
+        $projects[$lease.BaseName] = $true
+    }
     $removed = 0
-    foreach ($name in @($projects.Keys)) {
+    foreach ($name in @($projects.Keys | Sort-Object)) {
         if ($name -notmatch $script:ProjectPattern -or $name -eq $script:ComposeProject) { continue }
-        $created = [datetime]::ParseExact($Matches[1], 'yyyyMMddHHmmss', [System.Globalization.CultureInfo]::InvariantCulture)
-        if ($created -ge $cutoff) { continue }
-        Write-Host "Removing stale validation project $name"
+        if ($PSBoundParameters.ContainsKey('OnlyProjects') -and $OnlyProjects -notcontains $name) { continue }
+        $decision = Get-StaleProjectDecision $Docker $name $CutoffUtc
+        if (-not $decision.Remove) {
+            $message = "Keeping validation project ${name}: $($decision.Reason)."
+            if ($decision.Warn) { Write-Warning "$message If no validation is running, see 'Stale cleanup' in docs/software-factory.md to remove it by hand." }
+            else { Write-Host $message }
+            continue
+        }
+        Write-Host "Removing validation project ${name}: $($decision.Reason)."
         Remove-ProjectResources $Docker $name $deadline
+        foreach ($path in (Get-ProjectTempPaths $name)) { Remove-ValidationDirectory $path }
+        $residue = Get-ProjectResidueCount $Docker $name
+        if ($residue -eq 0) { Remove-Item -LiteralPath (Get-LeasePath $name) -Force -ErrorAction SilentlyContinue }
+        else { Write-Warning "Validation project $name still has resources after cleanup; the next Integration run tries again." }
         $removed++
     }
-    foreach ($directory in @(Get-ChildItem -LiteralPath ([System.IO.Path]::GetTempPath()) -Directory -Filter 'mtval-*' -ErrorAction SilentlyContinue)) {
-        $base = $directory.Name -replace '-guard$', ''
-        if ($base -match $script:ProjectPattern -and $base -ne $script:ComposeProject -and
-            [datetime]::ParseExact($Matches[1], 'yyyyMMddHHmmss', [System.Globalization.CultureInfo]::InvariantCulture) -lt $cutoff) {
-            Remove-Item -LiteralPath $directory.FullName -Recurse -Force -ErrorAction SilentlyContinue
-        }
-    }
-    Write-Host "Stale validation projects removed: $removed"
+    Write-Host "Abandoned validation projects removed: $removed"
 }
 
 function Remove-RestartMarker {
@@ -641,9 +906,21 @@ function Invoke-IntegrationStage {
     $node = Resolve-Tool 'node.exe'
     Invoke-Tool $docker @('info', '--format', '{{.ServerVersion}}') -TimeoutMilliseconds 60000 -OperationalOnFailure | Out-Null
     Invoke-Tool $docker @('compose', 'version') -TimeoutMilliseconds 60000 -OperationalOnFailure | Out-Null
-    Invoke-GuardSelfTest $docker
-    Remove-StaleValidationResources $docker
+    Assert-ValidationOwner $docker
+    # The lease is taken before anything of this project exists and is held until teardown has finished, so a
+    # concurrent run's cleanup never treats this project as abandoned.
+    $lease = Enter-ProjectLease $script:ComposeProject
+    try {
+        Invoke-GuardSelfTest $docker
+        Remove-StaleValidationResources $docker
+        Invoke-IsolatedStack $docker $node
+    }
+    finally {
+        Exit-ProjectLease $docker $lease $script:ComposeProject
+    }
+}
 
+function Invoke-IsolatedStack([string]$docker, [string]$node) {
     $project = $script:ComposeProject
     if (@(Get-ProjectResources $docker $project).Count -gt 0) { Fail-Operational "Docker resources already exist for project $project." }
     $port = Get-FreeLoopbackPort
@@ -703,13 +980,13 @@ function Invoke-IntegrationStage {
     }
     finally {
         Write-Section "Teardown of disposable project $project"
-        $teardownDeadline = (Get-Date).AddMinutes($script:TeardownMinutes)
+        $teardownDeadline = [DateTime]::UtcNow.AddMinutes($script:TeardownMinutes)
         if ($started) { Remove-ProjectResources $docker $project $teardownDeadline }
         $leftovers = @(Get-ProjectResources $docker $project)
-        if ($leftovers.Count -gt 0) { Write-Warning "Project $project left $($leftovers.Count) Docker resource(s); the next Integration run removes them after $script:StaleProjectMinutes minutes." }
+        if ($leftovers.Count -gt 0) { Write-Warning "Project $project left $($leftovers.Count) Docker resource(s); the next Integration run removes them once this run has exited." }
         else { Write-Host "No Docker resources remain for $project." }
         try { Remove-RestartMarker } catch { Write-Warning $_.Exception.Message }
-        Remove-Item -LiteralPath $tempDirectory -Recurse -Force -ErrorAction SilentlyContinue
+        Remove-ValidationDirectory $tempDirectory
     }
 }
 

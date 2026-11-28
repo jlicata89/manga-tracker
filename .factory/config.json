@@ -6,6 +6,7 @@
   "maxReviewAttempts": 3,
   "maxReviewFixAttempts": 2,
   "maxQuotaInterruptions": 20,
+  "requireIndependentReview": true,
   "buildCommands": [
     [
       "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
@@ -13,7 +14,7 @@
       "-NoProfile",
       "-NonInteractive",
       "-Command",
-      "$s = (git show origin/main:scripts/factory-validate.ps1) -join [Environment]::NewLine; if ($LASTEXITCODE -ne 0 -or -not $s) { Write-Host 'OPERATIONAL: scripts/factory-validate.ps1 is not on origin/main'; exit 127 }; & ([scriptblock]::Create($s)) -Stage Static; exit $LASTEXITCODE"
+      "$s = (& 'C:\\Program Files\\GitHub CLI\\gh.exe' api -H 'Accept: application/vnd.github.raw' 'repos/jlicata89/manga-tracker/contents/scripts/factory-validate.ps1?ref=main') -join [Environment]::NewLine; if ($LASTEXITCODE -ne 0 -or -not $s) { Write-Host 'OPERATIONAL: scripts/factory-validate.ps1 could not be read from main on GitHub'; exit 127 }; & ([scriptblock]::Create($s)) -Stage Static; exit $LASTEXITCODE"
     ]
   ],
   "testCommands": [
@@ -23,7 +24,7 @@
       "-NoProfile",
       "-NonInteractive",
       "-Command",
-      "$s = (git show origin/main:scripts/factory-validate.ps1) -join [Environment]::NewLine; if ($LASTEXITCODE -ne 0 -or -not $s) { Write-Host 'OPERATIONAL: scripts/factory-validate.ps1 is not on origin/main'; exit 127 }; & ([scriptblock]::Create($s)) -Stage Unit; exit $LASTEXITCODE"
+      "$s = (& 'C:\\Program Files\\GitHub CLI\\gh.exe' api -H 'Accept: application/vnd.github.raw' 'repos/jlicata89/manga-tracker/contents/scripts/factory-validate.ps1?ref=main') -join [Environment]::NewLine; if ($LASTEXITCODE -ne 0 -or -not $s) { Write-Host 'OPERATIONAL: scripts/factory-validate.ps1 could not be read from main on GitHub'; exit 127 }; & ([scriptblock]::Create($s)) -Stage Unit; exit $LASTEXITCODE"
     ],
     [
       "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
@@ -31,7 +32,7 @@
       "-NoProfile",
       "-NonInteractive",
       "-Command",
-      "$s = (git show origin/main:scripts/factory-validate.ps1) -join [Environment]::NewLine; if ($LASTEXITCODE -ne 0 -or -not $s) { Write-Host 'OPERATIONAL: scripts/factory-validate.ps1 is not on origin/main'; exit 127 }; & ([scriptblock]::Create($s)) -Stage Integration; exit $LASTEXITCODE"
+      "$s = (& 'C:\\Program Files\\GitHub CLI\\gh.exe' api -H 'Accept: application/vnd.github.raw' 'repos/jlicata89/manga-tracker/contents/scripts/factory-validate.ps1?ref=main') -join [Environment]::NewLine; if ($LASTEXITCODE -ne 0 -or -not $s) { Write-Host 'OPERATIONAL: scripts/factory-validate.ps1 could not be read from main on GitHub'; exit 127 }; & ([scriptblock]::Create($s)) -Stage Integration; exit $LASTEXITCODE"
     ]
   ]
 }
