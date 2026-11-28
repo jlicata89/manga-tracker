@@ -1,0 +1,94 @@
+name: Validate
+
+# Runs the repository's own Static and Unit validation stages (scripts/factory-validate.ps1) on a Windows runner,
+# matching the Windows PowerShell 5.1 host that Software Factory uses. The Integration stage needs a local Docker
+# daemon and is not run here.
+#
+# While the base commit has no application (package.json and package-lock.json), as on main before PR #1 merges,
+# the validation job is skipped, so its check shows as skipped rather than passed. Once the base has the
+# application, a change without it fails 'Detect application' instead of skipping, so both checks can then be made
+# required: GitHub treats a skipped required check as passing, and this rule keeps that from becoming a bypass.
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  # A group holds one running and one pending run, and a newer pending run replaces the older one whatever
+  # cancel-in-progress says. Pull requests share a group per branch, so a superseded run is cancelled. Pushes and
+  # manual runs get a group per commit, so every push to main runs and keeps its own result.
+  group: validate-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  detect:
+    name: Detect application
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      present: ${{ steps.app.outputs.present }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Detect application
+        id: app
+        shell: bash
+        env:
+          # The commit this change is measured against: the pull request base, or the previous main for a push.
+          # Empty for manual runs.
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if [ -f package.json ] && [ -f package-lock.json ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ -n "$BASE_SHA" ] && [ "$BASE_SHA" != "0000000000000000000000000000000000000000" ]; then
+            if ! git fetch --quiet --depth=1 origin "$BASE_SHA"; then
+              echo "::error::Could not fetch base commit $BASE_SHA to check whether it has the application."
+              exit 1
+            fi
+            if git cat-file -e "$BASE_SHA:package.json" 2>/dev/null || git cat-file -e "$BASE_SHA:package-lock.json" 2>/dev/null; then
+              echo "::error::package.json or package-lock.json is missing, but base commit $BASE_SHA has the application. A change must not remove it."
+              exit 1
+            fi
+          fi
+          echo "present=false" >> "$GITHUB_OUTPUT"
+          message='package.json or package-lock.json is missing here and in the base commit; the application has not been merged yet. Static and unit validation did NOT run.'
+          echo "::notice::$message"
+          echo "**Validation skipped:** $message" >> "$GITHUB_STEP_SUMMARY"
+
+  validate:
+    name: Static and unit validation
+    needs: detect
+    if: needs.detect.outputs.present == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          # Matches the node:24 base image in the Dockerfile.
+          node-version: 24
+          cache: npm
+
+      - name: Static stage
+        shell: powershell
+        run: powershell -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/factory-validate.ps1 -Stage Static; exit $LASTEXITCODE
+
+      - name: Unit stage
+        shell: powershell
+        run: powershell -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/factory-validate.ps1 -Stage Unit; exit $LASTEXITCODE
