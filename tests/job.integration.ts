@@ -304,8 +304,15 @@ test(
       await t.test(
         "a VIZ delivery with competing series titles preserves the established name, evidence and follow in either order",
         async () => {
-          for (const reverse of [false, true]) {
-            const seriesKey = "title-conflict-" + reverse;
+          // reverse: XML order of the competing products. olderClean: the clean listing was fetched before the
+          // disputed one but arrives after it. curated: the work title was changed before the clean listing.
+          for (const [reverse, olderClean, curated] of [
+            [false, false, false],
+            [true, false, false],
+            [false, true, false],
+            [false, false, true],
+          ] as const) {
+            const seriesKey = `title-conflict-${reverse}-${olderClean}-${curated}`;
             const book = (num: number, series: string) => `<Product>
               <RecordReference>${seriesKey}-${num}</RecordReference><NotificationType>03</NotificationType><ProductForm>BC</ProductForm>
               <Title><TitleType>01</TitleType><TitleText>Volume ${num}</TitleText></Title>
@@ -339,15 +346,41 @@ test(
                   [JSON.stringify(["01", "", seriesKey])],
                 )
               ).rows[0];
+            const workTitle = async (workId: string) =>
+              (
+                await pool.query("SELECT title FROM works WHERE id=$1", [
+                  workId,
+                ])
+              ).rows[0].title;
             const competing = [book(1, "Eastern"), book(2, "Western")];
             assert.match(
-              await deliver(competing, "2027-01-01"),
+              await deliver(
+                competing,
+                olderClean ? "2027-01-02" : "2027-01-01",
+              ),
               /Reconcile conflicting viz-onix series titles/,
             );
-            assert.equal((await series()).title, "Series title pending");
-            await deliver([book(1, "Established")], "2027-01-02");
+            const pending = await series();
+            assert.equal(pending.title, "Series title pending");
+            assert.equal(
+              await workTitle(pending.work_id),
+              "Series title pending",
+            );
+            if (curated)
+              await pool.query("UPDATE works SET title=$2 WHERE id=$1", [
+                pending.work_id,
+                "Curated title",
+              ]);
+            await deliver(
+              [book(1, "Established")],
+              olderClean ? "2027-01-01" : "2027-01-02",
+            );
             const established = await series();
             assert.equal(established.title, "Established");
+            assert.equal(established.id, pending.id);
+            assert.equal(established.work_id, pending.work_id);
+            const expectedWork = curated ? "Curated title" : "Established";
+            assert.equal(await workTitle(established.work_id), expectedWork);
             await pool.query("INSERT INTO follows(series_id) VALUES ($1)", [
               established.id,
             ]);
@@ -357,6 +390,7 @@ test(
                 /Reconcile conflicting viz-onix series titles/,
               );
             assert.deepEqual(await series(), established);
+            assert.equal(await workTitle(established.work_id), expectedWork);
             assert.equal(
               (
                 await pool.query("SELECT 1 FROM follows WHERE series_id=$1", [

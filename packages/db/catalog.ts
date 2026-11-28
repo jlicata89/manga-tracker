@@ -83,6 +83,36 @@ async function createEdition(
   ).rows[0].id;
 }
 
+const pendingSeriesTitle = "Series title pending";
+
+async function observeSeriesTitle(
+  c: PoolClient,
+  editionId: string,
+  r: ReleaseCandidate,
+  fetchedAt: string,
+) {
+  // The newest observation names the series; the title it replaces becomes an alias.
+  await c.query(
+    `WITH previous AS (
+      SELECT s.id,s.work_id,s.title,s.language,s.title_observed_at FROM publication_series s JOIN editions e ON e.series_id=s.id
+      WHERE e.id=$1 AND s.source_id=$2 AND (s.title_observed_at IS NULL OR s.title_observed_at < $3)
+      FOR UPDATE OF s
+    ), updated AS (
+      UPDATE publication_series s SET title=$4,title_observed_at=$3 FROM previous p WHERE s.id=p.id
+      RETURNING p.work_id,p.title,p.language,p.title_observed_at
+    ), resolved AS (
+      -- A work created behind a disputed first delivery takes the first unambiguous series title. A work whose
+      -- title is anything other than the placeholder keeps it.
+      UPDATE works w SET title=$4 FROM updated u
+      WHERE w.id=u.work_id AND u.title=$5 AND u.title_observed_at IS NULL AND w.title=$5
+      RETURNING w.id
+    )
+    INSERT INTO work_aliases(work_id,title,language)
+    SELECT work_id,title,language FROM updated WHERE title<>$4 AND (title<>$5 OR title_observed_at IS NOT NULL) ON CONFLICT(work_id,title) DO NOTHING`,
+    [editionId, r.seriesId, fetchedAt, r.series, pendingSeriesTitle],
+  );
+}
+
 export async function ingest(
   source: string,
   version: string,
@@ -175,6 +205,10 @@ export async function ingest(
       }
       if (prev.stale) {
         await saveClaims(c, prev.id, r, source, version, fetchedAt, claimUrl);
+        // Series titles carry their own observation time, so an older listing can still name a series that
+        // a newer, disputed delivery left without a title.
+        if (!seriesTitleConflict)
+          await observeSeriesTitle(c, prev.edition_id, r, fetchedAt);
         await c.query(
           "UPDATE releases SET classification_seen=$2 WHERE id=$1 AND (classification_seen IS NULL OR classification_seen < $2)",
           [prev.id, fetchedAt],
@@ -205,29 +239,16 @@ export async function ingest(
     const precision = useIncomingEvent
       ? r.precision
       : (prev?.precision ?? null);
-    const pendingTitle = "Series title pending";
     const editionId =
       prev?.edition_id ??
       (await createEdition(
         c,
         source,
         r,
-        seriesTitleConflict ? pendingTitle : r.series,
+        seriesTitleConflict ? pendingSeriesTitle : r.series,
       ));
     if (!seriesTitleConflict)
-      await c.query(
-        `WITH previous AS (
-          SELECT s.id,s.work_id,s.title,s.language,s.title_observed_at FROM publication_series s JOIN editions e ON e.series_id=s.id
-          WHERE e.id=$1 AND s.source_id=$2 AND (s.title_observed_at IS NULL OR s.title_observed_at < $3)
-          FOR UPDATE OF s
-        ), updated AS (
-          UPDATE publication_series s SET title=$4,title_observed_at=$3 FROM previous p WHERE s.id=p.id
-          RETURNING p.work_id,p.title,p.language,p.title_observed_at
-        )
-        INSERT INTO work_aliases(work_id,title,language)
-        SELECT work_id,title,language FROM updated WHERE title<>$4 AND (title<>$5 OR title_observed_at IS NOT NULL) ON CONFLICT(work_id,title) DO NOTHING`,
-        [editionId, r.seriesId, fetchedAt, r.series, pendingTitle],
-      );
+      await observeSeriesTitle(c, editionId, r, fetchedAt);
     const values = [
       editionId,
       source,

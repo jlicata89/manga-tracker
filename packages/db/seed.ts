@@ -1,4 +1,5 @@
 import { ingest } from "./catalog";
+import { recordListingIssue } from "./snapshot";
 import { pool } from "./index";
 import type { ReleaseCandidate } from "../providers";
 const sample: ReleaseCandidate = {
@@ -37,7 +38,39 @@ try {
     },
     observed,
   );
-  console.log("Seeded scheduled and cancelled development releases");
+  // An owned edition that a later publisher classification excludes from the calendar. Existing tracking of it
+  // is kept on a second seed.
+  const excluded = {
+    ...sample,
+    productId: "sample-art-book",
+    title: "Example series Art Book",
+    number: null,
+    date: "2026-12-08",
+  };
+  const excludedId = await ingest("fixture", "1", excluded, observed);
+  if (typeof excludedId === "string")
+    await pool.query(
+      "INSERT INTO manual_tracking(release_id,status) VALUES($1,'owned') ON CONFLICT (release_id) DO NOTHING",
+      [excludedId],
+    );
+  await recordListingIssue(
+    "fixture",
+    "1",
+    [
+      {
+        productId: excluded.productId,
+        format: excluded.format,
+        title: excluded.title,
+        classification: "art book",
+      },
+    ],
+    new Date(Date.parse(observed) + 1000).toISOString(),
+    "https://example.org/fixture-classification",
+    "exclusion",
+  );
+  console.log(
+    "Seeded scheduled, cancelled and owned-but-excluded development releases",
+  );
 } finally {
   await pool.end();
 }

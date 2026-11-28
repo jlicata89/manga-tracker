@@ -307,6 +307,67 @@ test("migrations, concurrent synchronization, edition separation, claims and man
         }
       },
     );
+    await t.test(
+      "work title upgrade resolves only unambiguous placeholder works and is idempotent",
+      async () => {
+        const db = await pool.connect();
+        try {
+          await db.query("BEGIN");
+          const legacy = schema + "_titles";
+          await db.query("CREATE SCHEMA " + legacy);
+          await db.query("SET LOCAL search_path=" + legacy);
+          const dir = new URL("../packages/db/migrations/", import.meta.url);
+          const migrate = async (name: string) =>
+            db.query(await readFile(new URL(name, dir), "utf8"));
+          for (const name of (await readdir(dir))
+            .filter((n) => n.endsWith(".sql") && n < "014")
+            .sort())
+            await migrate(name);
+          await db.query(`
+          INSERT INTO publishers(name) VALUES('VIZ Media');
+          INSERT INTO works(id,title) VALUES
+            ('00000000-0000-4000-8000-000000000001','Series title pending'),
+            ('00000000-0000-4000-8000-000000000002','Series title pending'),
+            ('00000000-0000-4000-8000-000000000003','Curated'),
+            ('00000000-0000-4000-8000-000000000004','Series title pending');
+          INSERT INTO publication_series(work_id,publisher_id,title,language,market,source,source_id,title_observed_at)
+          SELECT ('00000000-0000-4000-8000-00000000000' || v.n)::uuid,p.id,v.title,'en','US','viz-onix',v.key,v.observed::timestamptz
+          FROM publishers p,(VALUES
+            (1,'resolved','Resolved','2027-01-02'),
+            (2,'unresolved','Series title pending',NULL),
+            (3,'curated','Other','2027-01-02'),
+            (4,'split-a','North','2027-01-02'),
+            (4,'split-b','South','2027-01-02')
+          ) v(n,key,title,observed);
+        `);
+          const titles = async () =>
+            (
+              await db.query(
+                "SELECT s.source_id,w.title FROM works w JOIN publication_series s ON s.work_id=w.id ORDER BY s.source_id",
+              )
+            ).rows;
+          await migrate("014_resolved_work_titles.sql");
+          const expected = [
+            { source_id: "curated", title: "Curated" },
+            { source_id: "resolved", title: "Resolved" },
+            { source_id: "split-a", title: "Series title pending" },
+            { source_id: "split-b", title: "Series title pending" },
+            { source_id: "unresolved", title: "Series title pending" },
+          ];
+          assert.deepEqual(await titles(), expected);
+          await migrate("014_resolved_work_titles.sql");
+          assert.deepEqual(await titles(), expected);
+          assert.equal(
+            (await db.query("SELECT count(*)::int AS count FROM work_aliases"))
+              .rows[0].count,
+            0,
+          );
+        } finally {
+          await db.query("ROLLBACK");
+          db.release();
+        }
+      },
+    );
     for (const [code, status] of [
       ["03", "delayed"],
       ["01", "cancelled"],

@@ -54,6 +54,9 @@ export async function sync(
       scheduledFor,
     );
     for (const message of result.warnings) warnings.add(message);
+    // Series titles are compared within one page. Every current provider returns one document per page, with
+    // its own fetch time and citation (Seven Seas: the release list, then the archive), so pages are separate
+    // observations. A provider that splits one delivery across pages must compare titles across its pages.
     const titles = new Map<string, string>();
     const disputedSeries = new Set<string>();
     for (const { seriesId, series } of result.data) {
