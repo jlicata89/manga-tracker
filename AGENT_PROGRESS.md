@@ -1,0 +1,194 @@
+# Development handoff
+## 2026-11-22 • Phase 1 / MANGA-001a
+Read the complete v1.1 contract and initial execution brief. Inspected clean main at 034d819. Docker engine responded with 29.7.2 and Compose v5.4.0. Host Node is 22.18.0; containers target 24. Created project instructions, architecture and phased plan. Git already initialized. Next increment is the isolated runtime, database and dashboard. Phase gates remain open. No library mounts or production changes.
+
+## Phase 1 gate  -  MANGA-001, 002, 005
+Implemented the npm workspace, private Compose stack, authenticated Next/Fastify dashboard, OpenAPI, versioned transactional migrations, optional synthetic seed, session storage, durable BullMQ health job, typed release candidates and bounded conditional HTTP cache/robots transport. Used parameterized PostgreSQL directly for transaction control and node:test for integration with Node 24.
+Verified docker compose up -d --build --wait, all five long-running services healthy, migration service exited successfully. Signed-in dashboard returned 200 and zero fresh-install counts. Job history returned completed. npm run check passed and npm test passed 4/4. Isolated PostgreSQL integration passed 1/1 for repeat migration, concurrent sync, edition separation, history, manual state and constraints.
+Operational rollback: stop app services, retain volumes and restore a database backup to a separate instance before switching versions. No CBZ mounts. Next task MANGA-006/006A. VIZ terms require prior written consent for site indexing. No VIZ collector activated.
+
+## Phase 2 / MANGA-006 and 006A • Publisher sync and tracking
+Implemented separate Seven Seas and Kodansha parsers, source policies, daily jobs, manual refresh, polling status, conditional caching and bounded retries. Seven Seas upcoming and archive feeds supplied real English editions. Kodansha's deployed request returned HTTP 403. VIZ requires written permission for indexing. Optional sources remain unavailable. Access failures are isolated to their jobs.
+Added month/week/agenda views, dated source links, discovery/change filters, publisher and format filters, release/series details, follow state, per-format/edition missing calculations, manual catalog and ownership. Application access uses PostgreSQL-backed sessions and same-origin checks. The deployed stack has no CBZ paths.
+Verified the live archive sync and observed conflicting manga/novel classification. Excluded contradictory rows from the calendar, preserving the source observations, foreign keys and any manual data. The catalog query returned 705 visible releases across 376 series. A new API integration test caught a grouping error in series search through the filtered catalog view. Corrected the query and reran both database/API integration tests successfully.
+Verified sign-in, search, source/format filters, calendar navigation, following, ownership, reload, provenance, series search, anonymous access and CSRF rejection in installed Edge through Playwright. Marked an untracked development release owned, followed its series, recreated all six Compose containers with existing named volumes, verified persistence, and restored both tracking choices.
+Changes include additive schema views, follow preferences and a persistent publisher backoff table. Operational rollback uses retained volumes and a separately restored database if moving to an older schema. No user files were mounted.
+
+## Phase 2 acceptance • MANGA-005, 006, 006A and optional 007
+Shared provider, API and UI contracts were agreed before assigning separate adapter, frontend, test and independent review work. The independent reviewer accepted the foundation and supported source integrations and identified three calendar/data defects. The fixes preserve canonical metadata and manual ownership when a product identifier conflicts, separate citations from manual identifiers, and keep tentative or non-publication dates out of exact-day publication views. A later matching publication claim can supersede a preorder. Conflicts, date precision and prior observations are visible in volume details. Search now handles accents, punctuation and reordered query words.
+
+Implemented optional VIZ US distributor ONIX 2.1 reading from an explicitly mounted read-only file. Added validation, size limits, artifact fingerprints and a two-delivery regression for withdrawal notices. A withdrawal stops ingestion for reconciliation. Direct VIZ website collection is disabled. Optional Comic Vine search supports attributed links selected by an admin. An authorized key stays server-side. Independent review passed for both adapters' documented scope and the worker retry/restart test.
+
+Verification on November 22, 2026:
+- npm run check and production Docker build passed. npm test passed 19/19.
+- PostgreSQL/API/BullMQ integration passed 3/3 inside the built image with isolated schemas and a unique queue. Verified transactional identity protection, date-kind promotion, partial-date filtering, source-link persistence, a replacement worker completing a delayed retry, terminal HTTP 403 and preserved manual tracking.
+- Playwright on Edge passed 4/4 against the rebuilt app. The end-to-end case used the live catalog; three browser cases isolated publisher outages, manual retry, ambiguous dates, pagination and leap-day navigation.
+- docker compose up -d --build --wait passed. The worker's final Seven Seas refresh completed in one attempt and checked 705 visible editions. The dashboard returned 376 series, 705 releases and 81 upcoming in 30 days. Follow/ownership persistence across container recreation was independently exercised earlier in this session. Test tracking choices were restored.
+- The VIZ Compose overlay passed config validation. No licensed delivery or Comic Vine credential was supplied for real upstream verification. The deployed Kodansha collector received HTTP 403; independent parsing of a previously captured public response produced 148 edition candidates. Those candidates were not loaded into the live catalog.
+
+Current milestone: Phase 1 and the standalone Phase 2 calendar acceptance workflow are verified. Source coverage exceptions above remain open. Phase 3 file automation is outside this session's requested scope. The next source-validation task is a permitted live Kodansha or licensed distributor delivery, followed by authenticated Comic Vine verification when a key is available. Deployment and test commands are in README.md. GitHub PR creation requires an authenticated PR client.
+
+## GitHub pull-request handoff
+
+Verified GitHub CLI authentication, the default branch (`main`), and the open feature PR. The project now uses `gh` for PR creation and updates, verifies the pushed commit, and requires explicit owner approval before merging. The calendar branch passed its GitHub Actions push workflow at `5c89e8e`. The remaining step is owner review of [PR #1](https://github.com/jlicata89/manga-tracker/pull/1).
+
+## PR #1 independent review corrections
+
+Retrieved the review, inline comments, issue comments and thread state through paginated GitHub CLI REST and GraphQL requests. At reviewed head `1e3654d`, GitHub showed a single `COMMENTED` review recommending changes, six unresolved threads and no subsequent comments. All six defects reproduced on the prior implementation.
+
+|Severity|Original review location|Verified correction and regression|
+|---|---|---|
+|BLOCKER|packages/db/catalog.ts lines 123–124|A later, disjoint publication estimate replaces the contradicted date and records both precisions. PostgreSQL tests cover overlapping periods, disjoint month/year estimates and stale replay.|
+|IMPORTANT|apps/web/app/components.tsx lines 279–282|Both preference selectors share a save lock until fresh series data arrives. Playwright delays the PUT and subsequent GET, retries a failed save and checks the final combined payload.|
+|IMPORTANT|apps/web/app/page.tsx line 79|A logout response of 401 returns the open tab to sign-in. Playwright checks a retryable 503 followed by expiry.|
+|IMPORTANT|packages/db/catalog.ts lines 118–124|Preorder and announcement dates remain in claims when a publication has no date. PostgreSQL checks kind, status, claims and eventual publication-date assignment.|
+|IMPORTANT|packages/providers/index.ts line 5|The shared ISBN validator checks the book prefix and checksum. Unit, parser and authenticated API regressions cover invalid retail codes, both valid prefixes and a legacy barcode corrected on refresh.|
+|IMPORTANT|packages/providers/publishers.ts line 117|Seven Seas parser v3 groups numbered ebook titles with either observed volume slug form while preserving display title and product identity. Parser and worker/database tests cover grouping, existing release IDs, follows, manual tracking and subsequent volumes.|
+
+Independent implementation review identified two upgrade cases. Refresh now permits a valid ISBN to replace a previously accepted retail barcode. For a legacy ebook assigned to its own series, sync preserves the release and tracking, records the new grouping in claims and warns that the series needs reconciliation. A read-only inspection of the local catalog found zero visible manga in that legacy group and zero ISBNs outside the accepted prefixes. A second reviewer checked the resulting changes. This increment requires no schema or data migration.
+
+Verification used a separate Compose project, `manga-review-pr1`, with isolated storage, a synthetic release, and publisher jobs disabled. The first browser regression run also matched Next.js's route announcer. Scoping the alert assertions exposed the actual unlocked controls and failed expiry transition on the old build. Both new database cases and the two provider cases failed against the prior code as expected.
+
+- `npm run check` passed TypeScript, ESLint and Prettier. `npm test` passed 20/20.
+- `docker compose up -d --build --wait` built the production images and brought the isolated stack to healthy status.
+- `node --import tsx --test tests/database.integration.ts tests/calendar-api.integration.ts tests/job.integration.ts` passed 6/6 in the service image using PostgreSQL 17 and Redis.
+- `node node_modules/@playwright/test/cli.js test` passed 6/6 on installed Edge against the rebuilt stack.
+- `node tests/restart.integration.mjs mark`, `docker compose up -d --force-recreate --wait` and `node tests/restart.integration.mjs verify` confirmed ownership and follows survived container recreation and restored the fixture.
+
+Next step is the configured Copilot re-review of the pushed head and subsequent owner review.
+
+## PR #1 second Copilot review
+
+GitHub CLI returned two `COMMENTED` reviews. The second review, on `f5248d6`, listed the previous six findings as resolved. It reported two new inline findings and three additional findings in the review body. The two new threads each contained one comment. A second read before push found no further reviews, replies or PR conversation comments.
+
+|Disposition|Reviewed location|Correction and regression|
+|---|---|---|
+|BLOCKER|packages/db/catalog.ts:107|Resolve the provider/product/format under a transaction lock before creating an edition. Record changed edition and series claims against the same release. Database tests exercise changed labels, racing series keys, tracking, history, distinct formats/sources and pre-existing duplicates.|
+|IMPORTANT|packages/db/catalog.ts:166|An undated publication can supersede an undated announcement. A later dated preorder remains evidence and preserves the canonical publication status. The PostgreSQL test checks the entire sequence and all three kinds in claim history.|
+|IMPORTANT|apps/worker/health.ts:5|The existing probe now reads results produced by a dedicated health consumer. An integration test holds a publisher job active past three health intervals, then invokes the production probe.|
+|IMPORTANT|apps/worker/process.ts:11|The health consumer trims terminal health history to the latest 100 records. A regression seeds old successes, failures, a running check and a publisher result, then verifies which records survive.|
+|IMPORTANT|packages/providers/transport.ts:76|The transport exposes the retry deadline and the worker delays the same BullMQ job without consuming an attempt for a cooldown check. Tests cover a persisted ten-minute deadline and actual queue recovery on the last available attempt with a short test deadline.|
+
+All four new catalog regression cases failed against the previous image. Independent implementation review confirmed the locking, source/format separation, date-kind rules, installed BullMQ delay behavior, queue migration and retention scope. Migration `008_release_product_lookup.sql` adds a lookup index. Existing ambiguous releases remain intact for reconciliation and a publisher sync skips the ambiguous product with a warning. A read-only query of the local catalog found zero duplicate provider/product/format groups. Restoring an older worker requires stopping the new worker before recreating the old scheduler.
+
+Verification ran on the isolated `manga-review-pr1` Compose project with publisher jobs disabled. `npm run check`, `npm test` (20/20) and the production image build with `docker compose up -d --build --wait` passed. `node --import tsx --test tests/database.integration.ts tests/calendar-api.integration.ts tests/job.integration.ts tests/worker-health.integration.ts` passed 12/12 with PostgreSQL and Redis. The new integration suite is included in CI. `node node_modules/@playwright/test/cli.js test` passed 6/6 in Edge against the seeded stack.
+
+The restart check (`node tests/restart.integration.mjs mark`, `docker compose up -d --force-recreate --wait`, then `node tests/restart.integration.mjs verify`) confirmed that follow and ownership choices survived and restored the fixture. The next external step is automatic Copilot re-review on PR #1.
+
+## PR #1 third Copilot review
+
+On November 23, read all three review bodies, inline comments, replies and thread states with authenticated GitHub CLI REST and GraphQL calls. At reviewed head `3e05dcf` there were eight resolved inline threads from earlier rounds, one open inline thread and three additional findings in the latest review body. A second read verified the review bodies and thread counts were unchanged and the PR conversation contained no later comments.
+
+|Disposition|Reviewed location|Correction and regression|
+|---|---|---|
+|BLOCKER|packages/db/catalog.ts:192|An undated publication supersedes a dated preorder with its own kind, date and precision. A PostgreSQL regression checks that the old preorder date stays in claims and that a later preorder leaves the publication intact.|
+|IMPORTANT|packages/db/catalog.ts:160|An identity conflict advances the last observation time within its evidence transaction. A test sends T1, T3 and then T2 within one millisecond, checking canonical values and ownership. Migration 009 advances historical timestamps where conflict evidence is newer. A migration regression verifies that a second application preserves a later accepted timestamp.|
+|IMPORTANT|apps/worker/sync.ts:41–43|Completed job details preserve every reconciliation warning. A worker regression creates two ambiguous identifiers and reads the full message from PostgreSQL after BullMQ completion.|
+|IMPORTANT|apps/api/routes.ts:223|Catalog and Comic Vine endpoints publish request and response schemas in the authenticated OpenAPI document. The API regression reads the actual document and checks manual creation, pagination, path parameters, nullable values, link selection and removal, and error responses.|
+
+All four regressions failed on the previous service image. Independent implementation review confirmed the corrections and identified a Comic Vine URL restriction that needed a written description in the generated contract. The final contract includes that restriction. Migration `009_conflict_last_seen.sql` uses the latest recorded conflict for each release as a lower bound on its observation time. It updates only that timestamp. Historical publication dates still depend on authoritative publisher observations.
+
+Verification used a separate Compose project with publisher jobs disabled. `npm run check` passed TypeScript, ESLint and Prettier. `npm test` passed 20/20. The production images built with `docker compose up -d --build --wait`. The PostgreSQL/API/BullMQ suites passed 17/17 with `node --import tsx --test tests/database.integration.ts tests/calendar-api.integration.ts tests/job.integration.ts tests/worker-health.integration.ts`.
+
+Against the seeded final build, `node node_modules/@playwright/test/cli.js test` passed 6/6 in Edge. The restart test marked an edition owned and followed, recreated all containers with `docker compose up -d --force-recreate --wait`, verified persistence and restored the fixture. The next external step is the configured automatic re-review on PR #1.
+
+## PR #1 fourth Copilot review
+
+Authenticated GitHub CLI reads of all four review bodies, inline comments, replies and thread states found three open findings on `714f4e6` and nine resolved threads from earlier reviews. The fourth review's summary highlighted the date-history defect. A second read before commit confirmed the review bodies, comments and thread states matched the first read. The PR conversation had no additional comments.
+
+| Disposition | Reviewed location | Correction and regression |
+|---|---|---|
+| IMPORTANT | [packages/db/catalog.ts, lines 213–215](https://github.com/jlicata89/manga-tracker/pull/1#discussion_r4666327543) | Compare the canonical date and precision before and after ingestion, including null. The API regression verifies clearing and assigning a date, changed activity while undated, an empty initial history, duplicate observations and both nullable dates in OpenAPI. |
+| FALSE POSITIVE | [packages/providers/additional/viz-onix.ts, line 141](https://github.com/jlicata89/manga-tracker/pull/1#discussion_r4666327603) | The parser already reads the reference and short tags specified for the classification code inside MainSubject. Fixtures exercise both forms and the proposed b192 tag. See [EDItEUR ONIX 2.1.4, PR.13.7](https://home.bic-media.com/onix_info/2-1-4/ONIX_for_Books_Format_Specification_2.1.4.html). |
+| IMPORTANT | [tests/calendar.e2e.ts, lines 82–89](https://github.com/jlicata89/manga-tracker/pull/1#discussion_r4666327683) | Calendar teardown attempts both restorations and reports each failed HTTP status or transport error alongside any earlier test failure. Playwright covers two simultaneous HTTP failures and a rejected ownership request with successful follow restoration. |
+
+The date-history and OpenAPI assertions both failed against the previous service image. Migration `010_nullable_date_history.sql` permits a null destination date in history. Existing rows retain their values. Transitions omitted before upgrade cannot be reconstructed reliably from the available claims. An independent read-only implementation review traced the storage, API, UI and teardown paths and confirmed all three dispositions.
+
+Verification used the isolated `manga-review-pr1` Compose project with publisher jobs disabled. `npm run check` passed TypeScript, ESLint and Prettier. `npm test` passed 21/21. `docker compose up -d --build --wait` built the production images and all services reached readiness. `node --import tsx --test tests/database.integration.ts tests/calendar-api.integration.ts tests/job.integration.ts tests/worker-health.integration.ts` passed 18/18. After `npm run seed`, `node node_modules/@playwright/test/cli.js test` passed 7/7 using Edge.
+
+`node tests/restart.integration.mjs mark`, `docker compose up -d --force-recreate --wait` and `node tests/restart.integration.mjs verify` confirmed that ownership and follow state survived container recreation and restored the fixture. Next step is the configured automatic Copilot re-review on PR #1.
+
+## PR #1 independent review follow-up, 24 November
+
+The PR head and checkout both pointed to `d1dcf09`. GitHub CLI retrieved seven review bodies, 23 inline threads and the PR conversation. The review posted by the PR author contained 11 new findings. The two preceding Copilot reviews reported insufficient quota. The earlier 12 threads comprised nine resolved threads and three already addressed in the fourth review increment. A second read confirmed the review bodies, inline comments and thread states matched, with no PR conversation comments.
+
+| ID | Disposition | Reviewed location | Correction and regression |
+|---|---|---|---|
+| MT-01 | IMPORTANT | [apps/api/routes.ts, line 308](https://github.com/jlicata89/manga-tracker/pull/1#discussion_r4670816403) | Manual entry returns HTTP 409 and the existing release ID after recording identity conflicts. The API regression verifies that the original volume and ownership survive. |
+| MT-02 | IMPORTANT | [packages/db/catalog.ts, line 186](https://github.com/jlicata89/manga-tracker/pull/1#discussion_r4670816414) | The VIZ parser marks an explicitly withdrawn date. PostgreSQL records one transition to an undated publication, including after a replay. Tests exercise two parsed deliveries and tracked ownership. |
+| MT-03 | IMPORTANT | [apps/worker/sync.ts, line 22](https://github.com/jlicata89/manga-tracker/pull/1#discussion_r4670816427) | The worker groups each listing by product and format before ingestion. Tests replay contradictory dates, inspect the stored evidence and warning, and verify stable calendar history. |
+| MT-04 | IMPORTANT | [packages/providers/publishers.ts, line 120](https://github.com/jlicata89/manga-tracker/pull/1#discussion_r4670816434) | Explicit Seven Seas novel and audiobook classifications hide matching editions. Parser and worker tests cover corrections, mixed classifications, unrelated editions, ownership, stale replays and reinstatement. |
+| MT-05 | IMPORTANT | [packages/db/catalog.ts, line 109](https://github.com/jlicata89/manga-tracker/pull/1#discussion_r4670816450) | Older snapshots contribute claims and conflicts with their original citations and observation times. The database regression replays older observations and verifies stable evidence counts and canonical metadata. |
+| MT-06 | IMPORTANT | [packages/db/catalog.ts, line 55](https://github.com/jlicata89/manga-tracker/pull/1#discussion_r4670816463) | A newer title updates the existing publication series and retains its old title as a searchable alias. The API regression exercises old and new titles, a stale replay, subsequent volumes and the original follow. |
+| MT-07 | IMPORTANT | [packages/providers/additional/viz-onix.ts, line 153](https://github.com/jlicata89/manga-tracker/pull/1#discussion_r4670816473) | The VIZ importer accepts distinctive titles split into prefix and remainder for both products and series. A mixed delivery tests complete, split and short-tag forms. |
+| MT-08 | IMPORTANT | [packages/providers/transport.ts, line 73](https://github.com/jlicata89/manga-tracker/pull/1#discussion_r4670816488) | A daily sync defers until each cached listing can be revalidated. A clock-controlled test covers the next tick and exact expiry. A BullMQ test verifies the scheduled tick survives deferral and manual jobs use the cache normally. |
+| MT-09 | MINOR | [apps/api/app.ts, line 141](https://github.com/jlicata89/manga-tracker/pull/1#discussion_r4670816496) | The Jobs publisher filter applies before the row limit. The API regression retrieves the warning after 51 newer heartbeats and a clean publisher run. |
+| MT-10 | MINOR | [apps/web/app/workspace.tsx, line 27](https://github.com/jlicata89/manga-tracker/pull/1#discussion_r4670816510) | The dashboard follows every release cursor with the selected window and follow filter. A browser regression finds the 251st followed edition in the 90-day view. |
+| MT-11 | MINOR | [tests/calendar.e2e.ts, line 59](https://github.com/jlicata89/manga-tracker/pull/1#discussion_r4670816522) | The browser test requests a calendar-eligible edition. An earlier cancelled and later scheduled fixture exercise the selection and tracking workflow. |
+
+Migration 011 initializes the series title observation timestamp from claims that match the existing title. Migration 012 stores cited listing issues by product and format, initializes each release's classification time and updates catalog visibility. Existing editions, date history, follows and ownership are preserved. Older discarded evidence requires another delivery to be observed again. Independent review identified a mixed classification that could hide a valid release and an internal timestamp that could leak into the release response. Both were corrected and covered by regressions.
+
+The previous image reproduced failures in manual conflict reporting, date withdrawal, stale claims, ONIX split titles, the daily cache boundary, publisher job filtering and dashboard pagination. Verification used the isolated `manga-review-pr1` project with live publisher traffic disabled. `npm run check` passed TypeScript, ESLint and Prettier. `npm test` passed 25/25. `docker compose up -d --build --wait` upgraded the previous database and brought the production build to readiness.
+
+`node --import tsx --test tests/database.integration.ts tests/calendar-api.integration.ts tests/job.integration.ts tests/worker-health.integration.ts` passed 26/26 against PostgreSQL and Redis. After `npm run seed`, `node node_modules/@playwright/test/cli.js test` passed 8/8 in Edge. `node tests/restart.integration.mjs mark`, `docker compose up -d --force-recreate --wait` and `node tests/restart.integration.mjs verify` confirmed that ownership and follows survived recreation and restored the fixture. The next step is the configured automatic re-review, subject to Copilot quota.
+
+## PR #1 follow-up review corrections (MT-12 to MT-21), 28 November
+
+The review of `92a4385` posted on 24 November reported ten findings, MT-12 through MT-21. A correction for them was found uncommitted in the main worktree, last modified on 25 November and not recorded here. It was carried over unchanged into the separate worktree `manga-tracker-pr1-fix`, on top of `4acc8d9`, and the main worktree was left untouched. Its `.factory/config.json` change was not carried over, because `main` already replaces that file. Prettier formatting was then applied to five files. The correction was reviewed against each finding and validated there.
+
+Each finding was reproduced: the new regression tests fail against the unmodified `4acc8d9` (2 unit tests and 12 integration tests) and pass with the correction.
+
+| ID | Correction | Regression |
+|---|---|---|
+| MT-12 | Release detail and the owned-editions list read every release, including excluded ones. Detail reports `excluded`. The dashboard's owned count links to a new owned-editions view. Calendar views still hide exclusions. | Own, exclude, inspect detail and unmark; the calendar and owned-calendar queries stay empty. |
+| MT-13 | Rows for the same product and format merge when their populated fields agree; `unknown` status and date kind count as unpopulated. Only incompatible values need reconciliation. | Both row orders with one missing ISBN; two distinct ISBNs produce a warning. |
+| MT-14 | Claims are stored once per observation (time, value, citation and parser version), so a reaffirmation is no longer suppressed when older evidence arrives later. | A@1, A@3, then B@2, with replays: the latest dated evidence is still A@3. |
+| MT-15 | A stale but clean listing still advances `classification_seen`. Exclusions are compared with that time, not with `last_seen`. | Accepted, exclusion, clean, then conflict, in both arrival orders: same visibility and identity. |
+| MT-16 | Migration 013 clears `classification_seen` where migration 012 copied it from a rejected identity conflict. A cleared time is treated as unknown, so any exclusion applies until a clean listing is observed again. | Upgrade fixture with a rejected day-3 conflict, beside a control with an accepted day-3 classification. |
+| MT-17 | When one delivery gives different names for the same series, the delivery does not change the series title, and the sync warns. A new series first seen that way is created as "Series title pending" until an unambiguous delivery names it. | Both XML orders: warning, established name, aliases and follow preserved. |
+| MT-18 | VIZ publishing status 01 (cancelled) with no date is an explicit withdrawal, like an indefinite postponement. The VIZ parser version is now 3. | Dated announcement, cancellation and replay: null date and precision, exactly one date change. Parser unit test. |
+| MT-19 | A standalone `DistinctiveTitle`/`b028` is used when there is no type-01 title composite. | Mixed delivery with reference and short tags; the unrelated product still imports. |
+| MT-20 | Release detail includes the publisher listing issues for its source, product and format, including contradictions recorded before the release existed. Canonical dates are unchanged. | Contradictory first listing, unambiguous second listing and replay: all dates and citations inspectable, no date change added. |
+| MT-21 | Calendar search also matches the release's work aliases. | A dated volume with a distinctive title is found under both the old and new series names. |
+
+API contract changes: `releaseDetail` gains `excluded` and `listing_issues`. The web client and the API-mocked browser fixture follow them.
+
+Migration impact: `013_classification_evidence.sql` updates only `releases.classification_seen` for Seven Seas releases matched to a rejected identity conflict. It replaces the `catalog_releases` view with one that calls the new function `catalog_release_is_excluded`. No rows are deleted and ownership, follows and date history are untouched. Rolling back requires restoring the 012 view definition; the cleared timestamps are re-established by the next clean listing.
+
+Known limitation: a series whose very first delivery names it inconsistently shows the placeholder title "Series title pending" until a consistent delivery arrives.
+
+Verification on the correction, with `scripts/factory-validate.ps1 -Stage All` from PR #10 in an isolated Compose project (no live catalog, credentials or library):
+- `npm run check` passed TypeScript, ESLint and Prettier, and `npm run build` passed.
+- Unit tests passed 26/26.
+- The guard self-test passed 40/40.
+- The PostgreSQL/API/queue/worker integration suites passed 33/33.
+- Playwright passed 8/8 in Edge.
+- The restart persistence check passed, and teardown left no Docker resources.
+
+Outstanding: independent review of this increment by a provider other than the implementer, merging the current `main` (PR #3 and, once merged, PR #10) into this branch, then owner acceptance. Phase 3 stays gated.
+
+## PR #1 external review corrections (MT-22 to MT-24), 28 November
+
+ChatGPT reviewed `8f5190c` as the external cross-provider reviewer while Codex is quota-blocked. It found MT-12 to MT-21 substantially addressed and reported three findings. Corrections are in `96c743a` and `338d263`.
+
+| ID | Disposition | Change | Regression |
+|---|---|---|---|
+| MT-22 (important) | Resolved | A work created behind a disputed first delivery is titled "Series title pending". The series title update now also renames the work, but only while the work still has the placeholder and the series being renamed was the placeholder (`title_observed_at` NULL). A curated or otherwise established work title is kept. A clean listing that arrives after the disputed one but was fetched earlier now resolves the placeholder too, because series titles carry their own observation time (`observeSeriesTitle`, also called from the stale-listing path). No placeholder alias is created and competing title claims are kept. Migration 014 repairs existing placeholder works whose series all carry one observed, non-placeholder title; it is idempotent. | `job.integration.ts`: both XML orders, an older clean listing arriving after the disputed one, and a curated work title, each checking `works.title`, `publication_series.title`, preserved series and work IDs, follows, aliases and claims. `database.integration.ts`: 014 upgrade fixture with resolved, unresolved, curated and split-title works, applied twice. |
+| MT-23 (minor) | Not applicable to current providers; deferred | Series titles are compared within one page. Seven Seas is the only provider with a cursor, and its two pages are separate documents (the release list and the archive) with their own fetch time and citation, so they are separate observations. VIZ ONIX and Kodansha return one document. Recorded in `apps/worker/sync.ts`; a provider that splits one delivery across pages must compare titles across its pages in its own task. | None needed. |
+| MT-24 (minor) | Resolved | The synthetic seed adds an owned edition that a later publisher classification excludes. | `calendar.e2e.ts`: open it from the dashboard's owned editions, inspect the exclusion notice and the listing evidence, remove ownership, check that it leaves the owned list (API and UI) and stays out of the calendar (API and UI), then restore ownership. |
+
+MT-01 to MT-21 corrections are unchanged. API contracts are unchanged.
+
+Migration impact: `014_resolved_work_titles.sql` updates only `works.title`, only where it equals the placeholder and every series of the work has the same observed title. No rows are deleted. Rolling back the code leaves the repaired titles, which are correct for the previous code too.
+
+Verification of `338d263`, with `scripts/factory-validate.ps1 -Stage All` from PR #10 at `4bdb4bc`, in an isolated Compose project with publisher traffic disabled (no live catalog, credentials, existing volumes or manga files):
+- `npm run check` and `npm run build` passed.
+- Unit tests 26/26.
+- Compose isolation guard self-test 40/40.
+- PostgreSQL, API, queue and worker integration suites 34/34.
+- Playwright 9/9 in Edge.
+- Restart persistence check passed; teardown left no Docker resources.
+
+A first run on `96c743a` failed only in the new browser test, whose locator also matched the metadata-sources list; `338d263` scopes it to the listing evidence section.
+
+Outstanding: external review of the final head by a provider other than Claude; after the owner merges PR #10, merge the latest `main` into this branch and re-run the full suite; owner acceptance. Phase 3 stays gated.

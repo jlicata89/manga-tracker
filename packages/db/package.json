@@ -1,0 +1,5 @@
+{
+  "name": "@manga/db",
+  "private": true,
+  "type": "module"
+}

@@ -1,0 +1,9 @@
+services:
+  worker:
+    volumes:
+      - type: bind
+        source: ${VIZ_ONIX_FILE:?Set the path to the authorized ONIX 2.1 XML file}
+        target: /feeds/viz.xml
+        read_only: true
+        bind:
+          create_host_path: false
