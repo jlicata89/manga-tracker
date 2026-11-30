@@ -202,7 +202,7 @@ Live deployment:
 - Location `D:\Users\Joe\Documents\Programming Projects\manga-tracker-deploy`, a clone of `main` at `cfce5c3`; Docker Compose project `manga-tracker`, web on `http://localhost:3100` (loopback only). Configuration stays in that directory's private `.env`.
 - `docker compose up -d --build --wait` started all five services healthy; the migration service applied migrations through `014_resolved_work_titles.sql`.
 - Sign-in succeeded; an unauthenticated API request returned 401; the web page returned 200.
-- Restart persistence: after `docker compose restart`, 710 releases before and after, all services healthy again.
+- Restart persistence: after `docker compose restart`, 710 releases before and after, and the API, web, worker, PostgreSQL and Redis healthy again. `docker compose restart` restarts every container at once, so the one-shot migration job started while PostgreSQL was restarting and exited with `getaddrinfo ENOTFOUND postgres`; migrations were already applied. Running `docker compose up -d --wait` afterwards completed the job with exit code 0. Use `docker compose up -d --wait`, not `restart`, to restart the stack.
 
 Verified live publisher coverage (first worker sync, 29 November 2026):
 
