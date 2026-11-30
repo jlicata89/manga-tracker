@@ -192,3 +192,32 @@ Verification of `338d263`, with `scripts/factory-validate.ps1 -Stage All` from P
 A first run on `96c743a` failed only in the new browser test, whose locator also matched the metadata-sources list; `338d263` scopes it to the listing evidence section.
 
 Outstanding: external review of the final head by a provider other than Claude; after the owner merges PR #10, merge the latest `main` into this branch and re-run the full suite; owner acceptance. Phase 3 stays gated.
+
+## Phase 2 owner acceptance • 29 November 2026
+
+The owner accepted Phase 2 on the merged application revision `cfce5c3` (PR #1 merge; PR #1 head `20c353b`, PR #10 merged as `94c91da`). Acceptance rests on the live deployment verification below, successful CI on `main` and the owner's manual browser acceptance. Phase 3 is not started; it needs separate owner authorization.
+
+Live deployment:
+
+- Location `D:\Users\Joe\Documents\Programming Projects\manga-tracker-deploy`, a clone of `main` at `cfce5c3`; Docker Compose project `manga-tracker`, web on `http://localhost:3100` (loopback only). Configuration stays in that directory's private `.env`.
+- `docker compose up -d --build --wait` started all five services healthy; the migration service applied migrations through `014_resolved_work_titles.sql`.
+- Sign-in succeeded; an unauthenticated API request returned 401; the web page returned 200.
+- Restart persistence: after `docker compose restart`, 710 releases before and after, all services healthy again.
+
+Verified live publisher coverage (first worker sync, 29 November 2026):
+
+| Source | Result |
+|---|---|
+| Seven Seas | Sync completed: 934 listing entries checked; 710 print releases in the catalog, dated 12 May 2026 to 18 May 2027 |
+| Kodansha | Sync failed with publisher HTTP 403 (known limitation; adapter verified only with fixtures and captured HTML) |
+
+- 358 releases upcoming and 352 released; 76 in the next 30 days.
+- No release without a date.
+- 224 Seven Seas non-manga entries excluded from the calendar (187 print, 37 digital), with their source observations kept.
+- No work left with the placeholder title "Series title pending" (MT-22 on live data).
+
+Planned, not live-verified publisher coverage: Kodansha (blocked by HTTP 403); VIZ (website indexing needs written consent; the optional distributor ONIX feed is fixture-verified and needs an authorized delivery); Yen Press and Dark Horse (collectors pending access review); Comic Vine supplemental search (no key supplied). Administrators can enter releases for these publishers manually.
+
+CI on `main` at `cfce5c3`: Validate (`Detect application` and `Static and unit validation` both passed, https://github.com/jlicata89/manga-tracker/actions/runs/46314255521) and Verify (https://github.com/jlicata89/manga-tracker/actions/runs/46314255844) succeeded.
+
+Software Factory activation for Phase 3 remains separate: its hardening and the generated-file configuration change are owned by the Software Factory work, issue #4 is not labelled `factory:ready`, and issue #11 remains a follow-up.
