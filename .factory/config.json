@@ -7,6 +7,9 @@
   "maxReviewFixAttempts": 2,
   "maxQuotaInterruptions": 20,
   "requireIndependentReview": true,
+  "validationGeneratedFiles": [
+    "apps/web/next-env.d.ts"
+  ],
   "buildCommands": [
     [
       "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",

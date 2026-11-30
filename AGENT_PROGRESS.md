@@ -193,6 +193,16 @@ A first run on `96c743a` failed only in the new browser test, whose locator also
 
 Outstanding: external review of the final head by a provider other than Claude; after the owner merges PR #10, merge the latest `main` into this branch and re-run the full suite; owner acceptance. Phase 3 stays gated.
 
+## Software Factory configuration: generated `next-env.d.ts`, 29 November
+
+Software Factory's local hardening (SF-R06A) validates a detached snapshot of the candidate commit and stops for a human when a validation command leaves any non-ignored change. `next build` creates `apps/web/next-env.d.ts`, which is neither committed nor ignored, so with the previous configuration validation stopped after the Static stage. `.factory/config.json` now lists that exact path in `validationGeneratedFiles`. Software Factory allows a listed path only while it is untracked (`??`), so staging, committing, modifying or deleting it is still reported (SF-R06A A1, Software Factory `4215d1b`). The alternative, a `.gitignore` entry, was not chosen, because it would hide the file from every check rather than from this one validation allowance.
+
+No application code, API contract, migration or validation command changed. PR #1 is unchanged.
+
+Verification so far: the JSON parses and every other key is unchanged. The external review's detached-snapshot run passed all three stages with this allowance injected by hand, not read from this commit.
+
+Outstanding: owner approval and merge of this change. After the merge, re-run the real detached-snapshot validation with the committed configuration and no manual allowance: candidate SHA, trusted validation script, Static, Unit and Integration stages, browser tests and restart persistence, snapshot integrity and removal, and unchanged existing Docker resources. Issue #11 (each stage downloads the script from `main` separately) remains a documented limitation, so `main` must not change while that sequence runs. Phase 3 and issue #4 stay gated.
+
 ## Phase 2 owner acceptance • 29 November 2026
 
 The owner accepted Phase 2 on the merged application revision `cfce5c3` (PR #1 merge; PR #1 head `20c353b`, PR #10 merged as `94c91da`). Acceptance rests on the live deployment verification below, successful CI on `main` and the owner's manual browser acceptance. Phase 3 is not started; it needs separate owner authorization.
