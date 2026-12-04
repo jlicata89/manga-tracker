@@ -269,3 +269,68 @@ PR #14 was merged by the owner as `7876c52`. Merging it into PR #13 conflicted o
 PR #13 was corrected for the owner review of `1db7c18`: the owner decision is linked, the unsupported manual browser acceptance claim and the workstation path are removed, and the Software Factory note is dated as historical.
 
 Next authorized step: re-review of the corrected PR #13 head; then the owner merges PR #13 and decides whether to authorize Phase 3, starting with MANGA-003 (issue #4).
+
+## Phase 3 / MANGA-003 • CBZ inspector and ComicInfo.xml, 3 December 2026
+
+The owner authorized Phase 3 on 3 December 2026, after PR #13 merged. Its packages proceed in dependency order, one at a time; each is independently reviewed and merged by the owner before the next starts. This is the first package: MANGA-003 (issue #4) on `feature/manga-003-comicinfo`.
+
+Design note and contract: `docs/comicinfo.md`.
+
+Changes:
+
+- New workspace package `packages/comicinfo` (`@manga/comicinfo`), with no new dependencies (Node `zlib` and the existing `saxes`):
+  - `zip.ts`: a ZIP reader for untrusted archives;
+  - `inspect.ts`: `inspectCbz`;
+  - `comicinfo.ts`: tolerant reader, strict validator, merge and serializer;
+  - `writer.ts`: `writeCbzWithComicInfo`, copy-on-write;
+  - `schema.ts` plus the vendored `schema/ComicInfo-v2.0.xsd`, pinned to Anansi commit `75d00db` (SHA-256 `3d9109ef…311c`).
+- Tests: `tests/comicinfo-xml.test.ts` (12 tests), `tests/cbz-archive.test.ts` (22 tests), and `tests/support/zip-builder.ts`, which builds synthetic archives byte by byte (generated PNG pages, no copyrighted content).
+- `package-lock.json`: only the two workspace-link entries for the new package.
+- Documentation: `docs/comicinfo.md` (new), `docs/KNOWN_LIMITATIONS.md` (unsupported archive types, limits, pinned schema, page order, Komga not yet verified), `IMPLEMENTATION_PLAN.md` (row 3/003 and the Phase 3 authorization), `ARCHITECTURE.md` (the new package).
+
+Coverage of the issue #4 acceptance criteria:
+
+| Criterion | Tests |
+|---|---|
+| Valid XML; empty and missing ComicInfo; non-ASCII content; existing XML with unknown fields | `comicinfo-xml`: reading, empty, UTF-8/UTF-16/8-bit encodings, unknown and invalid items. `cbz-archive`: absent, empty, unreadable, nested and wrong-case ComicInfo; UTF-8 and CP437 entry names; refusal and explicit reported drop of unknown fields |
+| Large archives | 72 MiB archive (48 incompressible pages, stored and deflated) written normally and with forced ZIP64 |
+| Malicious archives: traversal, ratio bomb, duplicates, encrypted entries, truncated central directory | `cbz-archive`: 9 traversal and absolute-path names, 5 duplicate variants (exact, case, Unicode normalization, trailing dot, `\` separator), traditional/strong/AES encryption, truncated or miscounted directory, 32 MiB-of-zeros ratio bomb |
+| Additional cases | Size lies (stopped at the declared size), CRC mismatch, corrupt deflate data, unsupported method, local/central header mismatch, overlapping entries, symlinks, Unicode Path field, prepended and appended data, entry/size/directory limits |
+| Round trip: page bytes identical, same order, XML validates | Every copied entry is compared by name, position, CRC, sizes and SHA-256 of both compressed and decompressed bytes. Pages are unchanged. The written XML passes the strict v2.0 validator. The source file is unchanged |
+| Schema pinned; no invented elements; `YesAndRightToLeft` only when confirmed | The XSD cross-check test, the merge policy tests and serializer refusals |
+
+Mutation check (run once, not part of the suite): seven protections were removed one at a time, and the two new test files failed for each:
+- the traversal check;
+- the duplicate check;
+- the encryption check;
+- the ratio check;
+- the writer flipping one byte of a copied entry;
+- DOCTYPE acceptance;
+- the right-to-left rule.
+
+Every file was restored and verified by hash.
+
+Validation on this branch (3 December, Windows PowerShell 5.1, Node 26 on the host, Docker 29.7.2):
+
+| Command | Result |
+|---|---|
+| `npx tsx --test tests/comicinfo-xml.test.ts tests/cbz-archive.test.ts` | 34/34 passed (the large-archive test takes about 9 s) |
+| `scripts/validate.ps1 -Stage All` | Passed |
+| – Static (`npm ci`, `npm run check`, `npm run build`) | Passed |
+| – Unit (`npm test`) | 60/60 passed (26 existing + 34 new) |
+| – Integration guard self-test | 40/40 cases as expected |
+| – Integration suites (PostgreSQL, API, queue, worker health) | 34/34 passed |
+| – Synthetic seed and Playwright | 9 passed |
+| – Restart persistence | Passed |
+| – Teardown of `mtval-20261204025341-9b600d` | No Docker resources remain; the live `manga-tracker` project was untouched |
+
+Migration impact: none. Nothing in the running application calls the package yet; rollback is reverting the commit.
+
+Review: not yet independently reviewed. The implementer (Claude Code) is not an independent reviewer.
+
+Open decision for the owner and reviewer: ComicInfo v2.0 has no wildcard, so elements it does not define cannot be preserved in valid XML. The writer refuses such a write unless the drop is requested and reported (`docs/comicinfo.md`, Pinned schema).
+
+Outstanding:
+- Independent review of the PR head by another provider or the owner.
+- Owner merge.
+- Then MANGA-004 (issue #5, the library scanner), which depends on this package.
