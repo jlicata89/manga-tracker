@@ -205,11 +205,11 @@ Outstanding: owner approval and merge of this change. After the merge, re-run th
 
 ## Phase 2 owner acceptance • 29 November 2026
 
-The owner accepted Phase 2 on the merged application revision `cfce5c3` (PR #1 merge; PR #1 head `20c353b`, PR #10 merged as `94c91da`). Acceptance rests on the live deployment verification below, successful CI on `main` and the owner's manual browser acceptance. Phase 3 is not started; it needs separate owner authorization.
+The owner accepted Phase 2 on the merged application revision `cfce5c3` (PR #1 merge; PR #1 head `20c353b`, PR #10 merged as `94c91da`). The owner's decision, its scope and its basis are recorded on GitHub in [the owner's PR #13 comment](https://github.com/jlicata89/manga-tracker/pull/13#issuecomment-7398787062) (posted 4 December 2026 UTC; the decision was first given on 29 November). Acceptance rests on the live deployment verification below and successful CI on `main`, including the seeded Playwright browser tests in the Verify workflow. The owner did not perform a separate manual browser walkthrough. Phase 3 is not started; it needs separate owner authorization.
 
 Live deployment:
 
-- Location `D:\Users\Joe\Documents\Programming Projects\manga-tracker-deploy`, a clone of `main` at `cfce5c3`; Docker Compose project `manga-tracker`, web on `http://localhost:3100` (loopback only). Configuration stays in that directory's private `.env`.
+- A separate deployment checkout, `manga-tracker-deploy`, a clone of `main` at `cfce5c3`; Docker Compose project `manga-tracker`, web on `http://localhost:3100` (loopback only). Configuration stays in that directory's private `.env`.
 - `docker compose up -d --build --wait` started all five services healthy; the migration service applied migrations through `014_resolved_work_titles.sql`.
 - Sign-in succeeded; an unauthenticated API request returned 401; the web page returned 200.
 - Restart persistence: after `docker compose restart`, 710 releases before and after, and the API, web, worker, PostgreSQL and Redis healthy again. `docker compose restart` restarts every container at once, so the one-shot migration job started while PostgreSQL was restarting and exited with `getaddrinfo ENOTFOUND postgres`; migrations were already applied. Running `docker compose up -d --wait` afterwards completed the job with exit code 0. Use `docker compose up -d --wait` for startup or recovery; to recreate the running stack with dependency checks, use `docker compose up -d --force-recreate --wait`.
@@ -230,7 +230,7 @@ Planned, not live-verified publisher coverage: Kodansha (blocked by HTTP 403); V
 
 CI on `main` at `cfce5c3`: Validate (`Detect application` and `Static and unit validation` both passed, https://github.com/jlicata89/manga-tracker/actions/runs/46314255521) and Verify (https://github.com/jlicata89/manga-tracker/actions/runs/46314255844) succeeded.
 
-Software Factory activation for Phase 3 remains separate: its hardening and the generated-file configuration change are owned by the Software Factory work, issue #4 is not labelled `factory:ready`, and issue #11 remains a follow-up.
+As of 29 November, Software Factory activation for Phase 3 was tracked separately; this no longer applies since the owner put Software Factory on hold on 3 December (next section). At the time: its hardening and the generated-file configuration change are owned by the Software Factory work, issue #4 is not labelled `factory:ready`, and issue #11 remains a follow-up.
 
 ## Development workflow without Software Factory, 3 December 2026
 
@@ -266,4 +266,6 @@ Outstanding:
 
 PR #14 was merged by the owner as `7876c52`. Merging it into PR #13 conflicted only where both added a section at the end of this file; both sections are kept, in date order.
 
-Next authorized step: the owner merges PR #13 (Phase 2 acceptance), then decides whether to authorize Phase 3, starting with MANGA-003 (issue #4).
+PR #13 was corrected for the owner review of `1db7c18`: the owner decision is linked, the unsupported manual browser acceptance claim and the workstation path are removed, and the Software Factory note is dated as historical.
+
+Next authorized step: re-review of the corrected PR #13 head; then the owner merges PR #13 and decides whether to authorize Phase 3, starting with MANGA-003 (issue #4).
