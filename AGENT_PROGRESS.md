@@ -202,3 +202,18 @@ No application code, API contract, migration or validation command changed. PR #
 Verification so far: the JSON parses and every other key is unchanged. The external review's detached-snapshot run passed all three stages with this allowance injected by hand, not read from this commit.
 
 Outstanding: owner approval and merge of this change. After the merge, re-run the real detached-snapshot validation with the committed configuration and no manual allowance: candidate SHA, trusted validation script, Static, Unit and Integration stages, browser tests and restart persistence, snapshot integrity and removal, and unchanged existing Docker resources. Issue #11 (each stage downloads the script from `main` separately) remains a documented limitation, so `main` must not change while that sequence runs. Phase 3 and issue #4 stay gated.
+
+## Development workflow without Software Factory, 3 December 2026
+
+The owner put Software Factory on hold. Development continues interactively: one owner-authorized task per feature branch, `scripts/validate.ps1`, independent review by another provider or the owner, then an owner-merged pull request (AGENTS.md, Development Workflow).
+
+Changes:
+
+- Removed `.factory/config.json`.
+- Renamed `scripts/factory-validate.ps1` to `scripts/validate.ps1` and its test to `scripts/tests/validate.cleanup.tests.ps1`. The behavior is unchanged; only comments, messages and the doc path changed. The `Factory__*` environment scrub stays as a credential guard.
+- Replaced `docs/software-factory.md` with `docs/validation.md`, which keeps validation, isolation, stale cleanup, validation account, CI and the verified `main` rulesets.
+- Updated `.github/workflows/validate.yml`, `.gitattributes`, `AGENTS.md` and `CLAUDE.md`.
+
+The outstanding Software Factory items in the entries above (the detached-snapshot re-run and issue #11) no longer apply. No migration.
+
+Next authorized step: the owner merges PR #13 (Phase 2 acceptance) and decides whether to authorize Phase 3, starting with MANGA-003 (issue #4).

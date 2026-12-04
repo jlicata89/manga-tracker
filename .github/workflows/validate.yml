@@ -1,7 +1,7 @@
 name: Validate
 
-# Runs the repository's own Static and Unit validation stages (scripts/factory-validate.ps1) on a Windows runner,
-# matching the Windows PowerShell 5.1 host that Software Factory uses. The Integration stage needs a local Docker
+# Runs the repository's own Static and Unit validation stages (scripts/validate.ps1) on a Windows runner,
+# matching the Windows PowerShell 5.1 used on the development host. The Integration stage needs a local Docker
 # daemon and is not run here.
 #
 # While the base commit has no application (package.json and package-lock.json), as on main before PR #1 merges,
@@ -87,8 +87,8 @@ jobs:
 
       - name: Static stage
         shell: powershell
-        run: powershell -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/factory-validate.ps1 -Stage Static; exit $LASTEXITCODE
+        run: powershell -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/validate.ps1 -Stage Static; exit $LASTEXITCODE
 
       - name: Unit stage
         shell: powershell
-        run: powershell -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/factory-validate.ps1 -Stage Unit; exit $LASTEXITCODE
+        run: powershell -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/validate.ps1 -Stage Unit; exit $LASTEXITCODE
