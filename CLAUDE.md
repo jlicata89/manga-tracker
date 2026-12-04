@@ -8,7 +8,7 @@ Read and comply with all project documents referenced in AGENTS.md before undert
 
 ## Agent Responsibilities
 
-Software Factory may assign Claude Code either an implementation role or an independent review role.
+The owner assigns Claude Code either an implementation role or an independent review role for each task.
 
 When assigned implementation:
 
@@ -24,7 +24,7 @@ When assigned independent review:
 - Do not rely solely on the implementing agent's conclusions.
 - Verify correctness, requirements, security, architecture, database integrity, regression risks, and test coverage.
 - Do not modify the implementation while acting as reviewer.
-- Return findings through the required Software Factory review contract or GitHub PR review workflow.
+- Return findings to the owner, or through the GitHub PR review workflow, citing the reviewed commit.
 - Treat incomplete validation or unavailable evidence as an unresolved review limitation.
 
 ## Cross-Agent Continuity

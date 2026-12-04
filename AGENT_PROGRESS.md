@@ -231,3 +231,39 @@ Planned, not live-verified publisher coverage: Kodansha (blocked by HTTP 403); V
 CI on `main` at `cfce5c3`: Validate (`Detect application` and `Static and unit validation` both passed, https://github.com/jlicata89/manga-tracker/actions/runs/46314255521) and Verify (https://github.com/jlicata89/manga-tracker/actions/runs/46314255844) succeeded.
 
 Software Factory activation for Phase 3 remains separate: its hardening and the generated-file configuration change are owned by the Software Factory work, issue #4 is not labelled `factory:ready`, and issue #11 remains a follow-up.
+
+## Development workflow without Software Factory, 3 December 2026
+
+The owner put Software Factory on hold. Development continues interactively: one owner-authorized task per feature branch, `scripts/validate.ps1`, independent review by another provider or the owner, then an owner-merged pull request (AGENTS.md, Development Workflow).
+
+Changes:
+
+- Removed `.factory/config.json`.
+- Renamed `scripts/factory-validate.ps1` to `scripts/validate.ps1` and its test to `scripts/tests/validate.cleanup.tests.ps1`. The behavior is unchanged; only comments, messages and the doc path changed. The `Factory__*` environment scrub stays as a credential guard.
+- Replaced `docs/software-factory.md` with `docs/validation.md`, which keeps validation, isolation, stale cleanup, validation account, CI and the verified `main` rulesets.
+- Updated `.github/workflows/validate.yml`, `.gitattributes`, `AGENTS.md` and `CLAUDE.md`.
+
+The outstanding Software Factory items in the entries above (the detached-snapshot re-run and issue #11) no longer apply. No migration; rollback is reverting the commit.
+
+Validation of the renamed entry point on `46ac5ef`, run locally on 3 December:
+
+| Command | Result |
+|---|---|
+| `scripts/validate.ps1 -Stage Static` | Passed (`npm ci`, `npm run check`, `npm run build`) |
+| `scripts/validate.ps1 -Stage Unit` | 26/26 passed |
+| `scripts/validate.ps1 -Stage GuardSelfTest` | 40/40 cases as expected |
+| `scripts/tests/validate.cleanup.tests.ps1` | 47/47 passed (throwaway Docker projects only) |
+| PowerShell parse of both scripts | 0 errors |
+| GitHub Actions on PR #14 | `Detect application` and `Static and unit validation` passed |
+
+Not run: the full Integration stage (Compose stack, integration suites, Playwright, restart check), because the change touches only comments, messages and the doc path in that code.
+
+Review: Copilot reported one P3 finding (this entry lacked validation results and status), corrected here. The implementer (Claude Code) also self-checked the change, which is not an independent review. Independent review by the owner or another provider is still required.
+
+Outstanding:
+- The owner updates `.claude/settings.json`: two `ask` rules name the removed `.factory/config.json` and `scripts/factory-validate.ps1`, and agents cannot edit that file.
+- Factory labels and the factory sections in issues #4 to #9 and #11 remain on GitHub.
+
+PR #14 was merged by the owner as `7876c52`. Merging it into PR #13 conflicted only where both added a section at the end of this file; both sections are kept, in date order.
+
+Next authorized step: the owner merges PR #13 (Phase 2 acceptance), then decides whether to authorize Phase 3, starting with MANGA-003 (issue #4).
