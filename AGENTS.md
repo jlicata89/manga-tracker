@@ -8,7 +8,6 @@ Read this file and the following documents before editing implementation:
 - ARCHITECTURE.md
 - IMPLEMENTATION_PLAN.md
 - AGENT_PROGRESS.md
-- .factory/config.json, when present
 
 Inspect Git status, the active branch, current worktree, outstanding pull requests, and applicable review findings. Verify the documented handoff against the actual checkout.
 
@@ -77,54 +76,30 @@ Do not begin a later implementation phase while a required preceding acceptance 
 
 Do not duplicate previously completed or active implementation work.
 
-## Software Factory Integration
+## Development Workflow
 
-This repository supports autonomous development using Software Factory.
+Implementation runs interactively with the owner, one authorized task at a time:
 
-The repository-specific orchestration configuration is located at:
+1. The owner authorizes a task, usually a GitHub issue. Implement only authorized tasks.
+2. Branch from an up-to-date `main` onto a feature branch, in its own worktree when other work is active.
+3. Implement, run the validation below, and record the results in AGENT_PROGRESS.md.
+4. Obtain an independent review.
+5. Open or update the pull request (see Pull Requests).
+6. The owner reviews, accepts and merges.
 
-.factory/config.json
-
-Inspect the actual configuration and installed Software Factory implementation before relying on any orchestration behavior.
-
-The required project policies are:
-
-- Base branch: main, unless explicitly changed by the owner.
-- requireHumanMerge: true.
-- Initial publication policy: manual.
-- Maximum implementation attempts: 5.
-- Maximum review execution attempts: 3.
-- Maximum structured review correction attempts: 2, where supported.
-- Bounded quota interruption recovery, where supported.
-- Independent implementation and review executions.
-- Human approval before merging.
-- No automatic production deployment.
-
-The actual supported configuration schema must be verified against the installed Software Factory version.
-
-Do not assume unsupported settings are enforced merely because they appear in a configuration file.
-
-The owner may explicitly authorize automatic draft PR publication after successful integration testing. Automatic draft publication does not authorize automatic merging.
-
-Factory-driven work must use isolated task branches and worktrees.
-
-Only tasks explicitly authorized by the owner may be implemented.
-
-Do not assign factory:ready or otherwise activate additional implementation tasks without authorization.
+The base branch is `main` unless the owner changes it. Production deployment is always a manual owner action.
 
 Respect GitHub issue dependencies, implementation sequencing, and existing acceptance requirements.
 
 ### Independent Review Requirements
 
-An implementation is not accepted until an independent review has successfully completed.
+An implementation is not accepted until an independent review has successfully completed. The reviewer is a different provider from the implementer (for example Codex reviewing Claude Code's work), or the owner.
 
 The reviewer must inspect the actual implementation, applicable requirements, validation results, and exact reviewed commit.
 
 Implementation agents must address valid blocking and important findings before acceptance.
 
 A failed, interrupted, skipped, or unavailable review does not constitute approval.
-
-If Software Factory permits publication after review attempts are exhausted, the task must still be treated as requiring human intervention and must not be considered accepted.
 
 Changes to the reviewed commit require appropriate re-review.
 
@@ -149,7 +124,7 @@ Do not restart an implementation from scratch solely because an agent session or
 
 Run the applicable formatting, linting, type checking, unit, integration, and browser tests for each implementation package.
 
-Inspect package.json, repository scripts, Docker Compose configuration, and project documentation to determine the current supported validation commands.
+`scripts/validate.ps1 -Stage All` runs the full suite in an isolated Compose project. Read docs/validation.md before running or changing validation, Docker isolation, or CI. Inspect package.json, repository scripts, and Docker Compose configuration for the current supported commands.
 
 The expected baseline validation includes, where supported:
 
@@ -246,7 +221,7 @@ Seek explicit owner approval for destructive migrations, destructive file operat
 
 ## Pull Requests
 
-Use GitHub CLI (gh) to create and manage this repository's pull requests when operating outside Software Factory's managed publication workflow.
+Use GitHub CLI (gh) to create and manage this repository's pull requests.
 
 1. Verify the active GitHub account with gh auth status.
 2. Push the authorized feature branch and confirm its remote commit matches local HEAD.
@@ -257,15 +232,13 @@ Use GitHub CLI (gh) to create and manage this repository's pull requests when op
 7. Verify the PR head, base, commit, and URL with gh pr view.
 8. Return the PR URL to the owner for review.
 
-When operating within Software Factory, respect its configured publication policy. Do not independently create a duplicate PR or bypass a manual publication gate.
-
 Address outstanding review findings and verify corrections against the updated commit.
 
 Do not dismiss independent reviewer findings without evidence and documented justification.
 
 Merge a pull request only after the repository owner explicitly approves the merge.
 
-No agent or orchestration service may infer merge approval from successful tests, AI review approval, task completion, or the absence of outstanding comments.
+No agent may infer merge approval from successful tests, AI review approval, task completion, or the absence of outstanding comments.
 
 ## Mandatory Stop Conditions
 

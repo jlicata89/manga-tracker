@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Repository-owned validation for Manga Tracker, suitable for unattended Software Factory execution.
+    Repository-owned validation for Manga Tracker, suitable for unattended execution.
 
 .DESCRIPTION
     Stages:
@@ -48,19 +48,19 @@
       0    all requested stages passed
       1    a validation command failed (code or test problem)
       127  operational problem: missing tool, Docker unavailable, isolation could not be established, the guard
-           self-test failed, or the web port was taken by another process. Software Factory classifies exit code
-           127 as an operational failure, so it does not spend an implementation repair attempt on it.
+           self-test failed, or the web port was taken by another process. Exit code 127 means the environment,
+           not the code under test, needs attention.
 
 .EXAMPLE
-    powershell -NoProfile -ExecutionPolicy Bypass -File scripts/factory-validate.ps1 -Stage All
+    powershell -NoProfile -ExecutionPolicy Bypass -File scripts/validate.ps1 -Stage All
 #>
 [CmdletBinding()]
 param(
     [ValidateSet('Static', 'Unit', 'Integration', 'GuardSelfTest', 'All')]
     [string]$Stage = 'All',
     [string]$RepoRoot = (Get-Location).Path,
-    # Software Factory kills each validation command, with its process tree, after 30 minutes. Steps share this
-    # budget; teardown then has its own five-minute allowance, so cleanup finishes inside the factory's limit.
+    # Steps share this budget; teardown then has its own five-minute allowance, so a run finishes within 30 minutes
+    # (the limit a caller such as CI can safely put on one validation command).
     [ValidateRange(5, 24)]
     [int]$BudgetMinutes = 22
 )
@@ -111,7 +111,8 @@ $script:ScrubbedVariables = @(
     'GH_TOKEN', 'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN',
     'ANTHROPIC_API_KEY', 'CLAUDE_CODE_OAUTH_TOKEN', 'OPENAI_API_KEY', 'CODEX_API_KEY'
 )
-# Software Factory's own settings (Factory__ConnectionString holds its database password) are removed by prefix.
+# Orchestrator settings with the Factory__ prefix (a connection string can hold a database password) are removed by
+# prefix, in case validation is started from such a service.
 $script:ScrubbedPrefixes = @('Factory__')
 
 function Test-PathUnder([string]$Path, [string]$Root) {
@@ -635,7 +636,7 @@ function Get-ProjectTempPaths([string]$Project) {
 # ---------------------------------------------------------------------------------------------------------------
 # Run leases. Each Integration run opens %TEMP%\mtval-leases\<project>.lease with no sharing before it creates any
 # file or Docker resource, and keeps it open until teardown has finished. Windows closes the handle when the process
-# exits for any reason, including Software Factory killing the process tree, so a lease file that can be opened
+# exits for any reason, including a caller killing the process tree, so a lease file that can be opened
 # belongs to a run that is no longer running. The file stays behind while anything of the project remains, which
 # marks the leftovers as abandoned.
 # ---------------------------------------------------------------------------------------------------------------
@@ -747,7 +748,7 @@ function Get-ProjectResourceAge([string]$Docker, [string]$Project, [datetime]$Cu
 # therefore run Integration validation against a Docker daemon. The first run records its account SID as a label on
 # the volume below; Docker keeps the first creator's labels when two runs create it at once. A run from any other
 # account, or one that cannot read the marker, stops before it creates or removes anything. See 'Changing the
-# validation account' in docs/software-factory.md to move validation to another account.
+# validation account' in docs/validation.md to move validation to another account.
 # ---------------------------------------------------------------------------------------------------------------
 $script:OwnerMarkerVolume = 'mtval-validation-owner'
 $script:OwnerLabel = 'mtval.validation-owner'
@@ -778,9 +779,9 @@ function Assert-ValidationOwner([string]$Docker) {
         $owner = Get-ValidationOwner $Docker
         if ($null -eq $owner) { Fail-Operational "The $script:OwnerMarkerVolume volume could not be created." }
     }
-    if ($owner -eq '') { Fail-Operational "The $script:OwnerMarkerVolume volume has no $script:OwnerLabel label, so the validation account cannot be verified. See 'Changing the validation account' in docs/software-factory.md." }
+    if ($owner -eq '') { Fail-Operational "The $script:OwnerMarkerVolume volume has no $script:OwnerLabel label, so the validation account cannot be verified. See 'Changing the validation account' in docs/validation.md." }
     if ($owner -ne $me) {
-        Fail-Operational "Integration validation on this Docker daemon belongs to the Windows account $owner, not to this account ($me). Its runs cannot be seen from here, so this run stops before creating or removing anything. See 'Changing the validation account' in docs/software-factory.md."
+        Fail-Operational "Integration validation on this Docker daemon belongs to the Windows account $owner, not to this account ($me). Its runs cannot be seen from here, so this run stops before creating or removing anything. See 'Changing the validation account' in docs/validation.md."
     }
     $script:OwnerVerified = $true
     Write-Host "Validation owner verified: this Windows account ($me) owns Integration validation on this Docker daemon."
@@ -864,7 +865,7 @@ function Remove-StaleValidationResources {
         $decision = Get-StaleProjectDecision $Docker $name $CutoffUtc
         if (-not $decision.Remove) {
             $message = "Keeping validation project ${name}: $($decision.Reason)."
-            if ($decision.Warn) { Write-Warning "$message If no validation is running, see 'Stale cleanup' in docs/software-factory.md to remove it by hand." }
+            if ($decision.Warn) { Write-Warning "$message If no validation is running, see 'Stale cleanup' in docs/validation.md to remove it by hand." }
             else { Write-Host $message }
             continue
         }

@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Regression tests for the abandoned-project cleanup in scripts/factory-validate.ps1.
+    Regression tests for the abandoned-project cleanup in scripts/validate.ps1.
 
 .DESCRIPTION
     Loads the validation script's functions without running it, then creates small, labelled Docker resources for
@@ -25,7 +25,7 @@
     pulled. Exits 0 when every check passes, 1 when a check fails and 127 when the test cannot run.
 
 .EXAMPLE
-    powershell -NoProfile -ExecutionPolicy Bypass -File scripts/tests/factory-validate.cleanup.tests.ps1
+    powershell -NoProfile -ExecutionPolicy Bypass -File scripts/tests/validate.cleanup.tests.ps1
 #>
 [CmdletBinding()]
 param(
@@ -36,14 +36,14 @@ param(
 Set-StrictMode -Version 3
 $ErrorActionPreference = 'Stop'
 
-$scriptPath = Join-Path $PSScriptRoot '..\factory-validate.ps1'
+$scriptPath = Join-Path $PSScriptRoot '..\validate.ps1'
 $BudgetMinutes = 22
 $RepoRoot = (Get-Location).Path
 
 # Load the validation script's class, functions and $script: settings without running its stages.
 $parseErrors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path -LiteralPath $scriptPath).Path, [ref]$null, [ref]$parseErrors)
-if ($parseErrors.Count -gt 0) { Write-Host "OPERATIONAL: factory-validate.ps1 has $($parseErrors.Count) parse error(s)."; exit 127 }
+if ($parseErrors.Count -gt 0) { Write-Host "OPERATIONAL: validate.ps1 has $($parseErrors.Count) parse error(s)."; exit 127 }
 foreach ($statement in $ast.EndBlock.Statements) {
     $load = $statement -is [System.Management.Automation.Language.TypeDefinitionAst] -or
         $statement -is [System.Management.Automation.Language.FunctionDefinitionAst] -or
@@ -130,7 +130,7 @@ try {
     try { $info = New-ToolStartInfo 'C:\Windows\System32\cmd.exe' @('/c', 'exit') @{} $true $false }
     finally { foreach ($key in $probe.Keys) { Remove-Item -Path "Env:$key" -ErrorAction SilentlyContinue } }
     Assert-That 'GitHub tokens are not passed to child processes' (-not $info.EnvironmentVariables.ContainsKey('GH_TOKEN'))
-    Assert-That 'Software Factory settings are not passed to child processes, whatever their case' (-not $info.EnvironmentVariables.ContainsKey('Factory__ConnectionString') -and -not $info.EnvironmentVariables.ContainsKey('FACTORY__OTHER'))
+    Assert-That 'Orchestrator (Factory__) settings are not passed to child processes, whatever their case' (-not $info.EnvironmentVariables.ContainsKey('Factory__ConnectionString') -and -not $info.EnvironmentVariables.ContainsKey('FACTORY__OTHER'))
     Assert-That 'other variables are passed through' ($info.EnvironmentVariables['MTVALTEST_KEEP'] -eq 'probe')
 
     Write-Host '==== Integration stage order ===='

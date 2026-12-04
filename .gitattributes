@@ -1,6 +1,6 @@
 # Check out text files with LF on every platform. The system Git configuration on the Windows development
-# host sets core.autocrlf=true, which otherwise gives fresh worktrees (including Software Factory task
-# worktrees) CRLF files that fail Prettier's default endOfLine check, unlike CI on Linux.
+# host sets core.autocrlf=true, which otherwise gives fresh worktrees CRLF files that fail Prettier's default
+# endOfLine check, unlike CI on Linux.
 * text=auto eol=lf
 
 # Windows command scripts require CRLF.
