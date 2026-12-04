@@ -7,10 +7,10 @@ Phase 2 is the first major user-facing milestone. Packages below specify module 
 |1 / 001b|001a|apps/api, web, worker; dashboard, admin access, durable scheduled health job|P0/M|Fresh Compose boot, health/readiness, job survives restart and dashboard accessible|Verified|
 |1 / 002|001a|packages/db; versioned catalog, claims, manual state, optional fixture|P0/M|Apply migrations twice, check constraints and fixture isolation|Verified|
 |1 / 005|002|packages/providers; typed results, transport/cache, health|P0/M|Fixture tests cover schema failure, cache, limits and retries|Verified|
-|2 / 006|Phase 1 gate|provider-specific adapters, policies, release sync|P0/L|Inspect terms and robots, parse separate formats, test at least two releases per P0 source, run permitted live sync|Reviewed; Seven Seas live, Kodansha fixture/captured HTML, VIZ authorized-file fixtures|
-|2 / 006A.1|002,005,006|api + worker; discovery, source claims, conflict/date history, tracking|P0/M|Repeat sync, preserve manual state, simulate source outage|Verified with live Seven Seas and isolated fixtures|
-|2 / 006A.2|006A.1|web; month/week/list, details, search, filters, follow and ownership|P0/L|Browser test fresh empty install through follow/own/restart; compare publisher data|Verified with live Seven Seas and isolated fixtures|
-|2 / 007|005|Optional Comic Vine series search and manual source links|P1/M|Compare identity, test attribution, throttling, key absence and link persistence|Reviewed and fixture/API verified; live key pending|
+|2 / 006|Phase 1 gate|provider-specific adapters, policies, release sync|P0/L|Inspect terms and robots, parse separate formats, test at least two releases per P0 source, run permitted live sync|Accepted (`cfce5c3`); Seven Seas live, Kodansha fixture/captured HTML (live HTTP 403), VIZ authorized-file fixtures|
+|2 / 006A.1|002,005,006|api + worker; discovery, source claims, conflict/date history, tracking|P0/M|Repeat sync, preserve manual state, simulate source outage|Accepted (`cfce5c3`); live Seven Seas and isolated fixtures|
+|2 / 006A.2|006A.1|web; month/week/list, details, search, filters, follow and ownership|P0/L|Browser test fresh empty install through follow/own/restart; compare publisher data|Accepted (`cfce5c3`); live Seven Seas, isolated fixtures and CI browser tests|
+|2 / 007|005|Optional Comic Vine series search and manual source links|P1/M|Compare identity, test attribution, throttling, key absence and link persistence|Accepted as optional; fixture/API verified; live key pending|
 |3 / 003|Phase 2 gate|comicinfo; safe archive inspection and metadata merge|P0/L|Check supported XML and ZIP limits, verify all page bytes and order|Gated|
 |3 / 004|002,003|scanner; checkpoints, offline roots, deduplication|P0/L|Incremental scan, offline recovery, 100k synthetic paths|Gated|
 |3 / 008|004,006|matching; ranked evidence, held-out calibration, review|P0/L|Confidence intervals and hard-gate fixtures in spec section 7|Gated|
@@ -22,6 +22,8 @@ Phase 2 is the first major user-facing milestone. Packages below specify module 
 Provider adapters can proceed independently after 005 freezes the contract. UI and API work can proceed independently after agreeing request and response shapes. Assign a single owner to migrations and root configuration. Require package-specific verification before changing status.
 
 ## Verified milestone
+Phase 2 was accepted by the owner on 29 November 2026 on the merged revision `cfce5c3`, after live deployment verification with Seven Seas data and CI on `main`, including automated browser tests ([owner decision](https://github.com/jlicata89/manga-tracker/pull/13#issuecomment-7398787062); details in AGENT_PROGRESS.md). Phase 3 packages stay gated until the owner authorizes Phase 3.
+
 Phase 1 and the Phase 2 standalone workflow passed on the local Compose deployment. The final reviewed build passed 19 unit tests, three PostgreSQL/API/queue tests and four browser workflows. Source-specific access dependencies and the exact live verification result are recorded in AGENT_PROGRESS.md. Further live verification of optional feeds is independent of calendar operation.
 
 The PR #1 review increment corrected six Phase 2 defects. The updated build passed 20 unit tests, six integration tests and six browser workflows. The open PR awaits automatic re-review. See AGENT_PROGRESS.md for the original review locations, upgrade behavior and verification commands.
