@@ -334,3 +334,40 @@ Outstanding:
 - Independent review of the PR head by another provider or the owner.
 - Owner merge.
 - Then MANGA-004 (issue #5, the library scanner), which depends on this package.
+
+## PR #15 Copilot review corrections (MANGA-003), 4 December 2026
+
+GitHub Copilot reviewed `a7b0925` and left 12 findings (2 high, 10 medium). Each was confirmed against the code before it was fixed; none was dismissed.
+
+| Finding | Resolution |
+|---|---|
+| Malformed extra blocks hid a differing Unicode Path record; the writer dropped the whole block | New `invalid-extra-field` error for central and local extra fields whose records do not fill them exactly. The writer now refuses, rather than empties, a block it cannot parse |
+| Unicode Path records in local headers were not checked | `extraFieldProblems` checks central and local records alike: a malformed record is `invalid-extra-field`, and a differing or non-UTF-8 name is `ambiguous-name` |
+| Attributes on scalar elements were lost | Recorded in `unknown` as `Element@attribute`, like root, Pages and Page attributes |
+| Children and text inside Page, Pages and the root were lost | Children are kept as `unknown` items (`Pages/Page[n]/Child`) with their text and attributes. Non-whitespace text is kept as `…#text` |
+| Duplicate elements were removed from the document | Kept as `invalid` items (`Series[2]`), so writing needs an explicit, reported drop. The reader still uses the first occurrence and warns |
+| The strict validator checked prefixes, not namespaces | The second pass resolves namespaces: an element in any namespace, or an attribute in a namespace other than `xmlns` or `xsi`, is reported at every depth |
+| The strict validator decoded only UTF-8 | It now uses the reader's encoding-aware decoder (UTF-16 and declared 8-bit encodings) |
+| Local-header structural errors escaped as exceptions | Each local header check reports a `ZipStructureError` as a problem; filesystem errors still propagate |
+| Directory entries were never verified | Only a physically empty entry (no bytes, size 0, CRC 0) is skipped; a directory with any bytes is decompressed and checked |
+| Writer cleanup could delete a file moved into the destination path | The writer records the device and inode of the file it created. It removes the destination only while it is still that file, and fails without touching it if it was replaced |
+| ZIP64 disk number was not read | When the start disk is `0xffff`, the ZIP64 record's disk number must be present and 0 |
+| Data descriptors were sized from the archive's ZIP64 flag and not compared | Each descriptor layout is tried (with or without its signature, 32- or 64-bit sizes; the entry's own ZIP64 format first) and accepted only when its CRC and sizes match the central directory. Local and central flags must now agree exactly, data-descriptor bit included |
+
+Tests:
+- `tests/comicinfo-xml.test.ts`: 2 new tests, now 14 in total; the existing unknown-items test expects the duplicate.
+- `tests/cbz-archive.test.ts`: 6 new tests, now 28 in total. They cover malformed and local extras, ZIP64 disk numbers, an out-of-range local ZIP64 size, directories with data, descriptor formats and mismatches, and cleanup after a failed verification.
+- The fixture builder gained options for local extras, mixed ZIP64 headers, descriptor CRCs, central flags and ZIP64 disk numbers. Its ZIP64 descriptors now use 64-bit sizes.
+
+Mutation check (run once): each of the 12 fixes was reverted on its own, and the two test files failed every time. All files were restored and verified by hash. The replacement case of the writer cleanup can only be reached through a race, so no test covers it. The new test covers removal of the writer's own output.
+
+Validation (4 December, Windows PowerShell 5.1, Node 26):
+
+| Command | Result |
+|---|---|
+| `scripts/validate.ps1 -Stage Static` | Passed: `npm ci`, `npm run check` (tsc, ESLint, Prettier) and `npm run build` |
+| `scripts/validate.ps1 -Stage Unit` | 68/68 passed |
+
+Integration and browser stages were not rerun. No application, worker or API code calls the package, and they passed on `a7b0925`.
+
+Review: the corrections still need independent re-review on the new head.

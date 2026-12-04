@@ -64,6 +64,16 @@ async function assertRejected(
   return inspection;
 }
 
+/** An Info-ZIP Unicode Path extra record (version 1; the CRC of the header name is not checked by readers here). */
+function unicodePathExtra(name: string): Buffer {
+  const nameBytes = Buffer.from(name);
+  const record = Buffer.alloc(9);
+  record.writeUInt16LE(0x7075, 0);
+  record.writeUInt16LE(5 + nameBytes.length, 2);
+  record[4] = 1;
+  return Buffer.concat([record, nameBytes]);
+}
+
 /** Every page entry's raw (compressed) bytes, in archive order, read independently of the module under test's writer. */
 async function rawEntries(path: string) {
   const handle = await open(path, "r");
@@ -486,21 +496,13 @@ test("symbolic links and ambiguous Unicode Path fields are rejected", async () =
     ],
     "symlink",
   );
-  const unicodePath = (name: string) => {
-    const nameBytes = Buffer.from(name);
-    const record = Buffer.alloc(9);
-    record.writeUInt16LE(0x7075, 0);
-    record.writeUInt16LE(5 + nameBytes.length, 2);
-    record[4] = 1;
-    return Buffer.concat([record.subarray(0, 9), nameBytes]);
-  };
   await assertRejected(
     [
       ...pages(1),
       {
         name: "002.png",
         data: makePng(2),
-        centralExtra: unicodePath("../../evil.png"),
+        centralExtra: unicodePathExtra("../../evil.png"),
       },
     ],
     "ambiguous-name",
@@ -512,11 +514,168 @@ test("symbolic links and ambiguous Unicode Path fields are rejected", async () =
         {
           name: "002.png",
           data: makePng(2),
-          centralExtra: unicodePath("002.png"),
+          centralExtra: unicodePathExtra("002.png"),
         },
       ])
     ).valid,
     true,
+  );
+});
+
+test("malformed extra fields and Unicode Path fields in local headers are rejected", async () => {
+  const truncatedRecord = Buffer.from([0x99, 0x99, 0x10, 0x00, 0x01]);
+  // A differing Unicode Path record followed by a truncated record must not hide the Unicode Path record.
+  await assertRejected(
+    [
+      ...pages(1),
+      {
+        name: "002.png",
+        data: makePng(2),
+        centralExtra: Buffer.concat([
+          unicodePathExtra("../../escape.png"),
+          truncatedRecord,
+        ]),
+      },
+    ],
+    "invalid-extra-field",
+  );
+  await assertRejected(
+    [
+      ...pages(1),
+      { name: "002.png", data: makePng(2), localExtra: truncatedRecord },
+    ],
+    "invalid-extra-field",
+  );
+  await assertRejected(
+    [
+      ...pages(1),
+      {
+        name: "002.png",
+        data: makePng(2),
+        localExtra: unicodePathExtra("../../escape.png"),
+      },
+    ],
+    "ambiguous-name",
+  );
+  const malformedUnicodePath = Buffer.from([
+    0x75, 0x70, 0x02, 0x00, 0x01, 0x00,
+  ]);
+  await assertRejected(
+    [
+      ...pages(1),
+      { name: "002.png", data: makePng(2), localExtra: malformedUnicodePath },
+    ],
+    "invalid-extra-field",
+  );
+  assert.equal(
+    (
+      await inspectBuilt([
+        ...pages(1),
+        {
+          name: "002.png",
+          data: makePng(2),
+          localExtra: unicodePathExtra("002.png"),
+          centralExtra: unicodePathExtra("002.png"),
+        },
+      ])
+    ).valid,
+    true,
+    "a matching Unicode Path field is accepted",
+  );
+});
+
+test("ZIP64 disk numbers are read and must be zero", async () => {
+  const entries = (zip64Disk: number | "missing"): FixtureEntry[] => [
+    { ...pages(1)[0], zip64Disk },
+    ...pages(2).slice(1),
+  ];
+  assert.equal((await inspectBuilt(entries(0), { zip64: true })).valid, true);
+  await assertRejected(entries(1), "multi-disk", { zip64: true });
+  await assertRejected(entries("missing"), "inconsistent-directory", {
+    zip64: true,
+  });
+});
+
+test("an out-of-range ZIP64 size in a local header is reported, not thrown", async () => {
+  const huge = Buffer.alloc(20);
+  huge.writeUInt16LE(0x0001, 0);
+  huge.writeUInt16LE(16, 2);
+  huge.writeBigUInt64LE(2n ** 63n, 4);
+  huge.writeBigUInt64LE(2n ** 63n, 12);
+  await assertRejected(
+    [...pages(1), { name: "002.png", data: makePng(2), localExtra: huge }],
+    "inconsistent-directory",
+    { zip64: true },
+  );
+});
+
+test("directory entries carrying data are decompressed and verified", async () => {
+  await assertRejected(
+    [
+      ...pages(1),
+      {
+        name: "pages/",
+        data: Buffer.alloc(0),
+        compressedData: Buffer.from([0xde, 0xad, 0xbe, 0xef]),
+        crc: 0,
+      },
+    ],
+    "corrupt-data",
+  );
+  await assertRejected(
+    [
+      ...pages(1),
+      {
+        name: "pages/",
+        data: Buffer.alloc(0),
+        compressedData: deflateRawSync(Buffer.alloc(0)),
+        crc: 0x12345678,
+      },
+    ],
+    "crc-mismatch",
+  );
+  const ok = await inspectBuilt([
+    { name: "pages/", data: Buffer.alloc(0), method: 0 },
+    { name: "deflated/", data: Buffer.alloc(0), method: 8 },
+    ...pages(1, "pages/"),
+  ]);
+  assert.equal(ok.valid, true, JSON.stringify(ok.problems));
+  assert.equal(ok.contentsVerified, true);
+});
+
+test("data descriptors are parsed in each entry's own size format and checked against the central directory", async () => {
+  const described = (overrides: Partial<FixtureEntry> = {}): FixtureEntry[] =>
+    pages(2).map((p) => ({ ...p, dataDescriptor: true, ...overrides }));
+  for (const options of [{}, { zip64: true }]) {
+    const inspection = await inspectBuilt(described(), options);
+    assert.equal(inspection.valid, true, JSON.stringify(inspection.problems));
+    // No gap warnings: the descriptor length was worked out exactly.
+    assert.deepEqual(inspection.problems, []);
+  }
+  const mixed = await inspectBuilt(described({ localZip64: false }), {
+    zip64: true,
+  });
+  assert.equal(
+    mixed.valid,
+    true,
+    `32-bit descriptors in a ZIP64 archive: ${JSON.stringify(mixed.problems)}`,
+  );
+  assert.deepEqual(mixed.problems, []);
+  await assertRejected(
+    described({ descriptorCrc: 0x12345678 }),
+    "local-header-mismatch",
+  );
+  await assertRejected(
+    pages(2).map((p) => ({
+      ...p,
+      dataDescriptor: true,
+      centralFlagsXor: 0x0008,
+    })),
+    "local-header-mismatch",
+  );
+  await assertRejected(
+    pages(2).map((p) => ({ ...p, centralFlagsXor: 0x0008 })),
+    "local-header-mismatch",
   );
 });
 
@@ -739,6 +898,28 @@ test("the writer never edits in place, never overwrites, and refuses unsafe sour
         document,
       }),
     );
+  } finally {
+    await ws.cleanup();
+  }
+});
+
+test("when the written archive fails verification, the writer removes the file it created and nothing else", async () => {
+  const ws = await tempWorkspace();
+  try {
+    const source = await ws.write("source.cbz", buildZip(pages(2)));
+    const keep = await ws.write("keep.cbz", Buffer.from("unrelated"));
+    // The source fits the entry limit; the output, with ComicInfo.xml appended, does not, so verification fails.
+    await assert.rejects(
+      writeCbzWithComicInfo({
+        sourcePath: source,
+        destinationPath: ws.path("out.cbz"),
+        document: mergeComicInfo(null, { Series: "S" }).document,
+        limits: { maxEntries: 2 },
+      }),
+      /does not validate/,
+    );
+    await assert.rejects(stat(ws.path("out.cbz")), "its own output is removed");
+    assert.equal((await readFile(keep)).toString(), "unrelated");
   } finally {
     await ws.cleanup();
   }

@@ -199,7 +199,13 @@ async function inspectOpen(
   // Contents are only decompressed when the structure is sound: a bomb or overlapping archive is never inflated.
   if (verifyContents && structurallySound) {
     for (const entry of directory.entries) {
-      if (entry.isDirectory) continue;
+      // Only a physically empty entry has nothing to verify; a directory carrying any bytes is decompressed too.
+      if (
+        entry.compressedSize === 0 &&
+        entry.uncompressedSize === 0 &&
+        entry.crc32 === 0
+      )
+        continue;
       let head = Buffer.alloc(0);
       try {
         const { crc32, size } = await inflateEntry(handle, entry, (chunk) => {

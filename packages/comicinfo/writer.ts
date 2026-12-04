@@ -66,9 +66,13 @@ const FLAG_DATA_DESCRIPTOR = 0x0008;
 const FLAG_UTF8 = 0x0800;
 const MAX32 = 0xffffffff;
 
-const withoutZip64Extra = (extra: Uint8Array | undefined) =>
-  Buffer.concat(
-    (parseExtraFields(extra ?? new Uint8Array()) ?? [])
+function withoutZip64Extra(extra: Uint8Array | undefined): Buffer {
+  const records = parseExtraFields(extra ?? new Uint8Array());
+  // Inspection rejects malformed extra fields; this guards against dropping one silently if that ever changes.
+  if (!records)
+    throw new CbzWriteError("a source entry has a malformed extra field");
+  return Buffer.concat(
+    records
       .filter((r) => r.id !== 0x0001)
       .map((r) => {
         const head = Buffer.alloc(4);
@@ -77,6 +81,7 @@ const withoutZip64Extra = (extra: Uint8Array | undefined) =>
         return Buffer.concat([head, r.data]);
       }),
   );
+}
 
 function dosDateTime(date: Date): { time: number; date: number } {
   const year = Math.max(1980, date.getFullYear());
@@ -193,7 +198,9 @@ export async function writeCbzWithComicInfo(
 
   const source = await openArchive(sourcePath);
   let output: FileHandle | undefined;
-  let created = false;
+  // Identity of the file this call created. Cleanup removes the destination only while it is still that file, so a
+  // file moved into its place (or a retargeted parent link) is never deleted.
+  let created: FileIdentity | "unknown" | undefined;
   let result: WriteResult;
   try {
     const directory = await readZipDirectory(source, limits);
@@ -251,7 +258,8 @@ export async function writeCbzWithComicInfo(
     if (!comicInfoEntry) planned.push(newEntry);
 
     output = await open(destinationPath, "wx");
-    created = true;
+    created = "unknown";
+    created = identityOf(await output.stat({ bigint: true }));
     const out = new Output(output);
     const force = options.forceZip64 === true;
     for (const entry of planned) {
@@ -369,6 +377,7 @@ export async function writeCbzWithComicInfo(
     const after = await stat(sourcePath);
     if (after.size !== sourceStat.size || after.mtimeMs !== sourceStat.mtimeMs)
       throw new CbzWriteError("the source archive changed during the write");
+    await assertStillCreated(destinationPath, created);
     await verifyOutput(
       source,
       directory.entries,
@@ -377,6 +386,7 @@ export async function writeCbzWithComicInfo(
       xml,
       limits,
     );
+    await assertStillCreated(destinationPath, created);
     result = {
       destinationPath,
       sha256: out.digest(),
@@ -387,12 +397,44 @@ export async function writeCbzWithComicInfo(
     };
   } catch (error) {
     await output?.close().catch(() => {});
-    if (created) await rm(destinationPath, { force: true });
+    if (
+      created === "unknown" ||
+      (created && (await isFile(destinationPath, created)))
+    )
+      await rm(destinationPath, { force: true });
     throw error;
   } finally {
     await source.close();
   }
   return result;
+}
+
+interface FileIdentity {
+  dev: bigint;
+  ino: bigint;
+}
+
+const identityOf = (s: { dev: bigint; ino: bigint }): FileIdentity => ({
+  dev: s.dev,
+  ino: s.ino,
+});
+
+/** Whether `path` is still the file with this identity (not followed through a final symbolic link). */
+async function isFile(path: string, identity: FileIdentity): Promise<boolean> {
+  const current = await lstat(path, { bigint: true }).catch(() => undefined);
+  return (
+    current !== undefined &&
+    current.isFile() &&
+    current.dev === identity.dev &&
+    current.ino === identity.ino
+  );
+}
+
+async function assertStillCreated(path: string, identity: FileIdentity) {
+  if (!(await isFile(path, identity)))
+    throw new CbzWriteError(
+      "the destination was moved or replaced during the write; it is left untouched",
+    );
 }
 
 async function sha256OfRaw(

@@ -61,7 +61,8 @@ export type ProblemCode =
   | "comicinfo-name-case"
   | "comicinfo-page-reference"
   | "ignored-entry"
-  | "backslash-separator";
+  | "backslash-separator"
+  | "invalid-extra-field";
 
 export interface ArchiveProblem {
   code: ProblemCode;
@@ -390,6 +391,19 @@ export async function readZipDirectory(
       if (uncompressedSize === 0xffffffff) uncompressedSize = next();
       if (compressedSize === 0xffffffff) compressedSize = next();
       if (localHeaderOffset === 0xffffffff) localHeaderOffset = next();
+      if (diskStart === 0xffff) {
+        // The real disk number follows the 64-bit values; a single-disk archive has 0 there.
+        if (p + 4 > data.length)
+          throw new ZipStructureError(
+            "inconsistent-directory",
+            `entry ${i + 1} has a short ZIP64 extra field`,
+          );
+        if (data.readUInt32LE(p) !== 0)
+          throw new ZipStructureError(
+            "multi-disk",
+            `entry ${i + 1} starts on another disk`,
+          );
+      }
     }
     let name: string;
     if (flags & FLAG_UTF8) {
@@ -485,18 +499,62 @@ export function nameProblems(entry: ZipEntry): ArchiveProblem[] {
   }
   if (name.includes("\\"))
     add("backslash-separator", "uses '\\' as a path separator", "warning");
-  // Info-ZIP Unicode Path field: some extractors use it instead of the main name, so both must agree.
-  for (const record of parseExtraFields(entry.centralExtra) ?? []) {
-    if (record.id === 0x7075 && record.data.length > 5) {
-      const unicodeName = new TextDecoder("utf-8", { fatal: false }).decode(
+  for (const problem of extraFieldProblems(
+    entry.centralExtra,
+    name,
+    "central directory",
+  ))
+    add(problem.code, problem.message);
+  return problems;
+}
+
+const UNICODE_PATH_EXTRA = 0x7075;
+
+/**
+ * Checks an extra field block: its records must fill it exactly (a malformed block could hide a record from one
+ * reader and not another), and an Info-ZIP Unicode Path record, which some extractors use instead of the entry name,
+ * must be well formed and name the entry exactly.
+ */
+export function extraFieldProblems(
+  extra: Uint8Array,
+  name: string,
+  where: "central directory" | "local header",
+): { code: ProblemCode; message: string }[] {
+  const records = parseExtraFields(extra);
+  if (!records)
+    return [
+      {
+        code: "invalid-extra-field",
+        message: `has a malformed ${where} extra field`,
+      },
+    ];
+  const problems: { code: ProblemCode; message: string }[] = [];
+  for (const record of records) {
+    if (record.id !== UNICODE_PATH_EXTRA) continue;
+    // Version 1, CRC-32 of the header name, then the UTF-8 name.
+    if (record.data.length < 5 || record.data[0] !== 1) {
+      problems.push({
+        code: "invalid-extra-field",
+        message: `has a malformed Unicode Path extra field in its ${where}`,
+      });
+      continue;
+    }
+    let unicodeName: string | undefined;
+    try {
+      unicodeName = new TextDecoder("utf-8", { fatal: true }).decode(
         record.data.subarray(5),
       );
-      if (unicodeName !== name)
-        add(
-          "ambiguous-name",
-          `has a Unicode Path extra field ('${unicodeName}') that differs from its name`,
-        );
+    } catch {
+      unicodeName = undefined;
     }
+    if (unicodeName !== name)
+      problems.push({
+        code: "ambiguous-name",
+        message:
+          unicodeName === undefined
+            ? `has a Unicode Path extra field in its ${where} that is not valid UTF-8`
+            : `has a Unicode Path extra field in its ${where} ('${unicodeName}') that differs from its name`,
+      });
   }
   return problems;
 }
@@ -587,105 +645,15 @@ export async function localHeaderProblems(
   for (const entry of directory.entries) {
     const add = (code: ProblemCode, message: string) =>
       problems.push({ code, severity: "error", message, entry: entry.name });
-    if (entry.localHeaderOffset + 30 > directory.centralDirectoryOffset) {
-      add(
-        "local-header-mismatch",
-        "its local header lies outside the entry data area",
-      );
-      continue;
+    try {
+      const end = await checkLocalHeader(handle, directory, entry, add);
+      if (end !== undefined)
+        ranges.push({ start: entry.localHeaderOffset, end, name: entry.name });
+    } catch (error) {
+      // An out-of-range 64-bit value or a short read: reported, never thrown, like every other structural problem.
+      if (!(error instanceof ZipStructureError)) throw error;
+      add(error.code, error.message);
     }
-    const header = await readRange(handle, entry.localHeaderOffset, 30);
-    if (header.readUInt32LE(0) !== SIG_LOCAL) {
-      add(
-        "local-header-mismatch",
-        "has no local header at its recorded offset",
-      );
-      continue;
-    }
-    const nameLength = header.readUInt16LE(26);
-    const extraLength = header.readUInt16LE(28);
-    const dataOffset = entry.localHeaderOffset + 30 + nameLength + extraLength;
-    if (dataOffset > directory.centralDirectoryOffset) {
-      add(
-        "local-header-mismatch",
-        "its local header runs into the central directory",
-      );
-      continue;
-    }
-    const rest = await readRange(
-      handle,
-      entry.localHeaderOffset + 30,
-      nameLength + extraLength,
-    );
-    const localName = rest.subarray(0, nameLength);
-    const localExtra = Buffer.from(rest.subarray(nameLength));
-    const flags = header.readUInt16LE(6);
-    if (!Buffer.from(entry.rawName).equals(localName))
-      add(
-        "local-header-mismatch",
-        "local header name differs from the central directory name",
-      );
-    if (header.readUInt16LE(8) !== entry.method)
-      add("local-header-mismatch", "local header compression method differs");
-    if (
-      (flags & ~FLAG_DATA_DESCRIPTOR) !==
-      (entry.flags & ~FLAG_DATA_DESCRIPTOR)
-    )
-      add("local-header-mismatch", "local header flags differ");
-    if (!(flags & FLAG_DATA_DESCRIPTOR)) {
-      let localCompressed = header.readUInt32LE(18);
-      let localUncompressed = header.readUInt32LE(22);
-      if (localCompressed === 0xffffffff || localUncompressed === 0xffffffff) {
-        const zip64 = parseExtraFields(localExtra)?.find(
-          (r) => r.id === 0x0001,
-        );
-        const data =
-          zip64 &&
-          Buffer.from(
-            zip64.data.buffer,
-            zip64.data.byteOffset,
-            zip64.data.byteLength,
-          );
-        if (!data || data.length < 16) {
-          add(
-            "local-header-mismatch",
-            "local header has ZIP64 sizes without a ZIP64 extra field",
-          );
-          continue;
-        }
-        localUncompressed = u64(data, 0);
-        localCompressed = u64(data, 8);
-      }
-      if (
-        header.readUInt32LE(14) !== entry.crc32 ||
-        localCompressed !== entry.compressedSize ||
-        localUncompressed !== entry.uncompressedSize
-      ) {
-        add(
-          "local-header-mismatch",
-          "local header CRC or sizes differ from the central directory",
-        );
-      }
-    }
-    let end = dataOffset + entry.compressedSize;
-    if (flags & FLAG_DATA_DESCRIPTOR) {
-      // Optional signature, CRC, then 32- or 64-bit sizes; the central directory values are authoritative.
-      const probe =
-        end + 4 <= directory.centralDirectoryOffset
-          ? await readRange(handle, end, 4)
-          : undefined;
-      const signature = probe?.readUInt32LE(0) === SIG_DATA_DESCRIPTOR ? 4 : 0;
-      const sizes =
-        directory.zip64 || entry.compressedSize >= 0xffffffff ? 16 : 8;
-      end += signature + 4 + sizes;
-    }
-    if (end > directory.centralDirectoryOffset) {
-      add("local-header-mismatch", "its data runs into the central directory");
-      continue;
-    }
-    entry.dataOffset = dataOffset;
-    entry.localExtra = localExtra;
-    ranges.push({ start: entry.localHeaderOffset, end, name: entry.name });
   }
   ranges.sort((a, b) => a.start - b.start);
   // Bytes before the first entry make the file readable as something else too (polyglot or self-extracting archive).
@@ -722,6 +690,148 @@ export async function localHeaderProblems(
     });
   }
   return problems;
+}
+
+/** Checks one local header; returns the end of the entry's data (and descriptor), or undefined when it is unusable. */
+async function checkLocalHeader(
+  handle: FileHandle,
+  directory: ZipDirectory,
+  entry: ZipEntry,
+  add: (code: ProblemCode, message: string) => void,
+): Promise<number | undefined> {
+  if (entry.localHeaderOffset + 30 > directory.centralDirectoryOffset) {
+    add(
+      "local-header-mismatch",
+      "its local header lies outside the entry data area",
+    );
+    return undefined;
+  }
+  const header = await readRange(handle, entry.localHeaderOffset, 30);
+  if (header.readUInt32LE(0) !== SIG_LOCAL) {
+    add("local-header-mismatch", "has no local header at its recorded offset");
+    return undefined;
+  }
+  const nameLength = header.readUInt16LE(26);
+  const extraLength = header.readUInt16LE(28);
+  const dataOffset = entry.localHeaderOffset + 30 + nameLength + extraLength;
+  if (dataOffset > directory.centralDirectoryOffset) {
+    add(
+      "local-header-mismatch",
+      "its local header runs into the central directory",
+    );
+    return undefined;
+  }
+  const rest = await readRange(
+    handle,
+    entry.localHeaderOffset + 30,
+    nameLength + extraLength,
+  );
+  const localName = rest.subarray(0, nameLength);
+  const localExtra = Buffer.from(rest.subarray(nameLength));
+  const flags = header.readUInt16LE(6);
+  if (!Buffer.from(entry.rawName).equals(localName))
+    add(
+      "local-header-mismatch",
+      "local header name differs from the central directory name",
+    );
+  const extraProblems = extraFieldProblems(
+    localExtra,
+    entry.name,
+    "local header",
+  );
+  for (const problem of extraProblems) add(problem.code, problem.message);
+  const records = parseExtraFields(localExtra);
+  if (!records) return undefined;
+  const localZip64 = records.find((r) => r.id === 0x0001);
+  if (header.readUInt16LE(8) !== entry.method)
+    add("local-header-mismatch", "local header compression method differs");
+  if (flags !== entry.flags)
+    add("local-header-mismatch", "local header flags differ");
+  if (!(flags & FLAG_DATA_DESCRIPTOR)) {
+    let localCompressed = header.readUInt32LE(18);
+    let localUncompressed = header.readUInt32LE(22);
+    if (localCompressed === 0xffffffff || localUncompressed === 0xffffffff) {
+      const data =
+        localZip64 &&
+        Buffer.from(
+          localZip64.data.buffer,
+          localZip64.data.byteOffset,
+          localZip64.data.byteLength,
+        );
+      if (!data || data.length < 16) {
+        add(
+          "local-header-mismatch",
+          "local header has ZIP64 sizes without a ZIP64 extra field",
+        );
+        return undefined;
+      }
+      localUncompressed = u64(data, 0);
+      localCompressed = u64(data, 8);
+    }
+    if (
+      header.readUInt32LE(14) !== entry.crc32 ||
+      localCompressed !== entry.compressedSize ||
+      localUncompressed !== entry.uncompressedSize
+    ) {
+      add(
+        "local-header-mismatch",
+        "local header CRC or sizes differ from the central directory",
+      );
+    }
+  }
+  let end = dataOffset + entry.compressedSize;
+  if (end > directory.centralDirectoryOffset) {
+    add("local-header-mismatch", "its data runs into the central directory");
+    return undefined;
+  }
+  if (flags & FLAG_DATA_DESCRIPTOR) {
+    const available = Math.min(24, directory.centralDirectoryOffset - end);
+    const tail =
+      available > 0 ? await readRange(handle, end, available) : Buffer.alloc(0);
+    const length = dataDescriptorLength(tail, entry, localZip64 !== undefined);
+    if (length === undefined) {
+      add(
+        "local-header-mismatch",
+        "its data descriptor is missing or differs from the central directory",
+      );
+      return undefined;
+    }
+    end += length;
+  }
+  entry.dataOffset = dataOffset;
+  entry.localExtra = localExtra;
+  return end;
+}
+
+/**
+ * Length of the data descriptor at the start of `tail`, or undefined when no layout matches the central directory.
+ * The descriptor has an optional signature, the CRC-32 and both sizes, 64-bit when the local header carries a ZIP64
+ * extra field (APPNOTE 4.3.9). Writers disagree on both points, so every layout is tried, the expected one first, and
+ * accepted only when its CRC-32 and sizes equal the central directory's.
+ */
+function dataDescriptorLength(
+  tail: Buffer,
+  entry: ZipEntry,
+  zip64: boolean,
+): number | undefined {
+  for (const width of zip64 ? [8, 4] : [4, 8]) {
+    for (const signature of [4, 0]) {
+      const length = signature + 4 + 2 * width;
+      if (length > tail.length) continue;
+      if (signature && tail.readUInt32LE(0) !== SIG_DATA_DESCRIPTOR) continue;
+      const size = (offset: number) =>
+        width === 8
+          ? tail.readBigUInt64LE(offset)
+          : BigInt(tail.readUInt32LE(offset));
+      if (
+        tail.readUInt32LE(signature) === entry.crc32 &&
+        size(signature + 4) === BigInt(entry.compressedSize) &&
+        size(signature + 4 + width) === BigInt(entry.uncompressedSize)
+      )
+        return length;
+    }
+  }
+  return undefined;
 }
 
 /** Streams an entry's raw (still compressed) data. Requires `dataOffset` from `localHeaderProblems`. */

@@ -250,11 +250,101 @@ test("unknown elements and attributes are listed, not lost; invalid values keep 
     [
       ["Volume", "two"],
       ["Manga", "Sometimes"],
+      ["Series[2]", "Duplicate"],
       ["Pages/Page[2]", ""],
       ["CommunityRating", "4.125"],
     ],
   );
   assert.ok(validateComicInfo(document).length >= 9);
+});
+
+test("attributes, forbidden children, stray text and duplicates are kept as evidence, so a write must drop them explicitly", () => {
+  const document = parsed(`<ComicInfo>stray
+    <Series UserNote="keep">S</Series><Series>Second</Series>
+    <Pages>loose<Page Image="0">inside<Extra Kind="k">keep <b>this</b></Extra></Page></Pages>
+  </ComicInfo>`);
+  assert.equal(document.fields.Series, "S");
+  assert.deepEqual(
+    document.unknown.map((u) => [u.path, u.value.trim()]),
+    [
+      ["#text", "stray"],
+      ["Series@UserNote", "keep"],
+      ["Pages#text", "loose"],
+      ["Pages/Page[1]#text", "inside"],
+      ["Pages/Page[1]/Extra@Kind", "k"],
+      ["Pages/Page[1]/Extra", "keep this"],
+    ],
+  );
+  assert.deepEqual(
+    document.invalid.map((i) => [i.path, i.raw]),
+    [["Series[2]", "Second"]],
+  );
+  assert.deepEqual(document.pages, [{ Image: 0 }]);
+  assert.throws(() => serializeComicInfo(document), ComicInfoValidationError);
+  const merged = mergeComicInfo(document, { Number: "1" }).document;
+  assert.throws(
+    () => serializeComicInfo(merged),
+    ComicInfoValidationError,
+    "a merge carries the evidence over",
+  );
+  const { dropped } = withoutUnrepresentable(merged);
+  assert.deepEqual(
+    dropped.map((d) => d.path),
+    [
+      "#text",
+      "Series@UserNote",
+      "Pages#text",
+      "Pages/Page[1]#text",
+      "Pages/Page[1]/Extra@Kind",
+      "Pages/Page[1]/Extra",
+      "Series[2]",
+    ],
+  );
+  assert.deepEqual(
+    parsed("<ComicInfo>\n  <Series>S</Series>\n</ComicInfo>").unknown,
+    [],
+    "whitespace between elements is not evidence",
+  );
+});
+
+test("the strict validator resolves namespaces at every depth and decodes like the reader", () => {
+  for (const xml of [
+    `<ComicInfo xmlns="urn:other"><Series>S</Series></ComicInfo>`,
+    `<ComicInfo><Series xmlns="urn:other">S</Series></ComicInfo>`,
+    `<ComicInfo><Pages><p:Page xmlns:p="urn:other" Image="0"/></Pages></ComicInfo>`,
+    `<ComicInfo xmlns:o="urn:other"><Pages><Page Image="0" o:Image="1"/></Pages></ComicInfo>`,
+  ]) {
+    assert.ok(
+      validateComicInfoXml(utf8(xml)).some((p) =>
+        p.message.includes("namespace"),
+      ),
+      xml,
+    );
+  }
+  assert.deepEqual(
+    validateComicInfoXml(
+      utf8(
+        `<ComicInfo xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="ComicInfo.xsd"><Series>S</Series></ComicInfo>`,
+      ),
+    ),
+    [],
+  );
+  const xml = `<?xml version="1.0" encoding="utf-16"?><ComicInfo><Series>進撃</Series></ComicInfo>`;
+  const le = Buffer.from(xml, "utf16le");
+  assert.deepEqual(
+    validateComicInfoXml(Buffer.concat([Buffer.from([0xff, 0xfe]), le])),
+    [],
+  );
+  assert.deepEqual(validateComicInfoXml(Buffer.from(le).swap16()), []);
+  assert.deepEqual(
+    validateComicInfoXml(
+      Buffer.from(
+        '<?xml version="1.0" encoding="ISO-8859-1"?><ComicInfo><Series>Café</Series></ComicInfo>',
+        "latin1",
+      ),
+    ),
+    [],
+  );
 });
 
 test("DTDs and entities are refused (XXE, billion laughs); malformed XML and wrong roots are invalid", () => {

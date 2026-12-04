@@ -190,16 +190,35 @@ export function parseComicInfo(
   let failure: ComicInfoParseResult | undefined;
   let depth = 0;
   let rootSeen = false;
-  // State of the element being read at depth 2 (a ComicInfo child) and inside Pages.
+  // State of the element being read at depth 2 (a ComicInfo child), of the current Page, and of an element the
+  // schema does not allow inside Pages or a Page (captured whole, as text, so it is never dropped silently).
   let field:
     { name: string; text: string; hasChildElements: boolean } | undefined;
   let inPages = false;
   let pageIndex = 0;
-  let pageCaptured: { path: string; text: string } | undefined;
-  const seen = new Set<string>();
+  let pagePath: string | undefined;
+  let captured: { path: string; text: string; depth: number } | undefined;
+  const occurrences = new Map<string, number>();
 
   const fail = (result: ComicInfoParseResult) => {
     failure ??= result;
+  };
+  const unknownAttributes = (tag: SaxesTagPlain, path: string) => {
+    for (const [attribute, value] of Object.entries(tag.attributes)) {
+      if (!isNamespaceAttribute(attribute))
+        document.unknown.push({ path: `${path}@${attribute}`, value });
+    }
+  };
+  const addText = (text: string) => {
+    if (captured) captured.text += text;
+    else if (field && depth >= 2) field.text += text;
+    else if (text.trim() !== "") {
+      // ComicInfo, Pages and Page have element-only content: stray text is kept as an unknown item.
+      const parent =
+        depth === 1 ? "" : depth === 2 && inPages ? "Pages" : pagePath;
+      if (parent !== undefined)
+        document.unknown.push({ path: `${parent}#text`, value: text });
+    }
   };
 
   parser.on("doctype", () =>
@@ -214,6 +233,7 @@ export function parseComicInfo(
   parser.on("opentag", (tag: SaxesTagPlain) => {
     depth++;
     const name = localName(tag.name);
+    if (captured) return;
     if (depth === 1) {
       rootSeen = true;
       if (name !== "ComicInfo")
@@ -221,71 +241,64 @@ export function parseComicInfo(
           status: "invalid",
           reason: `root element is <${tag.name}>, not <ComicInfo>`,
         });
-      for (const attribute of Object.keys(tag.attributes)) {
+      for (const [attribute, value] of Object.entries(tag.attributes)) {
         if (!isNamespaceAttribute(attribute))
-          document.unknown.push({
-            path: `@${attribute}`,
-            value: tag.attributes[attribute],
-          });
+          document.unknown.push({ path: `@${attribute}`, value });
       }
       return;
     }
     if (depth === 2) {
-      if (seen.has(name) && (FIELD_KIND.has(name) || name === "Pages")) {
+      const count = (occurrences.get(name) ?? 0) + 1;
+      occurrences.set(name, count);
+      if (count > 1 && (FIELD_KIND.has(name) || name === "Pages")) {
         warnings.push(
           `<${name}> appears more than once; the first occurrence is used`,
         );
+        // Kept as an invalid item, so writing the document requires an explicit, reported drop.
         field = {
-          name: `#duplicate:${name}`,
+          name: `#duplicate:${name}[${count}]`,
           text: "",
           hasChildElements: false,
         };
         return;
       }
-      seen.add(name);
       if (name === "Pages") {
         inPages = true;
         document.pages = [];
-        for (const attribute of Object.keys(tag.attributes)) {
-          if (!isNamespaceAttribute(attribute))
-            document.unknown.push({
-              path: `Pages@${attribute}`,
-              value: tag.attributes[attribute],
-            });
-        }
+        unknownAttributes(tag, "Pages");
         return;
       }
       field = { name, text: "", hasChildElements: false };
+      unknownAttributes(tag, name);
       return;
     }
     if (depth === 3 && inPages) {
       if (name !== "Page") {
-        pageCaptured = { path: `Pages/${name}`, text: "" };
+        captured = { path: `Pages/${name}`, text: "", depth };
+        unknownAttributes(tag, captured.path);
         return;
       }
       pageIndex++;
+      pagePath = `Pages/Page[${pageIndex}]`;
       readPage(tag, pageIndex, document);
+      return;
+    }
+    if (depth === 4 && pagePath) {
+      captured = { path: `${pagePath}/${name}`, text: "", depth };
+      unknownAttributes(tag, captured.path);
       return;
     }
     if (field) field.hasChildElements = true;
   });
-  parser.on("text", (text) => {
-    if (field && depth === 2) field.text += text;
-    if (pageCaptured) pageCaptured.text += text;
-  });
-  parser.on("cdata", (text) => {
-    if (field && depth === 2) field.text += text;
-    if (pageCaptured) pageCaptured.text += text;
-  });
+  parser.on("text", addText);
+  parser.on("cdata", addText);
   parser.on("closetag", () => {
-    if (depth === 3 && pageCaptured) {
-      document.unknown.push({
-        path: pageCaptured.path,
-        value: pageCaptured.text,
-      });
-      pageCaptured = undefined;
-    }
-    if (depth === 2) {
+    if (captured && depth === captured.depth) {
+      document.unknown.push({ path: captured.path, value: captured.text });
+      captured = undefined;
+    } else if (depth === 3 && pagePath) {
+      pagePath = undefined;
+    } else if (depth === 2) {
       if (inPages) inPages = false;
       else if (field) finishField(field, document);
       field = undefined;
@@ -307,7 +320,15 @@ function finishField(
   field: { name: string; text: string; hasChildElements: boolean },
   document: ComicInfoDocument,
 ) {
-  if (field.name.startsWith("#duplicate:")) return;
+  if (field.name.startsWith("#duplicate:")) {
+    document.invalid.push({
+      path: field.name.slice("#duplicate:".length),
+      raw: field.text,
+      reason:
+        "a repeated element (the schema allows one; the first occurrence is used)",
+    });
+    return;
+  }
   const kind = FIELD_KIND.get(field.name);
   if (!kind) {
     document.unknown.push({ path: field.name, value: field.text });
@@ -529,6 +550,11 @@ export function validateComicInfo(
   return problems;
 }
 
+const ALLOWED_ATTRIBUTE_NAMESPACES = new Set([
+  "http://www.w3.org/2000/xmlns/",
+  "http://www.w3.org/2001/XMLSchema-instance",
+]);
+
 /**
  * Validates serialized ComicInfo.xml strictly against the pinned schema: root <ComicInfo>, only schema elements in
  * schema order, each at most once, no unknown attributes, and every value of its type.
@@ -545,30 +571,50 @@ export function validateComicInfoXml(bytes: Uint8Array): ValidationProblem[] {
   const problems = validateComicInfo(parsed.document);
   for (const warning of parsed.warnings)
     problems.push({ path: "", message: warning });
-  // Element order and namespaces: re-read the element sequence.
-  const parser = new SaxesParser({ xmlns: false });
+  // Element order and namespaces: re-read the document with namespaces resolved. The pinned XSD has no target
+  // namespace, so every element must be in no namespace; attributes may only be namespace declarations or xsi:*.
+  const decoded = decodeXml(bytes);
+  if ("error" in decoded)
+    return [...problems, { path: "", message: decoded.error }];
+  const parser = new SaxesParser({ xmlns: true });
   const order: string[] = [];
   let depth = 0;
+  parser.on("error", (error) => {
+    problems.push({ path: "", message: error.message });
+  });
   parser.on("opentag", (tag) => {
     depth++;
-    if (depth === 1 && tag.name !== "ComicInfo")
+    if (depth === 1 && tag.local !== "ComicInfo")
       problems.push({
         path: tag.name,
         message: "root must be an unprefixed <ComicInfo>",
       });
-    if (depth === 2) {
-      if (tag.name.includes(":"))
+    if (tag.uri !== "" || tag.prefix !== "")
+      problems.push({
+        path: tag.name,
+        message:
+          "must not carry a namespace or prefix (the schema has no target namespace)",
+      });
+    for (const attribute of Object.values(tag.attributes)) {
+      if (
+        attribute.uri !== "" &&
+        !ALLOWED_ATTRIBUTE_NAMESPACES.has(attribute.uri)
+      )
         problems.push({
-          path: tag.name,
-          message: "must not carry a namespace prefix",
+          path: `${tag.name}@${attribute.name}`,
+          message: "is in a namespace the schema does not allow",
         });
-      order.push(tag.name);
     }
+    if (depth === 2) order.push(tag.local);
   });
   parser.on("closetag", () => {
     depth--;
   });
-  parser.write(new TextDecoder().decode(bytes)).close();
+  try {
+    parser.write(decoded.text).close();
+  } catch (error) {
+    problems.push({ path: "", message: (error as Error).message });
+  }
   let last = -1;
   for (const name of order) {
     const position = ELEMENT_ORDER.indexOf(name);
