@@ -142,7 +142,7 @@ The base commit is the pull request base, or the previous `main` for a push. A m
 Verified on 3 December 2026 with `gh api repos/jlicata89/manga-tracker/rulesets`:
 
 - `Main-1` (active, no bypass): blocks deleting `main` and force pushes.
-- `Main-2` (active; the repository admin role may bypass): changes reach `main` only through a pull request with one approving review, and the checks `Detect application` and `Static and unit validation` must pass.
+- `Main-2` (active): for anyone without bypass, changes reach `main` only through a pull request with one approving review, and the checks `Detect application` and `Static and unit validation` must pass.
 - `Copilot review for default branch` (active): requests a Copilot review on pull requests.
 
-Because the owner holds the admin role, the owner can merge their own pull request. Agents never merge; see AGENTS.md.
+`Main-2` lets the repository admin role bypass it always (`bypass_mode: always`). The owner holds that role, so the owner can merge their own pull request without a second approver, and can also push to `main` directly. Anything using the owner's `gh` login has the same power, so the rule that agents never merge or push to `main` rests on AGENTS.md and agent permissions, not on the ruleset.

@@ -214,6 +214,26 @@ Changes:
 - Replaced `docs/software-factory.md` with `docs/validation.md`, which keeps validation, isolation, stale cleanup, validation account, CI and the verified `main` rulesets.
 - Updated `.github/workflows/validate.yml`, `.gitattributes`, `AGENTS.md` and `CLAUDE.md`.
 
-The outstanding Software Factory items in the entries above (the detached-snapshot re-run and issue #11) no longer apply. No migration.
+The outstanding Software Factory items in the entries above (the detached-snapshot re-run and issue #11) no longer apply. No migration; rollback is reverting the commit.
 
-Next authorized step: the owner merges PR #13 (Phase 2 acceptance) and decides whether to authorize Phase 3, starting with MANGA-003 (issue #4).
+Validation of the renamed entry point on `46ac5ef`, run locally on 3 December:
+
+| Command | Result |
+|---|---|
+| `scripts/validate.ps1 -Stage Static` | Passed (`npm ci`, `npm run check`, `npm run build`) |
+| `scripts/validate.ps1 -Stage Unit` | 26/26 passed |
+| `scripts/validate.ps1 -Stage GuardSelfTest` | 40/40 cases as expected |
+| `scripts/tests/validate.cleanup.tests.ps1` | 47/47 passed (throwaway Docker projects only) |
+| PowerShell parse of both scripts | 0 errors |
+| GitHub Actions on PR #14 | `Detect application` and `Static and unit validation` passed |
+
+Not run: the full Integration stage (Compose stack, integration suites, Playwright, restart check), because the change touches only comments, messages and the doc path in that code.
+
+Review: Copilot reported one P3 finding (this entry lacked validation results and status), corrected here. The implementer (Claude Code) also self-checked the change, which is not an independent review. Independent review by the owner or another provider is still required.
+
+Outstanding:
+- Owner review and merge of PR #14.
+- The owner updates `.claude/settings.json`: two `ask` rules name the removed `.factory/config.json` and `scripts/factory-validate.ps1`, and agents cannot edit that file.
+- Factory labels and the factory sections in issues #4 to #9 and #11 remain on GitHub.
+
+Next authorized step: after PR #14, the owner merges PR #13 (Phase 2 acceptance; its `AGENT_PROGRESS.md` entry will need a trivial conflict resolution), then decides whether to authorize Phase 3, starting with MANGA-003 (issue #4).
