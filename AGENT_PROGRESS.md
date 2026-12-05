@@ -492,7 +492,7 @@ Benchmark (`tests/library-scan.integration.ts`, isolated stack: API container `n
 | Heap after GC at each tenth | 13 MiB at every tenth (growth 0 MiB; the test fails at 64 MiB) |
 | Peak RSS | 295 MiB |
 
-There is no speed target; these figures describe this machine only. The benchmark takes about 6 of the 10 minutes the Integration stage allows its suites. `LIBRARY_BENCH_FILES` lowers the count; whether to make the benchmark opt-in is an open owner decision.
+There is no speed target; these figures describe this machine only. The benchmark takes about 6 of the 10 minutes the Integration stage allows its suites. Owner decision (5 December 2026): the full 100,000-file benchmark stays in every Integration validation, so a change that raises the scanner's memory use is caught during testing. It is test-only and never runs in the deployed application.
 
 Migration impact: additive. Rollback is reverting the code and, after a backup, dropping the four new tables (`docs/library-scanner.md`). No library file is ever written.
 
