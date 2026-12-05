@@ -88,7 +88,7 @@ Mount library directories read-only into the worker and API containers (for exam
   - the grace period and restore, offline and empty-mount roots, the mass-disappearance hold, unreadable directories, resume after a simulated crash and dry runs;
   - the benchmark.
 
-The benchmark generates 100,000 small synthetic CBZ files (1,000 directories of 100). It scans them, measuring heap after garbage collection at each tenth, then rescans incrementally. It fails if the heap grows by 64 MiB or more between the first and last tenth. `LIBRARY_BENCH_FILES` changes the count. Results are recorded in AGENT_PROGRESS.md with their environment; there is no speed target.
+The benchmark generates 100,000 small synthetic CBZ files (1,000 directories of 100). It scans them, measuring heap after garbage collection at each tenth, then rescans incrementally. It fails if the heap grows by 64 MiB or more between the first and last tenth, or if the heap after garbage collection reaches 32 MiB at any tenth (it was 13 MiB when the ceiling was set). The benchmark runs in every Integration validation, by owner decision, so a change that raises memory use fails testing. `LIBRARY_BENCH_FILES` changes the count. Results are recorded in AGENT_PROGRESS.md with their environment; there is no speed target.
 
 ## Rollback
 

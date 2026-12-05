@@ -369,6 +369,8 @@ test("a dry run reports what a scan would do without indexing anything", async (
 });
 
 const benchmarkFiles = Number(process.env.LIBRARY_BENCH_FILES ?? 100_000);
+/** Most heap, after garbage collection, the scanner may use at any tenth of the benchmark. */
+const HEAP_CEILING_MIB = 32;
 test(
   `benchmark: ${benchmarkFiles.toLocaleString("en")} synthetic files scan without unbounded memory growth`,
   { timeout: 20 * 60_000 },
@@ -445,6 +447,13 @@ test(
     assert.ok(
       growth < 64,
       `heap grew ${growth.toFixed(1)} MiB between the first and last tenth of the scan`,
+    );
+    // A fixed ceiling as well, so a change that raises memory use evenly (no growth, higher level) also fails.
+    // The heap after GC was 13 MiB at every tenth when the ceiling was set (5 December 2026).
+    const peakHeap = Math.max(...heap.map((h) => h.heapMiB));
+    assert.ok(
+      peakHeap < HEAP_CEILING_MIB,
+      `heap after GC reached ${peakHeap.toFixed(1)} MiB (ceiling ${HEAP_CEILING_MIB} MiB)`,
     );
   },
 );

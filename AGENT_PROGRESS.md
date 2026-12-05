@@ -494,6 +494,29 @@ Benchmark (`tests/library-scan.integration.ts`, isolated stack: API container `n
 
 There is no speed target; these figures describe this machine only. The benchmark takes about 6 of the 10 minutes the Integration stage allows its suites. Owner decision (5 December 2026): the full 100,000-file benchmark stays in every Integration validation, so a change that raises the scanner's memory use is caught during testing. It is test-only and never runs in the deployed application.
 
+Fixed memory ceiling (owner request, 5 December): the benchmark also fails if the heap after garbage collection reaches 32 MiB at any tenth (`HEAP_CEILING_MIB`), so a change that raises memory use evenly fails testing too. The growth check stays.
+
+Revalidation with the ceiling: `scripts/validate.ps1 -Stage All` passed (exit 0).
+
+| Step | Result |
+|---|---|
+| Static | Passed |
+| Unit | 84 passed, 1 skipped |
+| Guard self-test | 40 of 40 cases as expected |
+| Integration suites | 44/44 passed, 328 s |
+| Playwright | 9 passed |
+| Restart check and teardown of `mtval-20261205040446-c6f591` | Passed; the live `manga-tracker` containers were untouched |
+
+This run also covered the `LIBRARY_SCAN_INTERVAL_MS` Compose line.
+
+| Benchmark measure | Result |
+|---|---|
+| Generation | 40.8 s |
+| First scan | 256.8 s, about 389 files/s |
+| Incremental rescan | 21.7 s |
+| Heap after GC at each tenth | 13 MiB throughout (ceiling 32 MiB) |
+| Peak RSS | 297 MiB |
+
 Migration impact: additive. Rollback is reverting the code and, after a backup, dropping the four new tables (`docs/library-scanner.md`). No library file is ever written.
 
 Review: not yet independently reviewed. The implementer (Claude Code) is not an independent reviewer.
