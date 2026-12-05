@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
-import { readFile, stat, writeFile } from "node:fs/promises";
+import { readdir, readFile, stat, writeFile } from "node:fs/promises";
 import { deflateRawSync } from "node:zlib";
 import {
   CbzWriteError,
@@ -1002,7 +1002,7 @@ test("the writer never edits in place, never overwrites, and refuses unsafe sour
   }
 });
 
-test("when the written archive fails verification, the writer removes the file it created and nothing else", async () => {
+test("a failed write never creates the destination and leaves no staging behind", async () => {
   const ws = await tempWorkspace();
   try {
     const source = await ws.write("source.cbz", buildZip(pages(2)));
@@ -1017,8 +1017,159 @@ test("when the written archive fails verification, the writer removes the file i
       }),
       /does not validate/,
     );
-    await assert.rejects(stat(ws.path("out.cbz")), "its own output is removed");
+    assert.deepEqual(
+      (await readdir(ws.dir)).sort(),
+      ["keep.cbz", "source.cbz"],
+      "no destination and no staging directory",
+    );
     assert.equal((await readFile(keep)).toString(), "unrelated");
+
+    await writeCbzWithComicInfo({
+      sourcePath: source,
+      destinationPath: ws.path("out.cbz"),
+      document: mergeComicInfo(null, { Series: "S" }).document,
+    });
+    assert.deepEqual(
+      (await readdir(ws.dir)).sort(),
+      ["keep.cbz", "out.cbz", "source.cbz"],
+      "a successful write leaves only the destination",
+    );
+  } finally {
+    await ws.cleanup();
+  }
+});
+
+test("a file that appears at the destination during the write is never replaced or deleted", async () => {
+  const ws = await tempWorkspace();
+  try {
+    // Large enough that writing and verifying take far longer than noticing the staging directory.
+    const big = Array.from({ length: 12 }, (_, i): FixtureEntry => ({
+      name: `${String(i + 1).padStart(3, "0")}.png`,
+      data: Buffer.concat([makePng(i + 1), randomBytes(2 * 1024 * 1024)]),
+      method: 0,
+    }));
+    const source = await ws.write("source.cbz", buildZip(big));
+    const destination = ws.path("out.cbz");
+    const writing = writeCbzWithComicInfo({
+      sourcePath: source,
+      destinationPath: destination,
+      document: mergeComicInfo(null, { Series: "S" }).document,
+    });
+    const settled = writing.then(
+      () => "resolved",
+      () => "rejected",
+    );
+    let raced = false;
+    while (!raced) {
+      const names = await readdir(ws.dir);
+      if (names.some((n) => n.startsWith(".comicinfo-staging-"))) {
+        await writeFile(destination, "someone else's file", { flag: "wx" });
+        raced = true;
+      } else if (
+        (await Promise.race([settled, Promise.resolve("pending")])) !==
+        "pending"
+      ) {
+        break;
+      }
+    }
+    assert.ok(
+      raced,
+      "the staging directory was observed before the write finished",
+    );
+    await assert.rejects(writing, /appeared during the write/);
+    assert.equal(
+      (await readFile(destination)).toString(),
+      "someone else's file",
+    );
+    assert.deepEqual(
+      (await readdir(ws.dir)).sort(),
+      ["out.cbz", "source.cbz"],
+      "staging is removed",
+    );
+  } finally {
+    await ws.cleanup();
+  }
+});
+
+test("the writer refuses to lose source ComicInfo items silently, even for a document built without merging", async () => {
+  const ws = await tempWorkspace();
+  try {
+    const source = await ws.write(
+      "source.cbz",
+      buildZip([
+        ...pages(2),
+        comicInfo(
+          "<ComicInfo><Series>S</Series><Tags>action</Tags><Year>soon</Year></ComicInfo>",
+        ),
+      ]),
+    );
+    const original = await readFile(source);
+    // A replacement document built directly: it has no unknown or invalid items of its own.
+    const replacement = { fields: { Series: "S2" }, unknown: [], invalid: [] };
+    await assert.rejects(
+      writeCbzWithComicInfo({
+        sourcePath: source,
+        destinationPath: ws.path("refused.cbz"),
+        document: replacement,
+      }),
+      /source ComicInfo\.xml holds items .*\(Tags, Year\).*dropUnrepresentable/,
+    );
+    await assert.rejects(stat(ws.path("refused.cbz")));
+    const result = await writeCbzWithComicInfo({
+      sourcePath: source,
+      destinationPath: ws.path("out.cbz"),
+      document: replacement,
+      dropUnrepresentable: true,
+    });
+    assert.deepEqual(
+      result.dropped.map((d) => d.path),
+      ["Tags", "Year"],
+    );
+    const written = (await inspectCbz(result.destinationPath)).comicInfo
+      .document!;
+    assert.deepEqual(written.fields, { Series: "S2" });
+    assert.deepEqual(written.unknown, []);
+    assert.deepEqual(await readFile(source), original, "the source keeps them");
+
+    // A merged document carries the same items: each is reported once.
+    const merged = mergeComicInfo(
+      (await inspectCbz(source)).comicInfo.document!,
+      { Number: "1" },
+    ).document;
+    const mergedResult = await writeCbzWithComicInfo({
+      sourcePath: source,
+      destinationPath: ws.path("merged.cbz"),
+      document: merged,
+      dropUnrepresentable: true,
+    });
+    assert.deepEqual(
+      mergedResult.dropped.map((d) => d.path),
+      ["Tags", "Year"],
+    );
+
+    // An unreadable source ComicInfo.xml is replaced as a whole: that too must be explicit.
+    const unreadable = await ws.write(
+      "unreadable.cbz",
+      buildZip([...pages(2), comicInfo("<ComicInfo><Series>")]),
+    );
+    await assert.rejects(
+      writeCbzWithComicInfo({
+        sourcePath: unreadable,
+        destinationPath: ws.path("unreadable-refused.cbz"),
+        document: replacement,
+      }),
+      /source ComicInfo\.xml holds items .*\(ComicInfo\.xml\)/,
+    );
+    const replaced = await writeCbzWithComicInfo({
+      sourcePath: unreadable,
+      destinationPath: ws.path("unreadable-out.cbz"),
+      document: replacement,
+      dropUnrepresentable: true,
+    });
+    assert.deepEqual(
+      replaced.dropped.map((d) => d.path),
+      ["ComicInfo.xml"],
+    );
   } finally {
     await ws.cleanup();
   }

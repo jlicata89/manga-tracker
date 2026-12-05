@@ -1,6 +1,15 @@
 import { createHash } from "node:crypto";
-import { lstat, open, realpath, rm, type FileHandle } from "node:fs/promises";
-import { basename, dirname, resolve } from "node:path";
+import {
+  link,
+  lstat,
+  mkdtemp,
+  open,
+  realpath,
+  rmdir,
+  unlink,
+  type FileHandle,
+} from "node:fs/promises";
+import { basename, dirname, join, resolve } from "node:path";
 import { crc32, deflateRawSync } from "node:zlib";
 import {
   parseComicInfo,
@@ -10,7 +19,12 @@ import {
   type InvalidValue,
   type UnknownItem,
 } from "./comicinfo.ts";
-import { findComicInfoEntry, inspectCbz, inspectHandle } from "./inspect.ts";
+import {
+  findComicInfoEntry,
+  inspectCbz,
+  inspectHandle,
+  type CbzInspection,
+} from "./inspect.ts";
 import {
   DEFAULT_ZIP_LIMITS,
   localHeaderProblems,
@@ -148,9 +162,10 @@ function zip64Extra(values: number[]): Buffer {
  * Writes a new CBZ at `destinationPath` holding every entry of `sourcePath` with its compressed bytes, names, order,
  * timestamps and attributes unchanged, plus the given ComicInfo.xml: it replaces the root ComicInfo.xml in place in the
  * entry order, or is appended when the source has none. The source must inspect as valid with its contents verified.
- * The output is created exclusively, synced, and re-read: its page entries must match the source byte for byte and
- * its ComicInfo.xml must equal the written document. On any failure the partial output is removed and nothing else
- * is touched.
+ * The output is written to a private staging directory next to the destination, synced, and re-read: its page entries
+ * must match the source byte for byte and its ComicInfo.xml must equal the written document. Only then is it published
+ * by a hard link, which fails rather than replace anything at the destination. Cleanup touches only the staging
+ * directory this call created; the destination path is never deleted.
  */
 export async function writeCbzWithComicInfo(
   options: WriteOptions,
@@ -164,7 +179,9 @@ export async function writeCbzWithComicInfo(
       "the destination is the source archive; archives are never edited in place",
     );
   }
-  const existing = await lstat(destinationPath).catch(() => undefined);
+  const existing = await lstat(
+    resolve(destinationDirectory, basename(destinationPath)),
+  ).catch(() => undefined);
   if (existing)
     throw new CbzWriteError(
       "the destination already exists; it is never overwritten",
@@ -187,9 +204,11 @@ export async function writeCbzWithComicInfo(
   // change to the opened file itself is caught by comparing its size and modification time.
   const source = await openArchive(sourcePath);
   let output: FileHandle | undefined;
-  // Identity of the file this call created. Cleanup removes the destination only while it is still that file, so a
-  // file moved into its place (or a retargeted parent link) is never deleted.
-  let created: FileIdentity | "unknown" | undefined;
+  // Partial output lives only in a staging directory this call creates (mkdtemp: a fresh, private name) next to the
+  // destination, so publishing is a same-filesystem link and cleanup never has to touch the destination path.
+  let staging: string | undefined;
+  let staged: string | undefined;
+  const target = join(destinationDirectory, basename(destinationPath));
   let result: WriteResult;
   try {
     const sourceStat = await source.stat({ bigint: true });
@@ -213,6 +232,20 @@ export async function writeCbzWithComicInfo(
       throw new CbzWriteError(
         "Manga=YesAndRightToLeft is written only for a confirmed right-to-left manga (confirmedRightToLeft)",
       );
+    }
+    // The new ComicInfo.xml replaces the source's: anything in it that the pinned schema cannot represent is lost from
+    // the copy, whether or not the caller's document still mentions it. That loss must be explicit and reported.
+    const sourceItems = sourceUnrepresentable(before.comicInfo);
+    const reported = new Set(dropped.map((item) => JSON.stringify(item)));
+    const unreported = sourceItems.filter(
+      (item) => !reported.has(JSON.stringify(item)),
+    );
+    if (unreported.length > 0) {
+      if (!options.dropUnrepresentable)
+        throw new CbzWriteError(
+          `the source ComicInfo.xml holds items ComicInfo v2.0 cannot represent (${unreported.map((i) => i.path).join(", ")}); pass dropUnrepresentable to drop them explicitly`,
+        );
+      dropped = [...dropped, ...unreported];
     }
     const directory = await readZipDirectory(source, limits);
     const headerProblems = await localHeaderProblems(source, directory);
@@ -268,9 +301,9 @@ export async function writeCbzWithComicInfo(
     );
     if (!comicInfoEntry) planned.push(newEntry);
 
-    output = await open(destinationPath, "wx");
-    created = "unknown";
-    created = identityOf(await output.stat({ bigint: true }));
+    staging = await mkdtemp(join(destinationDirectory, ".comicinfo-staging-"));
+    staged = join(staging, "archive.cbz");
+    output = await open(staged, "wx");
     const out = new Output(output);
     const force = options.forceZip64 === true;
     for (const entry of planned) {
@@ -388,16 +421,23 @@ export async function writeCbzWithComicInfo(
     const after = await source.stat({ bigint: true });
     if (after.size !== sourceStat.size || after.mtimeNs !== sourceStat.mtimeNs)
       throw new CbzWriteError("the source archive changed during the write");
-    await assertStillCreated(destinationPath, created);
     await verifyOutput(
       source,
       directory.entries,
       comicInfoEntry,
-      destinationPath,
+      staged,
       xml,
       limits,
     );
-    await assertStillCreated(destinationPath, created);
+    try {
+      await link(staged, target);
+    } catch (error) {
+      throw new CbzWriteError(
+        (error as NodeJS.ErrnoException).code === "EEXIST"
+          ? "the destination appeared during the write; it is never overwritten"
+          : `the verified archive could not be published to the destination (a hard link is required): ${(error as Error).message}`,
+      );
+    }
     result = {
       destinationPath,
       sha256: out.digest(),
@@ -408,44 +448,33 @@ export async function writeCbzWithComicInfo(
     };
   } catch (error) {
     await output?.close().catch(() => {});
-    if (
-      created === "unknown" ||
-      (created && (await isFile(destinationPath, created)))
-    )
-      await rm(destinationPath, { force: true });
     throw error;
   } finally {
     await source.close();
+    // Remove only what this call created: the staged file by its name, then the directory if it is empty. After a
+    // successful link the destination is a second name for the same file and stays.
+    if (staged) await unlink(staged).catch(() => {});
+    if (staging) await rmdir(staging).catch(() => {});
   }
   return result;
 }
 
-interface FileIdentity {
-  dev: bigint;
-  ino: bigint;
-}
-
-const identityOf = (s: { dev: bigint; ino: bigint }): FileIdentity => ({
-  dev: s.dev,
-  ino: s.ino,
-});
-
-/** Whether `path` is still the file with this identity (not followed through a final symbolic link). */
-async function isFile(path: string, identity: FileIdentity): Promise<boolean> {
-  const current = await lstat(path, { bigint: true }).catch(() => undefined);
-  return (
-    current !== undefined &&
-    current.isFile() &&
-    current.dev === identity.dev &&
-    current.ino === identity.ino
-  );
-}
-
-async function assertStillCreated(path: string, identity: FileIdentity) {
-  if (!(await isFile(path, identity)))
-    throw new CbzWriteError(
-      "the destination was moved or replaced during the write; it is left untouched",
-    );
+/** What the source's ComicInfo.xml holds that a written v2.0 document cannot: unknown and invalid items, or all of it. */
+function sourceUnrepresentable(
+  comicInfo: CbzInspection["comicInfo"],
+): (UnknownItem | InvalidValue)[] {
+  if (comicInfo.status === "invalid" || comicInfo.status === "unsafe")
+    return [
+      {
+        path: comicInfo.entryName ?? "ComicInfo.xml",
+        raw: "",
+        reason: `the existing file could not be read (${comicInfo.status}) and is replaced as a whole`,
+      },
+    ];
+  return [
+    ...(comicInfo.document?.unknown ?? []),
+    ...(comicInfo.document?.invalid ?? []),
+  ];
 }
 
 async function sha256OfRaw(

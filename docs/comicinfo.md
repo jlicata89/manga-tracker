@@ -22,7 +22,7 @@
 
 Only v2.0 elements can be written; ISBNs, GTINs and external IDs stay in PostgreSQL (spec section 8). v2.0's `xs:sequence` has no wildcard, so an element it does not define (for example v2.1's `Tags`, `GTIN` or `Translator`) makes the document invalid.
 - **Reading** keeps such elements in `unknown`.
-- **Writing** refuses a document that still holds unknown or invalid items, unless the caller passes `dropUnrepresentable: true`. The dropped items are then returned in `WriteResult.dropped`, so the import review can show them.
+- **Writing** refuses a document that still holds unknown or invalid items, unless the caller passes `dropUnrepresentable: true`. The writer also compares against the source's own `ComicInfo.xml`, because the new file replaces it: the source's unknown and invalid items, or the whole file when it could not be read, need the same explicit drop even when the caller's document never mentioned them. Every dropped item is returned once in `WriteResult.dropped`, so the import review can show them.
 - The original archive keeps its XML unchanged, so nothing is lost silently.
 
 `Manga=YesAndRightToLeft` is never set by default. A proposal that sets it is refused unless `confirmedRightToLeft: true` is passed, both by `mergeComicInfo` and by the writer, so a document built without the merge cannot skip the check. The writer needs no confirmation when the source's `ComicInfo.xml` already says `YesAndRightToLeft`. Existing values are kept unless the field is listed in `replace`.
@@ -56,10 +56,11 @@ Default limits: 10,000 entries; 16 MiB central directory; 512 MiB per entry; 8 G
 
 `writeCbzWithComicInfo`:
 1. Refuses a destination that exists or is the source, and a document that does not validate. It opens the source once and inspects it through that handle with contents verified, refusing it unless it is valid; the copy reads the same handle, so replacing the source path cannot swap in uninspected bytes.
-2. Creates the destination exclusively (`wx`). It writes every source entry in its original order, with its name, timestamps, attributes, comments, extra fields and **compressed bytes** unchanged. Only the root `ComicInfo.xml` is new: it replaces the existing one in the same position, or is appended at the end. Data descriptors are folded into the local headers, and ZIP64 records are written when sizes or offsets need them. The archive comment is kept.
+2. Writes to a private staging directory (`mkdtemp`, named `.comicinfo-staging-…`) next to the destination, never to the destination itself. It writes every source entry in its original order, with its name, timestamps, attributes, comments, extra fields and **compressed bytes** unchanged. Only the root `ComicInfo.xml` is new: it replaces the existing one in the same position, or is appended at the end. Data descriptors are folded into the local headers, and ZIP64 records are written when sizes or offsets need them. The archive comment is kept.
 3. Syncs the file, then checks that the opened source's size and modification time (nanoseconds) did not change during the write.
-4. Re-inspects the output with contents verified. It compares every copied entry with the source by name, position, method, sizes, CRC-32 and SHA-256 of the compressed bytes, and checks that the written `ComicInfo.xml` matches the document.
-5. Removes its own partial output on any failure. It records the identity (device and inode) of the file it created and removes the destination only while it is still that file, so a file moved into its place is never deleted; if the destination is replaced during the write, the write fails and leaves it alone. It never deletes or renames anything else.
+4. Re-inspects the staged output with contents verified. It compares every copied entry with the source by name, position, method, sizes, CRC-32 and SHA-256 of the compressed bytes, and checks that the written `ComicInfo.xml` matches the document.
+5. Publishes the verified archive with a hard link to the destination name. Creating a link fails if the name already exists, so a file that appeared at the destination during the write is never replaced, and the write fails. The destination filesystem must support hard links; if it does not, the write fails without publishing.
+6. Cleans up only what it created: the staged file by name, then its staging directory if empty. The destination path is never deleted, after success or failure. Nothing else is deleted or renamed.
 
 Atomic rename into the library, collision policy and crash recovery belong to the import engine (MANGA-009), which calls this writer for its staging copy.
 

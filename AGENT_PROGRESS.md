@@ -408,3 +408,32 @@ Validation (5 December, Windows PowerShell 5.1, Node 26):
 Integration and browser stages were not rerun, because nothing in the application calls the package.
 
 Review: the corrections need independent re-review on the new head.
+
+## PR #15 owner review corrections (MANGA-003), 5 December 2026
+
+The owner independently reviewed `42e7330` ([review](https://github.com/jlicata89/manga-tracker/pull/15)) and required two changes. The owner verified the earlier trailing-deflate, XML validation and source-handle fixes. Both findings were confirmed against the code and fixed.
+
+| Finding | Resolution |
+|---|---|
+| P2: the writer could omit source ComicInfo items without reporting a drop, because it checked only the caller's document | The writer compares the source's inspected `ComicInfo.xml` with the write. The source's unknown and invalid items, or the whole file when it could not be read, need `dropUnrepresentable` and appear in `WriteResult.dropped`, each item once, even for a document built without `mergeComicInfo` |
+| P2: failed-write cleanup could remove a replacement file, because the identity check and path-based deletion were separate, and the identity was sometimes unknown | Output goes to a private `mkdtemp` staging directory next to the destination. It is verified there and published with a hard link, which fails rather than replace an existing name. Cleanup removes only the staged file and its empty staging directory; the destination path is never deleted. The identity-based cleanup is removed |
+
+Tests (`tests/cbz-archive.test.ts`, now 33):
+- A writer-level regression for a directly built replacement document. It covers refusal, an explicit drop, merged documents without duplicate reports, and an unreadable source `ComicInfo.xml`.
+- A failed write never creates the destination and leaves no staging behind.
+- A file created at the destination while the writer is running stays untouched, and the write fails. The test waits for the staging directory and then creates the file; it passed 5 of 5 isolated runs.
+
+Mutation check (run once): each fix was reverted on its own (the source-item check, the no-replace publish replaced with `copyFile`, and the staging cleanup), and the tests failed every time. All files were restored and verified by hash.
+
+New limitation (`docs/KNOWN_LIMITATIONS.md`): the destination filesystem must support hard links. A crash can leave a `.comicinfo-staging-…` directory holding an unpublished copy.
+
+Validation (5 December, Windows PowerShell 5.1, Node 26):
+
+| Command | Result |
+|---|---|
+| `scripts/validate.ps1 -Stage Static` | Passed |
+| `scripts/validate.ps1 -Stage Unit` | 75/75 passed |
+
+Integration and browser stages were not rerun, because nothing in the application calls the package.
+
+Review: the corrections need the owner's re-review on the new head.
