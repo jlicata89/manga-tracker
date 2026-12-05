@@ -679,6 +679,104 @@ test("data descriptors are parsed in each entry's own size format and checked ag
   );
 });
 
+test("compressed bytes after the end of a deflate stream are rejected, closing a compression-ratio bypass", async () => {
+  const data = makePng(2);
+  await assertRejected(
+    [
+      ...pages(1),
+      {
+        name: "002.png",
+        data,
+        compressedData: Buffer.concat([deflateRawSync(data), Buffer.alloc(64)]),
+      },
+    ],
+    "corrupt-data",
+  );
+  // 4 MiB of zeros deflates to about 4 KiB (ratio about 1000:1). Padded to 64 KiB, the declared ratio drops under the
+  // 100:1 limit, so only the trailing-bytes check catches it.
+  const zeros = Buffer.alloc(4 * 1024 * 1024);
+  const padded = Buffer.concat([
+    deflateRawSync(zeros),
+    Buffer.alloc(64 * 1024 - deflateRawSync(zeros).length),
+  ]);
+  const inspection = await assertRejected(
+    [...pages(1), { name: "bomb.png", data: zeros, compressedData: padded }],
+    "corrupt-data",
+  );
+  assert.ok(!codes(inspection).includes("compression-ratio"));
+  assert.equal(inspection.contentsVerified, false);
+});
+
+test("empty entries are verified too: a deflated entry needs a deflate stream, an empty page is not an image", async () => {
+  await assertRejected(
+    [
+      ...pages(1),
+      {
+        name: "002.png",
+        data: Buffer.alloc(0),
+        compressedData: Buffer.alloc(0),
+      },
+    ],
+    "corrupt-data",
+  );
+  const stored = await inspectBuilt([
+    ...pages(1),
+    { name: "002.png", data: Buffer.alloc(0), method: 0 },
+  ]);
+  assert.equal(stored.valid, true, JSON.stringify(stored.problems));
+  assert.ok(
+    stored.problems.some(
+      (p) => p.code === "page-not-image" && p.entry === "002.png",
+    ),
+  );
+});
+
+test("the writer requires right-to-left confirmation for a new YesAndRightToLeft, whatever built the document", async () => {
+  const ws = await tempWorkspace();
+  try {
+    const plain = await ws.write("plain.cbz", buildZip(pages(2)));
+    const document = {
+      fields: { Series: "S", Manga: "YesAndRightToLeft" as const },
+      unknown: [],
+      invalid: [],
+    };
+    await assert.rejects(
+      writeCbzWithComicInfo({
+        sourcePath: plain,
+        destinationPath: ws.path("refused.cbz"),
+        document,
+      }),
+      /confirmedRightToLeft/,
+    );
+    await assert.rejects(stat(ws.path("refused.cbz")));
+    await writeCbzWithComicInfo({
+      sourcePath: plain,
+      destinationPath: ws.path("confirmed.cbz"),
+      document,
+      confirmedRightToLeft: true,
+    });
+    const already = await ws.write(
+      "already.cbz",
+      buildZip([
+        ...pages(2),
+        comicInfo("<ComicInfo><Manga>YesAndRightToLeft</Manga></ComicInfo>"),
+      ]),
+    );
+    await writeCbzWithComicInfo({
+      sourcePath: already,
+      destinationPath: ws.path("kept.cbz"),
+      document,
+    });
+    assert.equal(
+      (await inspectCbz(ws.path("kept.cbz"))).comicInfo.document?.fields.Manga,
+      "YesAndRightToLeft",
+      "an existing value is kept without confirmation",
+    );
+  } finally {
+    await ws.cleanup();
+  }
+});
+
 test("hidden files are not pages, and files with an image extension but no image data are flagged", async () => {
   const inspection = await inspectBuilt([
     ...pages(2),
@@ -825,6 +923,7 @@ test("ComicInfo.xml is appended when absent, and non-ASCII metadata round-trips"
       sourcePath: source,
       destinationPath: ws.path("out.cbz"),
       document,
+      confirmedRightToLeft: true,
     });
     assert.equal(result.replacedComicInfo, false);
     const a = await rawEntries(source);

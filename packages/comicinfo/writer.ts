@@ -1,12 +1,5 @@
 import { createHash } from "node:crypto";
-import {
-  lstat,
-  open,
-  realpath,
-  rm,
-  stat,
-  type FileHandle,
-} from "node:fs/promises";
+import { lstat, open, realpath, rm, type FileHandle } from "node:fs/promises";
 import { basename, dirname, resolve } from "node:path";
 import { crc32, deflateRawSync } from "node:zlib";
 import {
@@ -17,7 +10,7 @@ import {
   type InvalidValue,
   type UnknownItem,
 } from "./comicinfo.ts";
-import { findComicInfoEntry, inspectCbz } from "./inspect.ts";
+import { findComicInfoEntry, inspectCbz, inspectHandle } from "./inspect.ts";
 import {
   DEFAULT_ZIP_LIMITS,
   localHeaderProblems,
@@ -42,6 +35,11 @@ export interface WriteOptions {
   limits?: Partial<ZipLimits>;
   /** Write ZIP64 records even when not needed (exercises the ZIP64 path in tests). */
   forceZip64?: boolean;
+  /**
+   * Must be true to write Manga=YesAndRightToLeft when the source's ComicInfo.xml does not already say so: only a
+   * confirmed right-to-left manga gets it, whether or not the document came from `mergeComicInfo`.
+   */
+  confirmedRightToLeft?: boolean;
 }
 
 export interface WriteResult {
@@ -185,17 +183,8 @@ export async function writeCbzWithComicInfo(
   }
   const xml = serializeComicInfo(document);
 
-  const before = await inspectCbz(sourcePath, { limits, verifyContents: true });
-  if (!before.valid || !before.contentsVerified) {
-    const errors = before.problems
-      .filter((p) => p.severity === "error")
-      .map((p) => `${p.entry ?? "archive"}: ${p.message}`);
-    throw new CbzWriteError(
-      `the source archive is not safe to copy: ${errors.join("; ")}`,
-    );
-  }
-  const sourceStat = await stat(sourcePath);
-
+  // One handle for inspection and copy: replacing the source path afterwards cannot swap in uninspected bytes, and a
+  // change to the opened file itself is caught by comparing its size and modification time.
   const source = await openArchive(sourcePath);
   let output: FileHandle | undefined;
   // Identity of the file this call created. Cleanup removes the destination only while it is still that file, so a
@@ -203,6 +192,28 @@ export async function writeCbzWithComicInfo(
   let created: FileIdentity | "unknown" | undefined;
   let result: WriteResult;
   try {
+    const sourceStat = await source.stat({ bigint: true });
+    const before = await inspectHandle(source, sourcePath, {
+      limits,
+      verifyContents: true,
+    });
+    if (!before.valid || !before.contentsVerified) {
+      const errors = before.problems
+        .filter((p) => p.severity === "error")
+        .map((p) => `${p.entry ?? "archive"}: ${p.message}`);
+      throw new CbzWriteError(
+        `the source archive is not safe to copy: ${errors.join("; ")}`,
+      );
+    }
+    if (
+      document.fields.Manga === "YesAndRightToLeft" &&
+      before.comicInfo.document?.fields.Manga !== "YesAndRightToLeft" &&
+      options.confirmedRightToLeft !== true
+    ) {
+      throw new CbzWriteError(
+        "Manga=YesAndRightToLeft is written only for a confirmed right-to-left manga (confirmedRightToLeft)",
+      );
+    }
     const directory = await readZipDirectory(source, limits);
     const headerProblems = await localHeaderProblems(source, directory);
     if (headerProblems.some((p) => p.severity === "error"))
@@ -374,8 +385,8 @@ export async function writeCbzWithComicInfo(
     await output.close();
     output = undefined;
 
-    const after = await stat(sourcePath);
-    if (after.size !== sourceStat.size || after.mtimeMs !== sourceStat.mtimeMs)
+    const after = await source.stat({ bigint: true });
+    if (after.size !== sourceStat.size || after.mtimeNs !== sourceStat.mtimeNs)
       throw new CbzWriteError("the source archive changed during the write");
     await assertStillCreated(destinationPath, created);
     await verifyOutput(

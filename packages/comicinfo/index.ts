@@ -25,6 +25,7 @@ export {
   PAGE_EXTENSIONS,
   comparePagePaths,
   inspectCbz,
+  inspectHandle,
   isPageEntry,
   type CbzInspection,
   type ComicInfoStatus,

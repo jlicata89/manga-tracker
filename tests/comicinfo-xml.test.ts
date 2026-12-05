@@ -11,6 +11,7 @@ import {
   ComicInfoPolicyError,
   ComicInfoValidationError,
   ELEMENT_ORDER,
+  FIELD_DEFAULTS,
   MANGA,
   PAGE_ATTRIBUTES,
   PAGE_TYPE,
@@ -46,6 +47,7 @@ test("the schema table matches the vendored, pinned ComicInfo v2.0 XSD element f
   );
 
   const sequences: Record<string, [string, string][]> = {};
+  const defaults: Record<string, string> = {};
   const attributes: Record<string, [string, string][]> = {};
   const enumerations: Record<string, string[]> = {};
   const stack: { name: string; attrs: Record<string, string> }[] = [];
@@ -63,8 +65,11 @@ test("the schema table matches the vendored, pinned ComicInfo v2.0 XSD element f
       tag.name === "xs:element" &&
       stack.some((s) => s.name === "xs:sequence") &&
       outer
-    )
+    ) {
       (sequences[outer] ??= []).push([attrs.name, attrs.type]);
+      if (outer === "ComicInfo" && attrs.default !== undefined)
+        defaults[attrs.name] = attrs.default;
+    }
     if (tag.name === "xs:attribute" && outer)
       (attributes[outer] ??= []).push([attrs.name, attrs.type]);
     if (tag.name === "xs:enumeration" && outer)
@@ -111,6 +116,7 @@ test("the schema table matches the vendored, pinned ComicInfo v2.0 XSD element f
       attributeKinds[type],
     ]),
   );
+  assert.deepEqual({ ...FIELD_DEFAULTS }, defaults);
   assert.deepEqual([...YES_NO], enumerations.YesNo);
   assert.deepEqual([...MANGA], enumerations.Manga);
   assert.deepEqual([...AGE_RATING], enumerations.AgeRating);
@@ -344,6 +350,109 @@ test("the strict validator resolves namespaces at every depth and decodes like t
       ),
     ),
     [],
+  );
+});
+
+test("empty elements take their XSD defaults; ratings and enumerations accept only XSD whitespace", () => {
+  const document = parsed(
+    "<ComicInfo><Series/><Count/><Manga/><BlackAndWhite></BlackAndWhite><AgeRating/><PageCount/></ComicInfo>",
+  );
+  assert.deepEqual(document.fields, {
+    Series: "",
+    Count: -1,
+    Manga: "Unknown",
+    BlackAndWhite: "Unknown",
+    AgeRating: "Unknown",
+    PageCount: 0,
+  });
+  assert.deepEqual(document.invalid, []);
+  assert.deepEqual(
+    parsed("<ComicInfo><CommunityRating/></ComicInfo>").invalid.map(
+      (i) => i.path,
+    ),
+    ["CommunityRating"],
+    "CommunityRating has no default",
+  );
+  assert.deepEqual(
+    validateComicInfoXml(utf8("<ComicInfo><Count/><Manga/></ComicInfo>")),
+    [],
+  );
+
+  for (const bad of ["\u000b4.5", "4.5\u000c", "\u00a04.5"]) {
+    const doc = { fields: { CommunityRating: bad }, unknown: [], invalid: [] };
+    assert.ok(validateComicInfo(doc).length > 0, JSON.stringify(bad));
+    assert.throws(() => serializeComicInfo(doc), ComicInfoValidationError);
+  }
+  assert.deepEqual(
+    validateComicInfo({
+      fields: { CommunityRating: " 4.5\n" },
+      unknown: [],
+      invalid: [],
+    }),
+    [],
+  );
+
+  assert.equal(
+    parsed("<ComicInfo><Manga> Yes </Manga></ComicInfo>").fields.Manga,
+    "Yes",
+    "the reader is tolerant",
+  );
+  assert.ok(
+    validateComicInfoXml(
+      utf8("<ComicInfo><Manga> Yes </Manga></ComicInfo>"),
+    ).some((p) => p.path === "Manga"),
+    "strict validation checks the value as written",
+  );
+  assert.deepEqual(
+    validateComicInfoXml(utf8("<ComicInfo><Manga>Yes</Manga></ComicInfo>")),
+    [],
+  );
+});
+
+test("attribute namespaces are resolved: rebound prefixes, xsi:nil and prefixed Page attributes are kept as evidence", () => {
+  const rebound = parsed(
+    '<ComicInfo xmlns:xsi="urn:user-notes" xsi:Note="keep"><Series>S</Series></ComicInfo>',
+  );
+  assert.deepEqual(rebound.unknown, [{ path: "@xsi:Note", value: "keep" }]);
+  assert.deepEqual(
+    parsed('<ComicInfo xmlns:xsi="urn:user-notes" xsi:schemaLocation="keep"/>')
+      .unknown,
+    [{ path: "@xsi:schemaLocation", value: "keep" }],
+    "only the real schema-instance namespace makes a schema-location hint",
+  );
+
+  const XSI = 'xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"';
+  const hinted = parsed(
+    `<ComicInfo ${XSI} xsi:noNamespaceSchemaLocation="ComicInfo.xsd"><Series>S</Series></ComicInfo>`,
+  );
+  assert.deepEqual(
+    hinted.unknown,
+    [],
+    "schema-location hints carry no metadata",
+  );
+
+  const nil = `<ComicInfo ${XSI}><Series xsi:nil="true">S</Series></ComicInfo>`;
+  assert.deepEqual(parsed(nil).unknown, [
+    { path: "Series@xsi:nil", value: "true" },
+  ]);
+  assert.ok(
+    validateComicInfoXml(utf8(nil)).some((p) => p.path === "Series@xsi:nil"),
+  );
+
+  const page = parsed(
+    '<ComicInfo xmlns:o="urn:other"><Pages><Page Image="0" o:Image="1"/></Pages></ComicInfo>',
+  );
+  assert.deepEqual(page.pages, [{ Image: 0 }]);
+  assert.deepEqual(page.unknown, [
+    { path: "Pages/Page[1]@o:Image", value: "1" },
+  ]);
+  assert.throws(() => serializeComicInfo(page), ComicInfoValidationError);
+
+  assert.equal(
+    parseComicInfo(utf8("<ComicInfo><x:Series>S</x:Series></ComicInfo>"))
+      .status,
+    "invalid",
+    "an unbound prefix is not namespace-well-formed",
   );
 });
 

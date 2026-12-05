@@ -371,3 +371,40 @@ Validation (4 December, Windows PowerShell 5.1, Node 26):
 Integration and browser stages were not rerun. No application, worker or API code calls the package, and they passed on `a7b0925`.
 
 Review: the corrections still need independent re-review on the new head.
+
+## PR #15 second Copilot review corrections (MANGA-003), 5 December 2026
+
+Copilot reviewed `4dad78f` and left 10 new findings (1 high, 9 medium). Four older threads were re-anchored to the new head; `4dad78f` had already fixed them. Each new finding was confirmed against the code before it was fixed; none was dismissed.
+
+| Finding | Resolution |
+|---|---|
+| Compressed bytes after the deflate stream were ignored; padding could lower the declared ratio past the bomb check | `inflateEntry` rejects an entry (`corrupt-data`) when the inflater consumes fewer bytes than its compressed size. A test confirmed that Node's inflater stops at the end of the stream |
+| `trim()` accepted a vertical tab around a rating, which the serializer then wrote | Values are trimmed of XSD whitespace only (space, tab, CR, LF) |
+| `xsi:*` attributes were ignored by prefix, so a rebound prefix lost data | The reader resolves namespaces. It ignores only namespace declarations and the real `xsi` schema-location hints; every other attribute is evidence. An unbound prefix is now `invalid` (not namespace-well-formed) |
+| Empty elements did not take their XSD defaults | `FIELD_DEFAULTS` in `schema.ts`, cross-checked against the vendored XSD by the schema test, is applied to empty elements |
+| A prefixed `o:Image` was mapped onto `Image` | Only unqualified attributes are `ComicPageInfo` attributes; prefixed ones are kept as unknown items |
+| Strict validation accepted ` Yes ` for enumerations | The strict pass checks enumeration text as written |
+| `xsi:nil` and other schema-instance attributes passed strict validation | Only the schema-location hints are allowed; `xsi:nil` is reported by both the reader and the strict pass |
+| The zero-size shortcut skipped empty deflated entries and empty pages | The shortcut is removed: every entry is verified, and an empty page gets `page-not-image` |
+| The writer accepted `YesAndRightToLeft` without confirmation | `confirmedRightToLeft` is required by the writer too, unless the source's ComicInfo already has the value |
+| The source could be replaced between inspection and copy | The writer opens the source once (`inspectHandle`) and inspects and copies through that handle, comparing its size and `mtimeNs` after the write |
+
+Tests:
+- `tests/comicinfo-xml.test.ts`: 2 new tests, now 16 in total. The schema test also checks the XSD defaults.
+- `tests/cbz-archive.test.ts`: 3 new tests, now 31 in total. The round-trip test now passes `confirmedRightToLeft`.
+
+Mutation check (run once): each of the 9 testable fixes was reverted on its own, and the tests failed every time.
+- The first runs of two mutations survived: the rebound-prefix and prefixed-attribute mutations. The rebound-prefix test was strengthened, and the prefixed-attribute mutation was corrected to restore the original bug. Both are now caught.
+- The source-replacement fix can only be reached through a race, so no test covers it.
+- All files were restored and verified by hash.
+
+Validation (5 December, Windows PowerShell 5.1, Node 26):
+
+| Command | Result |
+|---|---|
+| `scripts/validate.ps1 -Stage Static` | Passed: `npm ci`, `npm run check` (tsc, ESLint, Prettier) and `npm run build` |
+| `scripts/validate.ps1 -Stage Unit` | 73/73 passed |
+
+Integration and browser stages were not rerun, because nothing in the application calls the package.
+
+Review: the corrections need independent re-review on the new head.

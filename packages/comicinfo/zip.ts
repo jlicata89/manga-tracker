@@ -873,7 +873,17 @@ export async function inflateEntry(
   });
   const source = Readable.from(rawEntryData(handle, entry));
   if (entry.method === METHOD_STORED) await pipeline(source, counter);
-  else await pipeline(source, createInflateRaw(), counter);
+  else {
+    const inflater = createInflateRaw();
+    await pipeline(source, inflater, counter);
+    // The inflater stops at the end of the deflate stream and ignores anything after it. Padding would otherwise pass
+    // verification and lower the declared compression ratio below the bomb limit.
+    if (inflater.bytesWritten !== entry.compressedSize)
+      throw new ZipStructureError(
+        "corrupt-data",
+        `${entry.compressedSize - inflater.bytesWritten} compressed bytes follow the end of its deflate stream`,
+      );
+  }
   return { crc32: crc >>> 0, size };
 }
 

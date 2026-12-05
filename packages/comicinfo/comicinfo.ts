@@ -1,8 +1,9 @@
-import { SaxesParser, type SaxesTagPlain } from "saxes";
+import { SaxesParser, type SaxesAttributeNS, type SaxesTagNS } from "saxes";
 import {
   AGE_RATING,
   COMICINFO_FIELDS,
   ELEMENT_ORDER,
+  FIELD_DEFAULTS,
   FIELD_KIND,
   MANGA,
   PAGE_ATTRIBUTES,
@@ -90,12 +91,15 @@ function decodeXml(bytes: Uint8Array): { text: string } | { error: string } {
 // Value parsing
 // ---------------------------------------------------------------------------------------------------------------------
 
+/** Strips XSD whitespace (space, tab, CR, LF) only; String.prototype.trim would also accept characters XML forbids. */
+const xsdTrim = (text: string) => text.replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, "");
+
 const INT_PATTERN = /^[+-]?\d+$/;
 const LONG_PATTERN = /^[+-]?\d+$/;
 const DECIMAL_PATTERN = /^[+-]?(\d+(\.\d*)?|\.\d+)$/;
 
 function parseInt32(text: string): number | undefined {
-  const t = text.trim();
+  const t = xsdTrim(text);
   if (!INT_PATTERN.test(t)) return undefined;
   const n = Number(t);
   return Number.isSafeInteger(n) && n >= -2147483648 && n <= 2147483647
@@ -104,7 +108,7 @@ function parseInt32(text: string): number | undefined {
 }
 
 function parseLong(text: string): string | undefined {
-  const t = text.trim();
+  const t = xsdTrim(text);
   if (!LONG_PATTERN.test(t)) return undefined;
   const n = BigInt(t);
   return n >= -(2n ** 63n) && n < 2n ** 63n ? n.toString() : undefined;
@@ -112,7 +116,7 @@ function parseLong(text: string): string | undefined {
 
 /** xs:decimal 0..5 with at most two fraction digits (the Rating type). Returns the canonical text. */
 function parseRating(text: string): string | undefined {
-  const t = text.trim();
+  const t = xsdTrim(text);
   if (!DECIMAL_PATTERN.test(t)) return undefined;
   const [, fraction = ""] = t.replace(/^[+-]/, "").split(".");
   if (fraction.replace(/0+$/, "").length > 2) return undefined;
@@ -122,7 +126,7 @@ function parseRating(text: string): string | undefined {
 }
 
 function parseBoolean(text: string): boolean | undefined {
-  const t = text.trim();
+  const t = xsdTrim(text);
   if (t === "true" || t === "1") return true;
   if (t === "false" || t === "0") return false;
   return undefined;
@@ -135,16 +139,16 @@ function parseFieldValue(kind: FieldKind, text: string): unknown {
     case "int":
       return parseInt32(text);
     case "YesNo":
-      return (YES_NO as readonly string[]).includes(text.trim())
-        ? text.trim()
+      return (YES_NO as readonly string[]).includes(xsdTrim(text))
+        ? xsdTrim(text)
         : undefined;
     case "Manga":
-      return (MANGA as readonly string[]).includes(text.trim())
-        ? text.trim()
+      return (MANGA as readonly string[]).includes(xsdTrim(text))
+        ? xsdTrim(text)
         : undefined;
     case "AgeRating":
-      return (AGE_RATING as readonly string[]).includes(text.trim())
-        ? text.trim()
+      return (AGE_RATING as readonly string[]).includes(xsdTrim(text))
+        ? xsdTrim(text)
         : undefined;
     case "Rating":
       return parseRating(text);
@@ -152,7 +156,9 @@ function parseFieldValue(kind: FieldKind, text: string): unknown {
 }
 
 function parsePageTypes(text: string): PageType[] | undefined {
-  const tokens = text.trim().split(/\s+/).filter(Boolean);
+  const tokens = xsdTrim(text)
+    .split(/[ \t\r\n]+/)
+    .filter(Boolean);
   if (tokens.length === 0) return undefined;
   return tokens.every((t) => (PAGE_TYPE as readonly string[]).includes(t))
     ? (tokens as PageType[])
@@ -163,9 +169,20 @@ function parsePageTypes(text: string): PageType[] | undefined {
 // Tolerant reader
 // ---------------------------------------------------------------------------------------------------------------------
 
-const localName = (name: string) => name.slice(name.indexOf(":") + 1);
-const isNamespaceAttribute = (name: string) =>
-  name === "xmlns" || name.startsWith("xmlns:") || name.startsWith("xsi:");
+const XMLNS_NAMESPACE = "http://www.w3.org/2000/xmlns/";
+const XSI_NAMESPACE = "http://www.w3.org/2001/XMLSchema-instance";
+
+/**
+ * Attributes that carry no metadata: namespace declarations and the xsi schema-location hints. Everything else that
+ * the schema does not define, including xsi:nil and xsi:type, is kept as evidence. Namespaces are resolved, so a
+ * prefix rebound to another namespace is not mistaken for xsi.
+ */
+const isIgnorableAttribute = (attribute: SaxesAttributeNS) =>
+  attribute.uri === XMLNS_NAMESPACE ||
+  attribute.name === "xmlns" ||
+  (attribute.uri === XSI_NAMESPACE &&
+    (attribute.local === "schemaLocation" ||
+      attribute.local === "noNamespaceSchemaLocation"));
 
 /**
  * Reads ComicInfo.xml tolerantly: any namespace prefix on the elements, any element order, UTF-8 or UTF-16 (with or
@@ -186,7 +203,7 @@ export function parseComicInfo(
 
   const document = emptyDocument();
   const warnings: string[] = [];
-  const parser = new SaxesParser({ xmlns: false, position: true });
+  const parser = new SaxesParser({ xmlns: true, position: true });
   let failure: ComicInfoParseResult | undefined;
   let depth = 0;
   let rootSeen = false;
@@ -203,10 +220,13 @@ export function parseComicInfo(
   const fail = (result: ComicInfoParseResult) => {
     failure ??= result;
   };
-  const unknownAttributes = (tag: SaxesTagPlain, path: string) => {
-    for (const [attribute, value] of Object.entries(tag.attributes)) {
-      if (!isNamespaceAttribute(attribute))
-        document.unknown.push({ path: `${path}@${attribute}`, value });
+  const unknownAttributes = (tag: SaxesTagNS, path: string) => {
+    for (const attribute of Object.values(tag.attributes)) {
+      if (!isIgnorableAttribute(attribute))
+        document.unknown.push({
+          path: `${path}@${attribute.name}`,
+          value: attribute.value,
+        });
     }
   };
   const addText = (text: string) => {
@@ -230,9 +250,9 @@ export function parseComicInfo(
   parser.on("error", (error) =>
     fail({ status: "invalid", reason: error.message }),
   );
-  parser.on("opentag", (tag: SaxesTagPlain) => {
+  parser.on("opentag", (tag: SaxesTagNS) => {
     depth++;
-    const name = localName(tag.name);
+    const name = tag.local;
     if (captured) return;
     if (depth === 1) {
       rootSeen = true;
@@ -241,10 +261,7 @@ export function parseComicInfo(
           status: "invalid",
           reason: `root element is <${tag.name}>, not <ComicInfo>`,
         });
-      for (const [attribute, value] of Object.entries(tag.attributes)) {
-        if (!isNamespaceAttribute(attribute))
-          document.unknown.push({ path: `@${attribute}`, value });
-      }
+      unknownAttributes(tag, "");
       return;
     }
     if (depth === 2) {
@@ -342,7 +359,11 @@ function finishField(
     });
     return;
   }
-  const value = parseFieldValue(kind, field.text);
+  // An empty element takes the schema default (<Count/> is -1, <Manga/> is Unknown), as a schema-aware reader does.
+  const defaultText = FIELD_DEFAULTS[field.name as FieldName];
+  const text =
+    field.text === "" && defaultText !== undefined ? defaultText : field.text;
+  const value = parseFieldValue(kind, text);
   if (value === undefined) {
     document.invalid.push({
       path: field.name,
@@ -354,17 +375,19 @@ function finishField(
   (document.fields as Record<string, unknown>)[field.name] = value;
 }
 
-function readPage(
-  tag: SaxesTagPlain,
-  index: number,
-  document: ComicInfoDocument,
-) {
+function readPage(tag: SaxesTagNS, index: number, document: ComicInfoDocument) {
   const path = `Pages/Page[${index}]`;
   const page: Partial<ComicPageInfo> = {};
   let ok = true;
-  for (const [attribute, raw] of Object.entries(tag.attributes)) {
-    const name = localName(attribute);
-    if (isNamespaceAttribute(attribute)) continue;
+  for (const attribute of Object.values(tag.attributes)) {
+    if (isIgnorableAttribute(attribute)) continue;
+    const raw = attribute.value;
+    // Only unqualified attributes are ComicPageInfo attributes; a prefixed `o:Image` is kept as evidence.
+    const name = attribute.uri === "" ? attribute.local : attribute.name;
+    if (attribute.uri !== "") {
+      document.unknown.push({ path: `${path}@${name}`, value: raw });
+      continue;
+    }
     const bad = (reason: string) => {
       document.invalid.push({ path: `${path}@${name}`, raw, reason });
       if (name === "Image") ok = false;
@@ -550,11 +573,6 @@ export function validateComicInfo(
   return problems;
 }
 
-const ALLOWED_ATTRIBUTE_NAMESPACES = new Set([
-  "http://www.w3.org/2000/xmlns/",
-  "http://www.w3.org/2001/XMLSchema-instance",
-]);
-
 /**
  * Validates serialized ComicInfo.xml strictly against the pinned schema: root <ComicInfo>, only schema elements in
  * schema order, each at most once, no unknown attributes, and every value of its type.
@@ -572,13 +590,21 @@ export function validateComicInfoXml(bytes: Uint8Array): ValidationProblem[] {
   for (const warning of parsed.warnings)
     problems.push({ path: "", message: warning });
   // Element order and namespaces: re-read the document with namespaces resolved. The pinned XSD has no target
-  // namespace, so every element must be in no namespace; attributes may only be namespace declarations or xsi:*.
+  // namespace, so every element must be in no namespace; a namespaced attribute may only be a namespace declaration or
+  // an xsi schema-location hint. Enumeration values are checked as written: their XSD base type is xs:string, which
+  // keeps whitespace, so " Yes " is not "Yes" even though the tolerant reader accepts it.
   const decoded = decodeXml(bytes);
   if ("error" in decoded)
     return [...problems, { path: "", message: decoded.error }];
   const parser = new SaxesParser({ xmlns: true });
   const order: string[] = [];
   let depth = 0;
+  let element: { name: string; text: string } | undefined;
+  const addText = (text: string) => {
+    if (element && depth === 2) element.text += text;
+  };
+  parser.on("text", addText);
+  parser.on("cdata", addText);
   parser.on("error", (error) => {
     problems.push({ path: "", message: error.message });
   });
@@ -596,18 +622,40 @@ export function validateComicInfoXml(bytes: Uint8Array): ValidationProblem[] {
           "must not carry a namespace or prefix (the schema has no target namespace)",
       });
     for (const attribute of Object.values(tag.attributes)) {
-      if (
-        attribute.uri !== "" &&
-        !ALLOWED_ATTRIBUTE_NAMESPACES.has(attribute.uri)
-      )
+      if (attribute.uri !== "" && !isIgnorableAttribute(attribute))
         problems.push({
           path: `${tag.name}@${attribute.name}`,
           message: "is in a namespace the schema does not allow",
         });
     }
-    if (depth === 2) order.push(tag.local);
+    if (depth === 2) {
+      order.push(tag.local);
+      element = { name: tag.local, text: "" };
+    }
   });
   parser.on("closetag", () => {
+    if (depth === 2 && element) {
+      const kind = FIELD_KIND.get(element.name);
+      const allowed: readonly string[] | undefined =
+        kind === "YesNo"
+          ? YES_NO
+          : kind === "Manga"
+            ? MANGA
+            : kind === "AgeRating"
+              ? AGE_RATING
+              : undefined;
+      if (
+        allowed &&
+        element.text !== "" &&
+        !allowed.includes(element.text) &&
+        allowed.includes(xsdTrim(element.text))
+      )
+        problems.push({
+          path: element.name,
+          message: `has whitespace around '${xsdTrim(element.text)}'; the enumeration value must be written exactly`,
+        });
+      element = undefined;
+    }
     depth--;
   });
   try {

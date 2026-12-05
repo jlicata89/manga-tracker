@@ -137,20 +137,27 @@ export async function inspectCbz(
   path: string,
   options: InspectOptions = {},
 ): Promise<CbzInspection> {
-  const limits: ZipLimits = { ...DEFAULT_ZIP_LIMITS, ...options.limits };
-  const verifyContents = options.verifyContents ?? true;
   const handle = await openArchive(path);
   try {
-    return await inspectOpen(
-      handle,
-      path,
-      limits,
-      verifyContents,
-      options.maxComicInfoBytes ?? DEFAULT_MAX_COMICINFO_BYTES,
-    );
+    return await inspectHandle(handle, path, options);
   } finally {
     await handle.close();
   }
+}
+
+/** `inspectCbz` on an archive the caller has open, so a later copy reads exactly the bytes that were inspected. */
+export async function inspectHandle(
+  handle: FileHandle,
+  path: string,
+  options: InspectOptions = {},
+): Promise<CbzInspection> {
+  return inspectOpen(
+    handle,
+    path,
+    { ...DEFAULT_ZIP_LIMITS, ...options.limits },
+    options.verifyContents ?? true,
+    options.maxComicInfoBytes ?? DEFAULT_MAX_COMICINFO_BYTES,
+  );
 }
 
 async function inspectOpen(
@@ -199,13 +206,8 @@ async function inspectOpen(
   // Contents are only decompressed when the structure is sound: a bomb or overlapping archive is never inflated.
   if (verifyContents && structurallySound) {
     for (const entry of directory.entries) {
-      // Only a physically empty entry has nothing to verify; a directory carrying any bytes is decompressed too.
-      if (
-        entry.compressedSize === 0 &&
-        entry.uncompressedSize === 0 &&
-        entry.crc32 === 0
-      )
-        continue;
+      // Every entry is verified, directories and empty files included: an empty stored entry costs nothing, a
+      // deflated entry must hold a complete deflate stream, and an empty page still gets its image check.
       let head = Buffer.alloc(0);
       try {
         const { crc32, size } = await inflateEntry(handle, entry, (chunk) => {

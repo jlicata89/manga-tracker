@@ -121,6 +121,29 @@ export const FIELD_KIND: ReadonlyMap<string, FieldKind> = new Map(
   COMICINFO_FIELDS,
 );
 
+/**
+ * The XSD `default` of each scalar element, as lexical text. A schema-aware reader gives an empty element
+ * (`<Count/>`) this value. CommunityRating has none.
+ */
+export const FIELD_DEFAULTS: Readonly<Partial<Record<FieldName, string>>> = {
+  ...Object.fromEntries(
+    COMICINFO_FIELDS.filter(([, kind]) => kind === "string").map(([name]) => [
+      name,
+      "",
+    ]),
+  ),
+  Count: "-1",
+  Volume: "-1",
+  AlternateCount: "-1",
+  Year: "-1",
+  Month: "-1",
+  Day: "-1",
+  PageCount: "0",
+  BlackAndWhite: "Unknown",
+  Manga: "Unknown",
+  AgeRating: "Unknown",
+};
+
 /** Schema order of the elements of the ComicInfo sequence, including Pages. */
 export const ELEMENT_ORDER: readonly string[] = (() => {
   const names: string[] = COMICINFO_FIELDS.map(([name]) => name);

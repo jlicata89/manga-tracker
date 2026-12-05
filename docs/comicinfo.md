@@ -6,12 +6,12 @@
 
 | Export | Purpose |
 |---|---|
-| `inspectCbz(path, { limits?, verifyContents?, maxComicInfoBytes? })` | Validates an archive and returns `CbzInspection`: `valid`, `contentsVerified`, entries, `pages` in reading order, the parsed root `ComicInfo.xml` (`absent`, `empty`, `parsed`, `invalid`, `unsafe` or `unread`) and typed `problems` (`code`, `severity`, `entry`). Corrupt or malicious archives are reported, not thrown; filesystem errors such as a missing file are thrown. |
-| `parseComicInfo(bytes)` | Tolerant reader. Returns typed `fields`, `pages`, and the `unknown` and `invalid` items it could not map, with their raw text: undefined elements and attributes (on any element), children and text inside `<Page>`, `<Pages>` or the root, and repeated elements after the first. |
-| `validateComicInfo(document)`, `validateComicInfoXml(bytes)` | Strict validation against the pinned schema. The XML variant decodes like the reader and also checks element order, duplicates and namespaces: the schema has no target namespace, so any element in a namespace, or any attribute in a namespace other than `xmlns` and `xsi`, is reported. |
+| `inspectCbz(path, { limits?, verifyContents?, maxComicInfoBytes? })` | Validates an archive and returns `CbzInspection`: `valid`, `contentsVerified`, entries, `pages` in reading order, the parsed root `ComicInfo.xml` (`absent`, `empty`, `parsed`, `invalid`, `unsafe` or `unread`) and typed `problems` (`code`, `severity`, `entry`). Corrupt or malicious archives are reported, not thrown; filesystem errors such as a missing file are thrown. `inspectHandle(handle, path, options)` does the same on an archive the caller already has open. |
+| `parseComicInfo(bytes)` | Tolerant reader. Returns typed `fields`, `pages`, and the `unknown` and `invalid` items it could not map, with their raw text: undefined elements and attributes (on any element), children and text inside `<Page>`, `<Pages>` or the root, and repeated elements after the first. Namespaces are resolved: only namespace declarations and the real `xsi` schema-location hints are ignored, while `xsi:nil`, `xsi:type`, a rebound `xsi` prefix or a prefixed `o:Image` are kept as evidence. An empty element takes its XSD default (`<Count/>` is -1, `<Manga/>` is `Unknown`). Values are trimmed of XSD whitespace only (space, tab, CR, LF). |
+| `validateComicInfo(document)`, `validateComicInfoXml(bytes)` | Strict validation against the pinned schema. The XML variant decodes like the reader and also checks element order, duplicates and namespaces: the schema has no target namespace, so any element in a namespace, and any namespaced attribute other than a namespace declaration or an `xsi` schema-location hint, is reported. Enumeration values (`Manga`, `BlackAndWhite`, `AgeRating`) are checked as written, because their base type keeps whitespace. |
 | `mergeComicInfo(existing, proposal, { replace?, confirmedRightToLeft? })` | Merges catalog metadata into existing XML and returns the document plus a per-field change list (`added`, `replaced`, `kept-existing`, `unchanged`). |
 | `serializeComicInfo(document)` | UTF-8 XML in schema order. It refuses anything that does not validate. |
-| `writeCbzWithComicInfo({ sourcePath, destinationPath, document, dropUnrepresentable? })` | Copy-on-write: creates a new archive with the given `ComicInfo.xml`. |
+| `writeCbzWithComicInfo({ sourcePath, destinationPath, document, dropUnrepresentable?, confirmedRightToLeft? })` | Copy-on-write: creates a new archive with the given `ComicInfo.xml`. |
 | `DEFAULT_ZIP_LIMITS`, `COMICINFO_SCHEMA`, `COMICINFO_FIELDS` | Limits and the pinned schema table. |
 
 ## Pinned schema
@@ -25,7 +25,7 @@ Only v2.0 elements can be written; ISBNs, GTINs and external IDs stay in Postgre
 - **Writing** refuses a document that still holds unknown or invalid items, unless the caller passes `dropUnrepresentable: true`. The dropped items are then returned in `WriteResult.dropped`, so the import review can show them.
 - The original archive keeps its XML unchanged, so nothing is lost silently.
 
-`Manga=YesAndRightToLeft` is never set by default. A proposal that sets it is refused unless `confirmedRightToLeft: true` is passed. Existing values are kept unless the field is listed in `replace`.
+`Manga=YesAndRightToLeft` is never set by default. A proposal that sets it is refused unless `confirmedRightToLeft: true` is passed, both by `mergeComicInfo` and by the writer, so a document built without the merge cannot skip the check. The writer needs no confirmation when the source's `ComicInfo.xml` already says `YesAndRightToLeft`. Existing values are kept unless the field is listed in `replace`.
 
 ## Archive checks
 
@@ -44,7 +44,7 @@ The ZIP reader in `zip.ts` is written for untrusted input rather than taken from
 | Encryption (traditional, strong, AES) and compression methods other than stored and deflate | `encrypted`, `unsupported-compression` |
 | Symbolic links | `symlink` |
 | Every local header agrees with its central entry (name, method, all flags, CRC-32 and sizes); a data descriptor, read with or without its signature and with 32- or 64-bit sizes, holds the central CRC-32 and sizes; entry data ranges do not overlap. A 64-bit value that does not fit is reported, not thrown | `local-header-mismatch`, `overlapping-entries`, `inconsistent-directory` |
-| With `verifyContents` (default): every entry with any data, directories included, decompressed in memory, output capped at its declared size, CRC-32 checked | `size-mismatch`, `crc-mismatch`, `corrupt-data` |
+| With `verifyContents` (default): every entry, directories and empty files included, decompressed in memory, output capped at its declared size, CRC-32 checked. A deflated entry must hold a complete deflate stream that uses exactly its compressed size, because trailing bytes would otherwise lower its declared ratio past the bomb check | `size-mismatch`, `crc-mismatch`, `corrupt-data` |
 | Pages: image extensions in natural, case-insensitive path order, data checked against image signatures; hidden and `__MACOSX` files are not pages | `no-pages` (error), `page-not-image`, `ignored-entry` |
 | `ComicInfo.xml` at the root (case-insensitive), at most 1 MiB, no DOCTYPE, DTD or entities | `comicinfo-invalid`, `comicinfo-unsafe`, `comicinfo-not-at-root`, `comicinfo-name-case`, `comicinfo-page-reference` (warnings) |
 
@@ -55,9 +55,9 @@ Default limits: 10,000 entries; 16 MiB central directory; 512 MiB per entry; 8 G
 ## Writer guarantees
 
 `writeCbzWithComicInfo`:
-1. Refuses a destination that exists or is the source, and a document that does not validate. It inspects the source with contents verified and refuses it unless it is valid.
+1. Refuses a destination that exists or is the source, and a document that does not validate. It opens the source once and inspects it through that handle with contents verified, refusing it unless it is valid; the copy reads the same handle, so replacing the source path cannot swap in uninspected bytes.
 2. Creates the destination exclusively (`wx`). It writes every source entry in its original order, with its name, timestamps, attributes, comments, extra fields and **compressed bytes** unchanged. Only the root `ComicInfo.xml` is new: it replaces the existing one in the same position, or is appended at the end. Data descriptors are folded into the local headers, and ZIP64 records are written when sizes or offsets need them. The archive comment is kept.
-3. Syncs the file, then checks that the source's size and modification time did not change during the write.
+3. Syncs the file, then checks that the opened source's size and modification time (nanoseconds) did not change during the write.
 4. Re-inspects the output with contents verified. It compares every copied entry with the source by name, position, method, sizes, CRC-32 and SHA-256 of the compressed bytes, and checks that the written `ComicInfo.xml` matches the document.
 5. Removes its own partial output on any failure. It records the identity (device and inode) of the file it created and removes the destination only while it is still that file, so a file moved into its place is never deleted; if the destination is replaced during the write, the write fails and leaves it alone. It never deletes or renames anything else.
 
