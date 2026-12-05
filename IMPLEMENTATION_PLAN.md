@@ -11,8 +11,8 @@ Phase 2 is the first major user-facing milestone. Packages below specify module 
 |2 / 006A.1|002,005,006|api + worker; discovery, source claims, conflict/date history, tracking|P0/M|Repeat sync, preserve manual state, simulate source outage|Accepted (`cfce5c3`); live Seven Seas and isolated fixtures|
 |2 / 006A.2|006A.1|web; month/week/list, details, search, filters, follow and ownership|P0/L|Browser test fresh empty install through follow/own/restart; compare publisher data|Accepted (`cfce5c3`); live Seven Seas, isolated fixtures and CI browser tests|
 |2 / 007|005|Optional Comic Vine series search and manual source links|P1/M|Compare identity, test attribution, throttling, key absence and link persistence|Accepted as optional; fixture/API verified; live key pending|
-|3 / 003|Phase 2 gate|comicinfo; safe archive inspection and metadata merge|P0/L|Check supported XML and ZIP limits, verify all page bytes and order|Implemented on `feature/manga-003-comicinfo`; independent review and owner merge pending|
-|3 / 004|002,003|scanner; checkpoints, offline roots, deduplication|P0/L|Incremental scan, offline recovery, 100k synthetic paths|Gated|
+|3 / 003|Phase 2 gate|comicinfo; safe archive inspection and metadata merge|P0/L|Check supported XML and ZIP limits, verify all page bytes and order|Merged (PR #15, `3271f2f`) after independent owner review|
+|3 / 004|002,003|scanner; checkpoints, offline roots, deduplication|P0/L|Incremental scan, offline recovery, 100k synthetic paths|Implemented on `feature/manga-004-scanner`; independent review and owner merge pending|
 |3 / 008|004,006|matching; ranked evidence, held-out calibration, review|P0/L|Confidence intervals and hard-gate fixtures in spec section 7|Gated|
 |3 / 009|003,004,008|importer; atomic staging and recovery manifests|P0/L|Kill/restart, full disk, collision tests; original retained|Gated|
 |3 / 010|004,008,009,006A|web; library, reviews, dry-run, settings|P1/L|E2E review and approve with revision + idempotency checks|Gated|

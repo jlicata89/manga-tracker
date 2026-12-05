@@ -1,5 +1,6 @@
 import { Queue, Worker } from "bullmq";
 import { catalogProcessor } from "./process";
+import { libraryProcessor } from "./library";
 import { startHealthChecks } from "./health-queue";
 import { sources } from "../../packages/providers/publishers";
 import { pool } from "../../packages/db";
@@ -30,7 +31,28 @@ const worker = new Worker("catalog", catalogProcessor(), {
   connection,
   concurrency: 1,
 });
-for (const consumer of [worker, health.worker]) {
+// Library scans: a separate queue so disk-heavy scans never hold up publisher crawls. Scheduled only when
+// LIBRARY_SCAN_INTERVAL_MS is set; roots are configured with `npm run library`.
+const libraryQueue = new Queue("library", { connection });
+const scanInterval = process.env.LIBRARY_SCAN_INTERVAL_MS;
+if (scanInterval) {
+  const every = Number(scanInterval);
+  if (!Number.isSafeInteger(every) || every < 60000)
+    throw Error("Invalid LIBRARY_SCAN_INTERVAL_MS");
+  await libraryQueue.upsertJobScheduler(
+    "library-scan-all",
+    { every },
+    {
+      name: "scan-all",
+      opts: { attempts: 1, removeOnComplete: 50, removeOnFail: 100 },
+    },
+  );
+} else await libraryQueue.removeJobScheduler("library-scan-all");
+const libraryWorker = new Worker("library", libraryProcessor, {
+  connection,
+  concurrency: 1,
+});
+for (const consumer of [worker, libraryWorker, health.worker]) {
   consumer.on("error", () =>
     console.error(JSON.stringify({ event: "worker_error" })),
   );
@@ -39,8 +61,16 @@ for (const consumer of [worker, health.worker]) {
   );
 }
 async function stop() {
-  await Promise.all([worker.close(), health.worker.close()]);
-  await Promise.all([queue.close(), health.queue.close()]);
+  await Promise.all([
+    worker.close(),
+    libraryWorker.close(),
+    health.worker.close(),
+  ]);
+  await Promise.all([
+    queue.close(),
+    libraryQueue.close(),
+    health.queue.close(),
+  ]);
   await pool.end();
 }
 process.once("SIGTERM", stop);

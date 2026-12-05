@@ -1,0 +1,450 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  rename,
+  rm,
+  symlink,
+  unlink,
+  utimes,
+  writeFile,
+} from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import v8 from "node:v8";
+import vm from "node:vm";
+import pg from "pg";
+import { buildZip, comicInfo, makePng, pages } from "./support/zip-builder";
+
+// MANGA-004 acceptance on PostgreSQL: incremental rescans, renames, changes, offline roots, corrupt archives,
+// duplicates, non-ASCII paths, resume after a crash, and the 100,000-file benchmark. Every file is synthetic and
+// lives in a fresh temporary directory; no real library is mounted or read.
+
+const url = new URL(process.env.DATABASE_URL!);
+const admin = new pg.Client({ connectionString: url.href });
+await admin.connect();
+const schema = "verify_library_" + randomUUID().replaceAll("-", "");
+await admin.query("CREATE SCHEMA " + schema);
+url.searchParams.set("options", "-c search_path=" + schema);
+process.env.DATABASE_URL = url.href;
+for (let i = 0; i < 2; i++)
+  execFileSync(process.execPath, ["--import", "tsx", "packages/db/migrate.ts"]);
+const { pool } = await import("../packages/db/index");
+const { addRoot } = await import("../packages/library/roots");
+const { scanRoot, ScanInProgressError } =
+  await import("../packages/library/scan");
+const { RootConfigurationError } = await import("../packages/library/paths");
+
+const workspace = await mkdtemp(join(tmpdir(), "mt-library-"));
+test.after(async () => {
+  await rm(workspace, { recursive: true, force: true });
+  await pool.end();
+  await admin.query(`DROP SCHEMA ${schema} CASCADE`);
+  await admin.end();
+});
+
+const cbz = (seed: number, extra: Parameters<typeof buildZip>[0] = []) =>
+  buildZip([
+    ...pages(2).map((p, i) => ({ ...p, data: makePng(seed * 7 + i) })),
+    ...extra,
+  ]);
+
+async function write(root: string, relative: string, bytes: Uint8Array) {
+  const path = join(root, ...relative.split("/"));
+  await mkdir(join(path, ".."), { recursive: true });
+  await writeFile(path, bytes);
+  return path;
+}
+
+async function newRoot(name: string, graceHours = 0) {
+  const path = join(workspace, name);
+  await mkdir(path, { recursive: true });
+  const root = await addRoot({
+    label: name,
+    path,
+    missingGraceHours: graceHours,
+  });
+  return { ...root, dir: path };
+}
+
+const rows = async (rootId: string) =>
+  (
+    await pool.query(
+      `SELECT id, relative_path, sha256, archive_status, page_count, comicinfo, path_evidence, missing_since,
+         unseen_since, inspected_at FROM library_files WHERE root_id = $1 ORDER BY relative_path`,
+      [rootId],
+    )
+  ).rows;
+const events = async (scanId: string) =>
+  (
+    await pool.query(
+      "SELECT kind, detail FROM library_file_events WHERE scan_id = $1 ORDER BY id",
+      [scanId],
+    )
+  ).rows;
+
+test("migrations apply twice cleanly and add the library tables", async () => {
+  execFileSync(process.execPath, ["--import", "tsx", "packages/db/migrate.ts"]);
+  const tables = (
+    await pool.query(
+      `SELECT table_name FROM information_schema.tables WHERE table_schema = $1
+         AND table_name IN ('library_roots', 'scan_jobs', 'library_files', 'library_file_events') ORDER BY 1`,
+      [schema],
+    )
+  ).rows.map((r) => r.table_name);
+  assert.deepEqual(tables, [
+    "library_file_events",
+    "library_files",
+    "library_roots",
+    "scan_jobs",
+  ]);
+});
+
+test("roots must exist and may not overlap, also through a link", async () => {
+  const base = join(workspace, "overlap");
+  await mkdir(join(base, "inner"), { recursive: true });
+  await addRoot({ label: "overlap", path: base });
+  for (const path of [base, join(base, "inner"), workspace])
+    await assert.rejects(
+      addRoot({ label: "x-" + randomUUID(), path }),
+      RootConfigurationError,
+      path,
+    );
+  await symlink(base, join(workspace, "overlap-link"), "dir");
+  await assert.rejects(
+    addRoot({ label: "via-link", path: join(workspace, "overlap-link") }),
+    /overlaps/,
+  );
+  await assert.rejects(
+    addRoot({ label: "missing", path: join(workspace, "nope", "nope") }),
+    /does not exist/,
+  );
+  await assert.rejects(
+    addRoot({ label: "relative", path: "relative/path" }),
+    /absolute/,
+  );
+});
+
+test("a first scan indexes, hashes and inspects; corrupt archives, duplicates, non-ASCII paths and ComicInfo are handled", async () => {
+  const root = await newRoot("first");
+  await write(root.dir, "Series A/Series A v01 (2020).cbz", cbz(1));
+  await write(
+    root.dir,
+    "Series A/Series A v02.cbz",
+    cbz(2, [
+      comicInfo(
+        "<ComicInfo><Series>Series A</Series><Number>2</Number><Tags>keep</Tags></ComicInfo>",
+      ),
+    ]),
+  );
+  await write(root.dir, "進撃の巨人/進撃の巨人 第1巻.cbz", cbz(3));
+  await write(root.dir, "copies/same as v01.cbz", cbz(1));
+  await write(root.dir, "broken.cbz", Buffer.from("not a zip archive"));
+  await write(root.dir, "notes.txt", Buffer.from("ignored"));
+
+  const result = await scanRoot(root.id, { batchSize: 2 });
+  assert.equal(result.status, "completed", result.message);
+  assert.equal(result.counters.seen, 5);
+  assert.equal(result.counters.added, 5);
+  assert.equal(result.counters.hashed, 5);
+  assert.equal(result.counters.corrupt, 1);
+  assert.equal(result.counters.duplicateGroups, 1);
+
+  const files = await rows(root.id);
+  assert.deepEqual(
+    files.map((f) => f.relative_path),
+    [
+      "Series A/Series A v01 (2020).cbz",
+      "Series A/Series A v02.cbz",
+      "broken.cbz",
+      "copies/same as v01.cbz",
+      "進撃の巨人/進撃の巨人 第1巻.cbz",
+    ],
+  );
+  const byPath = new Map(files.map((f) => [f.relative_path, f]));
+  assert.equal(byPath.get("broken.cbz").archive_status, "corrupt");
+  assert.equal(byPath.get("Series A/Series A v01 (2020).cbz").page_count, 2);
+  assert.equal(
+    byPath.get("copies/same as v01.cbz").sha256,
+    byPath.get("Series A/Series A v01 (2020).cbz").sha256,
+    "byte duplicates share a hash; neither is removed",
+  );
+  const v02 = byPath.get("Series A/Series A v02.cbz");
+  assert.equal(v02.comicinfo.status, "parsed");
+  assert.deepEqual(v02.comicinfo.fields, { Series: "Series A", Number: "2" });
+  assert.deepEqual(v02.comicinfo.unknown, ["Tags"]);
+  assert.equal(
+    byPath.get("Series A/Series A v01 (2020).cbz").path_evidence.volume,
+    "1",
+  );
+  assert.equal(
+    byPath.get("Series A/Series A v01 (2020).cbz").path_evidence.year,
+    2020,
+  );
+  assert.deepEqual(
+    (await events(result.scanId)).map((e) => e.kind),
+    Array(5).fill("added"),
+  );
+});
+
+test("an incremental rescan skips unchanged files; changes, additions and renames reconcile", async () => {
+  const root = await newRoot("incremental");
+  await write(root.dir, "a/one.cbz", cbz(10));
+  await write(root.dir, "a/two.cbz", cbz(11));
+  const changed = await write(root.dir, "a/three.cbz", cbz(12));
+  await scanRoot(root.id);
+  const before = await rows(root.id);
+
+  const again = await scanRoot(root.id);
+  assert.equal(again.counters.unchanged, 3);
+  assert.equal(again.counters.hashed, 0, "unchanged files are not read");
+  assert.deepEqual(
+    (await rows(root.id)).map((r) => r.inspected_at.getTime()),
+    before.map((r) => r.inspected_at.getTime()),
+  );
+
+  await writeFile(changed, cbz(13));
+  const later = new Date(Date.now() + 60_000);
+  await utimes(changed, later, later);
+  await rename(join(root.dir, "a", "two.cbz"), join(root.dir, "b-moved.cbz"));
+  await write(root.dir, "a/four.cbz", cbz(14));
+  const result = await scanRoot(root.id);
+  assert.equal(result.status, "completed", result.message);
+  assert.equal(result.counters.changed, 1);
+  assert.equal(result.counters.moved, 1);
+  assert.equal(result.counters.added, 1);
+  assert.equal(result.counters.unseen, 0, "a moved file is not unseen");
+  assert.equal(result.counters.hashed, 2, "only the changed and new files");
+
+  const after = await rows(root.id);
+  const moved = after.find((r) => r.relative_path === "b-moved.cbz");
+  assert.equal(
+    moved.id,
+    before.find((r) => r.relative_path === "a/two.cbz").id,
+    "a moved file keeps its identity",
+  );
+  assert.equal(after.length, 4);
+  assert.notEqual(
+    after.find((r) => r.relative_path === "a/three.cbz").sha256,
+    before.find((r) => r.relative_path === "a/three.cbz").sha256,
+  );
+  const kinds = (await events(result.scanId)).map((e) => e.kind).sort();
+  assert.deepEqual(kinds, ["added", "changed", "moved"]);
+  const move = (await events(result.scanId)).find((e) => e.kind === "moved");
+  assert.deepEqual(
+    { from: move.detail.from, to: move.detail.to },
+    { from: "a/two.cbz", to: "b-moved.cbz" },
+  );
+
+  const full = await scanRoot(root.id, { mode: "full" });
+  assert.equal(full.counters.hashed, 4, "a full scan re-reads everything");
+  assert.equal(full.counters.changed, 4);
+});
+
+test("a deleted file is unseen, then missing after the grace period; it is restored when it returns", async () => {
+  const graceful = await newRoot("graceful", 24);
+  for (let i = 0; i < 4; i++)
+    await write(graceful.dir, `v${i}.cbz`, cbz(20 + i));
+  await scanRoot(graceful.id);
+  await rename(join(graceful.dir, "v0.cbz"), join(workspace, "v0-away.cbz"));
+  const first = await scanRoot(graceful.id);
+  assert.equal(first.counters.unseen, 1);
+  assert.equal(first.counters.missing, 0, "the grace period has not passed");
+  const unseen = (await rows(graceful.id)).find(
+    (r) => r.relative_path === "v0.cbz",
+  );
+  assert.ok(unseen.unseen_since);
+  assert.equal(unseen.missing_since, null);
+
+  const immediate = await newRoot("immediate", 0);
+  for (let i = 0; i < 4; i++)
+    await write(immediate.dir, `v${i}.cbz`, cbz(30 + i));
+  await scanRoot(immediate.id);
+  const away = join(workspace, "immediate-v1.cbz");
+  await rename(join(immediate.dir, "v1.cbz"), away);
+  const gone = await scanRoot(immediate.id);
+  assert.equal(gone.counters.missing, 1);
+  assert.equal((await rows(immediate.id)).length, 4, "no row is deleted");
+  await rename(away, join(immediate.dir, "v1.cbz"));
+  const back = await scanRoot(immediate.id);
+  assert.equal(back.counters.restored, 1);
+  assert.equal(
+    (await rows(immediate.id)).filter((r) => r.missing_since).length,
+    0,
+  );
+  assert.ok((await events(back.scanId)).some((e) => e.kind === "restored"));
+});
+
+test("an offline root never marks files missing; restoring it and rescanning recovers", async () => {
+  const root = await newRoot("offline", 0);
+  for (let i = 0; i < 5; i++) await write(root.dir, `s/v${i}.cbz`, cbz(40 + i));
+  await scanRoot(root.id);
+  const before = await rows(root.id);
+  const parked = join(workspace, "offline-parked");
+
+  // The share is gone: the root path does not exist.
+  await rename(root.dir, parked);
+  const unavailable = await scanRoot(root.id);
+  assert.equal(unavailable.status, "root-unavailable");
+  // An empty mount point where the share used to be.
+  await mkdir(root.dir);
+  const empty = await scanRoot(root.id);
+  assert.equal(empty.status, "root-unavailable", empty.message);
+  assert.deepEqual(await rows(root.id), before, "nothing changed");
+
+  await rm(root.dir, { recursive: true });
+  await rename(parked, root.dir);
+  const restored = await scanRoot(root.id);
+  assert.equal(restored.status, "completed", restored.message);
+  assert.equal(restored.counters.unchanged, 5);
+  assert.equal(restored.counters.unseen + restored.counters.missing, 0);
+});
+
+test("a mass disappearance is held until accepted; unreadable directories are never unseen", async () => {
+  const root = await newRoot("mass", 0);
+  for (let i = 0; i < 10; i++)
+    await write(root.dir, `m/v${i}.cbz`, cbz(50 + i));
+  await write(root.dir, "locked/keep.cbz", cbz(60));
+  await scanRoot(root.id);
+  for (let i = 0; i < 7; i++) await unlink(join(root.dir, "m", `v${i}.cbz`));
+  const held = await scanRoot(root.id);
+  assert.equal(held.status, "completed");
+  assert.equal(held.counters.missingHeld, 7);
+  assert.equal(held.counters.missing, 0);
+  assert.match(held.message ?? "", /held/);
+  const accepted = await scanRoot(root.id, { allowMassMissing: true });
+  assert.equal(accepted.counters.missing, 7);
+
+  if (process.getuid?.() !== 0) {
+    await chmod(join(root.dir, "locked"), 0o000);
+    try {
+      const locked = await scanRoot(root.id);
+      assert.equal(locked.counters.skippedPermission, 1);
+      assert.equal(locked.counters.unseen, 0);
+      const keep = (await rows(root.id)).find(
+        (r) => r.relative_path === "locked/keep.cbz",
+      );
+      assert.equal(keep.unseen_since, null);
+      assert.equal(keep.missing_since, null);
+    } finally {
+      await chmod(join(root.dir, "locked"), 0o755);
+    }
+  }
+});
+
+test("an interrupted scan resumes from its checkpoint without re-reading committed files", async () => {
+  const root = await newRoot("resume", 0);
+  for (let i = 0; i < 9; i++) await write(root.dir, `r/${i}.cbz`, cbz(70 + i));
+  let batches = 0;
+  await assert.rejects(
+    scanRoot(root.id, {
+      batchSize: 3,
+      onBatch: () => {
+        if (++batches === 2) throw new Error("simulated crash");
+      },
+    }),
+    /simulated crash/,
+  );
+  await assert.rejects(scanRoot(root.id), ScanInProgressError);
+  const resumed = await scanRoot(root.id, { batchSize: 3, staleAfterMs: 0 });
+  assert.equal(resumed.resumed, true);
+  assert.equal(resumed.status, "completed", resumed.message);
+  assert.equal(resumed.counters.seen, 9);
+  assert.equal(resumed.counters.hashed, 9, "each file was hashed once");
+  assert.equal((await rows(root.id)).length, 9);
+});
+
+test("a dry run reports what a scan would do without indexing anything", async () => {
+  const root = await newRoot("dry");
+  for (let i = 0; i < 3; i++) await write(root.dir, `${i}.cbz`, cbz(80 + i));
+  const dry = await scanRoot(root.id, { mode: "dry-run" });
+  assert.equal(dry.status, "completed");
+  assert.equal(dry.counters.wouldInspect, 3);
+  assert.equal(dry.counters.hashed, 0);
+  assert.equal((await rows(root.id)).length, 0);
+});
+
+const benchmarkFiles = Number(process.env.LIBRARY_BENCH_FILES ?? 100_000);
+test(
+  `benchmark: ${benchmarkFiles.toLocaleString("en")} synthetic files scan without unbounded memory growth`,
+  { timeout: 20 * 60_000 },
+  async () => {
+    v8.setFlagsFromString("--expose-gc");
+    const gc = vm.runInNewContext("gc") as () => void;
+    const root = await newRoot("benchmark");
+    const started = Date.now();
+    let written = 0;
+    const perDirectory = 100;
+    const writeOne = async (i: number) => {
+      const bytes = buildZip([
+        { name: "001.png", data: makePng(i % 251), method: 0 },
+        { name: "id.txt", data: Buffer.from(String(i)), method: 0 },
+      ]);
+      await write(
+        root.dir,
+        `series ${String(Math.floor(i / perDirectory)).padStart(4, "0")}/volume ${i % perDirectory}.cbz`,
+        bytes,
+      );
+    };
+    await Promise.all(
+      Array.from({ length: 32 }, async () => {
+        while (written < benchmarkFiles) await writeOne(written++);
+      }),
+    );
+    const generationMs = Date.now() - started;
+
+    const heap: { files: number; heapMiB: number }[] = [];
+    let peakRssMiB = 0;
+    const sample = setInterval(() => {
+      peakRssMiB = Math.max(peakRssMiB, process.memoryUsage().rss / 2 ** 20);
+    }, 200);
+    let processed = 0;
+    const firstStarted = Date.now();
+    const first = await scanRoot(root.id, {
+      onBatch: () => {
+        processed += 250;
+        if (processed % (benchmarkFiles / 10) < 250) {
+          gc();
+          heap.push({
+            files: processed,
+            heapMiB: process.memoryUsage().heapUsed / 2 ** 20,
+          });
+        }
+      },
+    });
+    const firstMs = Date.now() - firstStarted;
+    const rescanStarted = Date.now();
+    const rescan = await scanRoot(root.id);
+    const rescanMs = Date.now() - rescanStarted;
+    clearInterval(sample);
+
+    assert.equal(first.status, "completed", first.message);
+    assert.equal(first.counters.added, benchmarkFiles);
+    assert.equal(rescan.counters.unchanged, benchmarkFiles);
+    assert.equal(rescan.counters.hashed, 0);
+    const growth = heap.at(-1)!.heapMiB - heap[0].heapMiB;
+    console.log(
+      JSON.stringify({
+        benchmark: "library-scan",
+        files: benchmarkFiles,
+        node: process.version,
+        platform: `${process.platform} ${process.arch}`,
+        generationSeconds: generationMs / 1000,
+        firstScanSeconds: firstMs / 1000,
+        firstScanFilesPerSecond: Math.round(benchmarkFiles / (firstMs / 1000)),
+        incrementalRescanSeconds: rescanMs / 1000,
+        heapAfterGcMiB: heap.map((h) => [h.files, Math.round(h.heapMiB)]),
+        heapGrowthMiB: Math.round(growth),
+        peakRssMiB: Math.round(peakRssMiB),
+      }),
+    );
+    assert.ok(
+      growth < 64,
+      `heap grew ${growth.toFixed(1)} MiB between the first and last tenth of the scan`,
+    );
+  },
+);

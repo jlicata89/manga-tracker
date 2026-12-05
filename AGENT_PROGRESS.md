@@ -437,3 +437,68 @@ Validation (5 December, Windows PowerShell 5.1, Node 26):
 Integration and browser stages were not rerun, because nothing in the application calls the package.
 
 Review: the corrections need the owner's re-review on the new head.
+
+## Phase 3 / MANGA-004 • Read-only library scanner, 5 December 2026
+
+PR #15 (MANGA-003) was merged by the owner as `3271f2f` after the owner's independent re-review. Under the Phase 3 authorization of 3 December, MANGA-004 (issue #5) is implemented on `feature/manga-004-scanner`. Design note: `docs/library-scanner.md`.
+
+Changes:
+- `packages/db/migrations/015_library.sql` (additive, new tables only): `library_roots`, `scan_jobs` (one running per root), `library_files` (unique `(root_id, relative_path)`, SHA-256, `mtime_ns`, device and inode, archive status, ComicInfo summary, path evidence, `unseen_since`, `missing_since`) and the append-only `library_file_events`. `manual_tracking` is untouched.
+- New workspace package `packages/library` (`@manga/library`):
+  - `paths.ts`, `walk.ts`, `evidence.ts` and `fingerprint.ts`: pure modules;
+  - `scan.ts`: the scanner, on PostgreSQL;
+  - `roots.ts`: rejects overlapping roots, including through links;
+  - `cli.ts`: `npm run library`.
+- `apps/worker`: a separate `library` queue, concurrency 1. A `scan-all` schedule exists only when `LIBRARY_SCAN_INTERVAL_MS` is set (Compose passes it to the worker, empty by default).
+- `Dockerfile` copies the `comicinfo` and `library` workspace manifests before `npm ci`. `package.json` adds the `library` script; `package-lock.json` adds the workspace link.
+- Docs: `docs/library-scanner.md` (new), `docs/KNOWN_LIMITATIONS.md`, `ARCHITECTURE.md`, `IMPLEMENTATION_PLAN.md` (row 003 merged, row 004 implemented), `.env.example`.
+
+Scope kept out, per the issue: matching, ownership, importing, file moves, metadata writes, API endpoints and web pages (MANGA-008, 009, 010). No library is mounted in Compose or tests.
+
+Coverage of the issue #5 acceptance criteria:
+
+| Criterion | Tests |
+|---|---|
+| An incremental rescan skips unchanged files; additions, renames and changes reconcile | `library-scan.integration`: no file read on rescan (`hashed` 0, `inspected_at` unchanged); a change by `mtime`; an addition; a rename across directories that keeps the row id with a `moved` event; full mode re-reads everything |
+| An offline root never marks files deleted; restoring and rescanning recovers | A missing root path and an empty mount point both give `root-unavailable` with no row changed; the restored root rescans unchanged. Also: the grace period, a restore after missing, the mass-disappearance hold, and unreadable directories never unseen |
+| Corrupt archives, duplicate SHA-256, non-ASCII paths and existing ComicInfo | First-scan test: a corrupt archive is `corrupt`, byte duplicates are counted and both kept, a Japanese path is preserved, and ComicInfo fields and unknown elements are summarized |
+| 100,000-record benchmark without unbounded memory growth | The benchmark test (results below) |
+| Migrations apply twice cleanly on an isolated database | Applied twice at suite start and once more in the test, in a fresh schema of the isolated stack |
+| Read-only, bounded concurrency, checkpoint, no links outside roots, permission errors | `library-walk.test` (walk order and resume after every checkpoint, links and junctions not followed, exclusions, unreadable directories), plus the integration resume-after-crash test (each file hashed once) |
+
+Validation (5 December, Windows PowerShell 5.1, Node 26 on the host, Docker Desktop):
+
+| Command | Result |
+|---|---|
+| `scripts/validate.ps1 -Stage All` | Passed (exit 0) |
+| – Static (`npm ci`, `npm run check`, `npm run build`) | Passed |
+| – Unit (`npm test`) | 84 passed, 1 skipped (the unreadable-directory test cannot withdraw permissions on Windows; the integration suite covers it in the Linux container) |
+| – Guard self-test | 40 of 40 cases as expected |
+| – Integration suites (5 files, in the API container) | 44/44 passed (34 existing + 10 new), 367 s |
+| – Synthetic seed and Playwright | 9 passed |
+| – Restart persistence | Passed |
+| – Teardown of `mtval-20261205034251-2b7386` | Completed; the live `manga-tracker` containers were untouched (up 5 days) |
+
+The worker's `LIBRARY_SCAN_INTERVAL_MS` line in `docker-compose.yml` was added after this run had rendered the Compose file, so the Integration stage did not cover it. It passes an empty value by default, so no scan is scheduled; the worker code that reads it was covered.
+
+Benchmark (`tests/library-scan.integration.ts`, isolated stack: API container `node:24-bookworm-slim`, Node v24.23.0, linux x64, Docker Desktop on Windows 10, PostgreSQL 17):
+
+| Measure | Result |
+|---|---|
+| Files | 100,000 synthetic CBZ (1,000 directories of 100, two stored entries each) |
+| Generation | 40.8 s |
+| First scan (hash and inspect everything) | 280.9 s, about 356 files/s, concurrency 2, batches of 250 |
+| Incremental rescan (nothing changed) | 36.3 s |
+| Heap after GC at each tenth | 13 MiB at every tenth (growth 0 MiB; the test fails at 64 MiB) |
+| Peak RSS | 295 MiB |
+
+There is no speed target; these figures describe this machine only. The benchmark takes about 6 of the 10 minutes the Integration stage allows its suites. `LIBRARY_BENCH_FILES` lowers the count; whether to make the benchmark opt-in is an open owner decision.
+
+Migration impact: additive. Rollback is reverting the code and, after a backup, dropping the four new tables (`docs/library-scanner.md`). No library file is ever written.
+
+Review: not yet independently reviewed. The implementer (Claude Code) is not an independent reviewer.
+
+Outstanding:
+- Independent review of the PR head by another provider or the owner.
+- Owner merge.
+- Then MANGA-008 (issue #6, matching).
