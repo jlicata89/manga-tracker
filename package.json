@@ -15,7 +15,8 @@
     "migrate": "tsx packages/db/migrate.ts",
     "seed": "tsx packages/db/seed.ts",
     "api": "tsx apps/api/main.ts",
-    "worker": "tsx apps/worker/main.ts"
+    "worker": "tsx apps/worker/main.ts",
+    "library": "tsx packages/library/cli.ts"
   },
   "dependencies": {
     "@fastify/rate-limit": "^10.0.0",
