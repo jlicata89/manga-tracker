@@ -1,6 +1,6 @@
 import { realpath, stat } from "node:fs/promises";
 import { resolve } from "node:path";
-import { pool } from "../db/index.ts";
+import { pool, transaction } from "../db/index.ts";
 import {
   RootConfigurationError,
   pathsOverlap,
@@ -61,25 +61,32 @@ export async function addRoot(input: {
       `'${path}' does not exist, is not a directory or cannot be read`,
     );
   }
-  for (const other of await listRoots()) {
-    const otherReal = await realpath(other.path).catch(() => other.path);
-    if (pathsOverlap(path, other.path) || pathsOverlap(real, otherReal))
-      throw new RootConfigurationError(
-        `'${path}' overlaps the root '${other.label}' (${other.path}); roots must not contain each other`,
-      );
-  }
   try {
-    await pool.query(
-      `INSERT INTO library_roots (label, path, kind, missing_grace, excluded_names)
-       VALUES ($1, $2, $3, make_interval(secs => $4), $5)`,
-      [
-        input.label,
-        path,
-        input.kind ?? "library",
-        grace * 3600,
-        input.excludedNames ?? [],
-      ],
-    );
+    // One registration at a time: the overlap check and the insert share a transaction under an advisory lock, so
+    // two concurrent additions of nested paths cannot both pass the check.
+    await transaction(async (c) => {
+      await c.query("SELECT pg_advisory_xact_lock(68017355)");
+      for (const other of (
+        await c.query("SELECT label, path FROM library_roots")
+      ).rows as { label: string; path: string }[]) {
+        const otherReal = await realpath(other.path).catch(() => other.path);
+        if (pathsOverlap(path, other.path) || pathsOverlap(real, otherReal))
+          throw new RootConfigurationError(
+            `'${path}' overlaps the root '${other.label}' (${other.path}); roots must not contain each other`,
+          );
+      }
+      await c.query(
+        `INSERT INTO library_roots (label, path, kind, missing_grace, excluded_names)
+         VALUES ($1, $2, $3, make_interval(secs => $4), $5)`,
+        [
+          input.label,
+          path,
+          input.kind ?? "library",
+          grace * 3600,
+          input.excludedNames ?? [],
+        ],
+      );
+    });
   } catch (error) {
     if ((error as { code?: string }).code === "23505")
       throw new RootConfigurationError(

@@ -68,7 +68,8 @@ interface Frame {
   index: number;
 }
 
-const utf8 = new TextDecoder("utf-8", { fatal: true });
+// ignoreBOM keeps a leading U+FEFF in a name; the default would strip it and name a different file.
+const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 async function list(
   absolute: string,
@@ -190,8 +191,30 @@ export async function* walkLibrary(
     if (type === "directory") {
       if (isExcludedDirectory(entry.name, options.excludedNames)) continue;
       if (directoryBeforeCheckpoint(segments, options.after)) continue;
+      // The listing's entry type may be stale: the directory could have been replaced by a link since. Check it
+      // with lstat before listing and again after, and refuse it unless it is the same real directory both times.
       try {
+        const before = await lstat(absolutePath, { bigint: true });
+        if (before.isSymbolicLink()) {
+          yield { kind: "symlink", relativePath };
+          continue;
+        }
+        if (!before.isDirectory()) continue;
         const { entries, undecodable } = await list(absolutePath);
+        const after = await lstat(absolutePath, { bigint: true });
+        if (
+          !after.isDirectory() ||
+          after.dev !== before.dev ||
+          after.ino !== before.ino
+        ) {
+          yield {
+            kind: "skipped",
+            relativePath,
+            reason: "vanished",
+            code: "REPLACED",
+          };
+          continue;
+        }
         for (let i = 0; i < undecodable; i++)
           yield { kind: "undecodable", parent: relativePath };
         stack.push({ segments, entries, index: 0 });

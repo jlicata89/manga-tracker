@@ -2,6 +2,7 @@ import type { Job } from "bullmq";
 import { listRoots } from "../../packages/library/roots.ts";
 import {
   ScanInProgressError,
+  ScanLeaseLostError,
   scanRoot,
   type ScanMode,
   type ScanResult,
@@ -29,8 +30,12 @@ export async function libraryProcessor(job: Job): Promise<ScanResult[]> {
       try {
         results.push(await scanRoot(root.id));
       } catch (error) {
-        // Another scan of this root is running; the schedule tries again next time.
-        if (!(error instanceof ScanInProgressError)) throw error;
+        // Another caller is scanning this root; the schedule tries again next time.
+        if (
+          !(error instanceof ScanInProgressError) &&
+          !(error instanceof ScanLeaseLostError)
+        )
+          throw error;
       }
     }
     return results;

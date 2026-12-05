@@ -3,8 +3,12 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import {
   chmod,
+  lstat,
   mkdir,
   mkdtemp,
+  open,
+  realpath,
+  rename,
   rm,
   symlink,
   writeFile,
@@ -12,7 +16,13 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathEvidence } from "../packages/library/evidence";
-import { mapLimit, sha256File } from "../packages/library/fingerprint";
+import { mapLimit } from "../packages/library/fingerprint";
+import {
+  classifyReadError,
+  isInside,
+  openContained,
+  sha256Handle,
+} from "../packages/library/read";
 import {
   RootConfigurationError,
   compareSegments,
@@ -249,19 +259,32 @@ test("file names and parent directories give alternate evidence, never facts", (
   assert.equal(pathEvidence("Part 2 Story.cbz").volume, undefined);
 });
 
-test("SHA-256 hashing streams the file, and mapLimit keeps order within its limit", async () => {
+test("SHA-256 hashing reads an open handle, and mapLimit keeps order within its limit and stops at a failure", async () => {
   const dir = await tree([]);
   try {
     const bytes = Buffer.alloc(3 * 1024 * 1024 + 7, 0x5a);
     const path = join(dir, "big.cbz");
     await writeFile(path, bytes);
-    assert.equal(
-      await sha256File(path),
-      createHash("sha256").update(bytes).digest("hex"),
-    );
-    const started = Date.now();
-    await sha256File(path, { bytesPerSecond: 16 * 1024 * 1024 });
-    assert.ok(Date.now() - started >= 150, "the throttle slows the read");
+    const handle = await open(path, "r");
+    try {
+      assert.equal(
+        await sha256Handle(handle),
+        createHash("sha256").update(bytes).digest("hex"),
+      );
+      const started = Date.now();
+      await sha256Handle(handle, { bytesPerSecond: 16 * 1024 * 1024 });
+      assert.ok(Date.now() - started >= 150, "the throttle slows the read");
+      await assert.rejects(
+        sha256Handle(handle, {
+          signal: () => {
+            throw new Error("stop");
+          },
+        }),
+        /stop/,
+      );
+    } finally {
+      await handle.close();
+    }
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -276,4 +299,112 @@ test("SHA-256 hashing streams the file, and mapLimit keeps order within its limi
   });
   assert.deepEqual(out, [50, 10, 40, 20, 30]);
   assert.equal(peak, 2);
+  // Two workers: one fails at once, the other is busy. Once it finishes it must not start another item.
+  const started: number[] = [];
+  await assert.rejects(
+    mapLimit([1, 2, 3, 4, 5, 6], 2, async (n) => {
+      started.push(n);
+      if (n === 2) throw new Error("boom");
+      await new Promise((r) => setTimeout(r, 20));
+      return n;
+    }),
+    /boom/,
+  );
+  await new Promise((r) => setTimeout(r, 100));
+  assert.deepEqual(started, [1, 2], "nothing new starts after a failure");
+});
+
+test("a file is read only if it is still the walked file and inside the root", async (t) => {
+  const outside = await tree(["elsewhere/secret.cbz"]);
+  const root = await tree(["a.cbz", "b.cbz"]);
+  try {
+    const rootReal = await realpath(root);
+    const walked = await lstat(join(root, "a.cbz"), { bigint: true });
+    const ok = await openContained(join(root, "a.cbz"), rootReal, walked);
+    assert.ok("handle" in ok);
+    await ok.handle.close();
+
+    // Replaced by another file between the walk and the read.
+    await rename(join(root, "b.cbz"), join(root, "a.cbz"));
+    const replaced = await openContained(join(root, "a.cbz"), rootReal, walked);
+    assert.deepEqual(replaced, { failure: "replaced", code: "IDENTITY" });
+
+    // A parent directory that now leads outside the root.
+    try {
+      await symlink(
+        join(outside, "elsewhere"),
+        join(root, "linked"),
+        process.platform === "win32" ? "junction" : "dir",
+      );
+    } catch {
+      t.skip("cannot create a directory link here");
+      return;
+    }
+    const through = join(root, "linked", "secret.cbz");
+    const outsideStat = await lstat(through, { bigint: true });
+    assert.deepEqual(await openContained(through, rootReal, outsideStat), {
+      failure: "replaced",
+      code: "OUTSIDE_ROOT",
+    });
+    assert.equal(isInside(join(rootReal, "x", "y.cbz"), rootReal), true);
+    assert.equal(isInside(rootReal + "-other", rootReal), false);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+    await rm(outside, { recursive: true, force: true });
+  }
+});
+
+test("read errors: permission is retried, a vanished or relinked file is skipped, anything else stops the scan", () => {
+  const error = (code: string) => Object.assign(new Error(code), { code });
+  assert.equal(classifyReadError(error("EACCES")), "permission");
+  assert.equal(classifyReadError(error("EPERM")), "permission");
+  assert.equal(classifyReadError(error("ENOENT")), "vanished");
+  assert.equal(classifyReadError(error("ELOOP")), "replaced");
+  for (const code of ["EIO", "ESTALE", "ENOTCONN", "EHOSTDOWN", "UNKNOWN"])
+    assert.equal(classifyReadError(error(code)), "fatal", code);
+  assert.equal(classifyReadError(new Error("no code")), "fatal");
+});
+
+test("a leading byte order mark in a name is kept", async () => {
+  const root = await tree(["﻿Book.cbz", "Book.cbz"]);
+  try {
+    assert.deepEqual(files(await collect(root)).sort(), [
+      "Book.cbz",
+      "﻿Book.cbz",
+    ]);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("a directory replaced by a link after its parent was listed is not descended", async (t) => {
+  const outside = await tree(["secret/outside.cbz"]);
+  const root = await tree(["a.cbz", "b/inside.cbz"]);
+  try {
+    const walk = walkLibrary(root);
+    const first = await walk.next();
+    assert.equal(
+      first.value?.kind === "file" && first.value.relativePath,
+      "a.cbz",
+    );
+    // The root's listing already said "b" is a directory; swap it for a link before the walk reaches it.
+    await rm(join(root, "b"), { recursive: true });
+    try {
+      await symlink(
+        join(outside, "secret"),
+        join(root, "b"),
+        process.platform === "win32" ? "junction" : "dir",
+      );
+    } catch {
+      await walk.return(undefined);
+      t.skip("cannot create a directory link here");
+      return;
+    }
+    const rest: WalkEvent[] = [];
+    for await (const event of walk) rest.push(event);
+    assert.deepEqual(rest, [{ kind: "symlink", relativePath: "b" }]);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+    await rm(outside, { recursive: true, force: true });
+  }
 });

@@ -35,8 +35,9 @@ for (let i = 0; i < 2; i++)
   execFileSync(process.execPath, ["--import", "tsx", "packages/db/migrate.ts"]);
 const { pool } = await import("../packages/db/index");
 const { addRoot } = await import("../packages/library/roots");
-const { scanRoot, ScanInProgressError } =
+const { scanRoot, ScanInProgressError, ScanLeaseLostError } =
   await import("../packages/library/scan");
+type ScanResult = Awaited<ReturnType<typeof scanRoot>>;
 const { RootConfigurationError } = await import("../packages/library/paths");
 
 const workspace = await mkdtemp(join(tmpdir(), "mt-library-"));
@@ -366,6 +367,233 @@ test("a dry run reports what a scan would do without indexing anything", async (
   assert.equal(dry.counters.wouldInspect, 3);
   assert.equal(dry.counters.hashed, 0);
   assert.equal((await rows(root.id)).length, 0);
+});
+
+test("roots registered concurrently cannot overlap", async () => {
+  const base = join(workspace, "concurrent");
+  await mkdir(join(base, "inner"), { recursive: true });
+  const results = await Promise.allSettled([
+    addRoot({ label: "concurrent-outer", path: base }),
+    addRoot({ label: "concurrent-inner", path: join(base, "inner") }),
+  ]);
+  assert.equal(
+    results.filter((r) => r.status === "fulfilled").length,
+    1,
+    JSON.stringify(results.map((r) => r.status)),
+  );
+});
+
+test("a stale scan is taken over by exactly one caller, and a caller that lost its lease stops writing", async () => {
+  const root = await newRoot("takeover", 0);
+  for (let i = 0; i < 9; i++) await write(root.dir, `t/${i}.cbz`, cbz(100 + i));
+  const crash = () =>
+    scanRoot(root.id, {
+      batchSize: 3,
+      onBatch: () => {
+        throw new Error("simulated crash");
+      },
+    });
+  await assert.rejects(crash(), /simulated crash/);
+  await new Promise((r) => setTimeout(r, 1200));
+  const contenders = await Promise.allSettled([
+    scanRoot(root.id, { batchSize: 3, staleAfterMs: 1000 }),
+    scanRoot(root.id, { batchSize: 3, staleAfterMs: 1000 }),
+  ]);
+  const won = contenders.filter((r) => r.status === "fulfilled");
+  assert.equal(won.length, 1, JSON.stringify(contenders));
+  assert.ok(
+    contenders.some(
+      (r) => r.status === "rejected" && r.reason instanceof ScanInProgressError,
+    ),
+  );
+  const winner = (won[0] as PromiseFulfilledResult<ScanResult>).value;
+  assert.equal(winner.resumed, true);
+  assert.equal(winner.counters.hashed, 9);
+
+  // Fencing: another caller takes the lease while this scan runs; its next write fails and nothing more is written.
+  const fenced = await newRoot("fenced", 0);
+  for (let i = 0; i < 9; i++)
+    await write(fenced.dir, `f/${i}.cbz`, cbz(120 + i));
+  await assert.rejects(
+    scanRoot(fenced.id, {
+      batchSize: 3,
+      onBatch: async ({ scanId }) => {
+        await pool.query("UPDATE scan_jobs SET lease = $2 WHERE id = $1", [
+          scanId,
+          randomUUID(),
+        ]);
+      },
+    }),
+    ScanLeaseLostError,
+  );
+  assert.equal((await rows(fenced.id)).length, 3, "only the first batch");
+  await pool.query(
+    "UPDATE scan_jobs SET status = 'failed', completed_at = now() WHERE root_id = $1 AND status = 'running'",
+    [fenced.id],
+  );
+});
+
+test("the heartbeat is renewed while a slow batch is still being read", async () => {
+  const root = await newRoot("heartbeat", 0);
+  for (let i = 0; i < 3; i++) await write(root.dir, `${i}.cbz`, cbz(140 + i));
+  const beats = new Set<number>();
+  let committed = false;
+  const watcher = setInterval(async () => {
+    const job = (
+      await pool.query(
+        "SELECT heartbeat_at FROM scan_jobs WHERE root_id = $1 AND status = 'running'",
+        [root.id],
+      )
+    ).rows[0];
+    if (job && !committed) beats.add(job.heartbeat_at.getTime());
+  }, 100);
+  try {
+    // Each file is about 1 KiB; at 1 KiB/s the single batch takes a few seconds to read.
+    await scanRoot(root.id, {
+      batchSize: 10,
+      concurrency: 1,
+      hashBytesPerSecond: 1024,
+      heartbeatMs: 200,
+      onBatch: () => {
+        committed = true;
+      },
+    });
+  } finally {
+    clearInterval(watcher);
+  }
+  assert.ok(beats.size >= 3, `heartbeats seen before the batch: ${beats.size}`);
+});
+
+test("a resumed scan on a replaced root (an empty mount point) starts over and marks nothing missing", async () => {
+  const root = await newRoot("remount", 0);
+  for (let i = 0; i < 9; i++) await write(root.dir, `r/${i}.cbz`, cbz(150 + i));
+  await assert.rejects(
+    scanRoot(root.id, {
+      batchSize: 3,
+      onBatch: () => {
+        throw new Error("simulated crash");
+      },
+    }),
+    /simulated crash/,
+  );
+  const parked = join(workspace, "remount-parked");
+  await rename(root.dir, parked);
+  await mkdir(root.dir);
+  const resumed = await scanRoot(root.id, { batchSize: 3, staleAfterMs: 0 });
+  assert.equal(resumed.resumed, false, "a different root is not resumed");
+  assert.equal(resumed.status, "root-unavailable", resumed.message);
+  const statuses = (
+    await pool.query(
+      "SELECT status, error FROM scan_jobs WHERE root_id = $1 ORDER BY started_at",
+      [root.id],
+    )
+  ).rows;
+  assert.deepEqual(
+    statuses.map((s) => s.status),
+    ["failed", "root-unavailable"],
+  );
+  assert.match(statuses[0].error, /replaced or remounted/);
+  const indexed = await rows(root.id);
+  assert.equal(indexed.length, 3);
+  assert.ok(indexed.every((r) => !r.unseen_since && !r.missing_since));
+
+  await rm(root.dir, { recursive: true });
+  await rename(parked, root.dir);
+  const restored = await scanRoot(root.id, { batchSize: 3 });
+  assert.equal(restored.status, "completed", restored.message);
+  assert.equal(restored.counters.missing + restored.counters.unseen, 0);
+  assert.equal((await rows(root.id)).length, 9);
+});
+
+test("additions do not dilute the mass-disappearance guard", async () => {
+  const root = await newRoot("dilute", 0);
+  for (let i = 0; i < 10; i++)
+    await write(root.dir, `old/${i}.cbz`, cbz(170 + i));
+  await scanRoot(root.id);
+  for (let i = 0; i < 6; i++) await unlink(join(root.dir, "old", `${i}.cbz`));
+  for (let i = 0; i < 10; i++)
+    await write(root.dir, `new/${i}.cbz`, cbz(190 + i));
+  const result = await scanRoot(root.id);
+  assert.equal(result.counters.added, 10);
+  assert.equal(result.counters.missingHeld, 6, result.message);
+  assert.equal(result.counters.missing, 0);
+});
+
+test("a dry run predicts the unseen files a real scan finds, honouring unreadable and already-missing files", async (t) => {
+  if (process.getuid?.() === 0 || process.platform === "win32") {
+    t.skip("permissions cannot be withdrawn here");
+    return;
+  }
+  const root = await newRoot("predict", 0);
+  for (let i = 0; i < 4; i++) await write(root.dir, `m/${i}.cbz`, cbz(210 + i));
+  await write(root.dir, "locked/k.cbz", cbz(215));
+  await scanRoot(root.id);
+  await unlink(join(root.dir, "m", "0.cbz"));
+  assert.equal((await scanRoot(root.id)).counters.missing, 1);
+  await unlink(join(root.dir, "m", "1.cbz"));
+  await chmod(join(root.dir, "locked"), 0o000);
+  try {
+    const dry = await scanRoot(root.id, { mode: "dry-run" });
+    assert.equal(dry.counters.wouldBeUnseen, 1);
+    const real = await scanRoot(root.id);
+    assert.equal(real.counters.unseen, 1);
+  } finally {
+    await chmod(join(root.dir, "locked"), 0o755);
+  }
+});
+
+test("a move found by a scan that did not complete is still reconciled by the next one", async () => {
+  const root = await newRoot("stranded", 0);
+  await write(root.dir, "z/vol.cbz", cbz(230));
+  await write(root.dir, "z/other.cbz", cbz(231));
+  await scanRoot(root.id);
+  const original = (await rows(root.id)).find(
+    (r) => r.relative_path === "z/vol.cbz",
+  );
+  await rename(join(root.dir, "z", "vol.cbz"), join(root.dir, "a-vol.cbz"));
+  // The first batch indexes the new path, then the scan dies; a full scan later supersedes it.
+  await assert.rejects(
+    scanRoot(root.id, {
+      batchSize: 1,
+      onBatch: () => {
+        throw new Error("simulated crash");
+      },
+    }),
+    /simulated crash/,
+  );
+  const next = await scanRoot(root.id, { mode: "full", staleAfterMs: 0 });
+  assert.equal(next.status, "completed", next.message);
+  assert.equal(next.counters.moved, 1);
+  const after = await rows(root.id);
+  assert.equal(after.length, 2);
+  assert.equal(
+    after.find((r) => r.relative_path === "a-vol.cbz").id,
+    original.id,
+  );
+});
+
+test("when unreadable paths overflow, no row is moved, unseen or missing", async (t) => {
+  if (process.getuid?.() === 0 || process.platform === "win32") {
+    t.skip("permissions cannot be withdrawn here");
+    return;
+  }
+  const root = await newRoot("overflow", 0);
+  const bytes = cbz(240);
+  await write(root.dir, "locked/k.cbz", bytes);
+  await write(root.dir, "plain/p.cbz", cbz(241));
+  await scanRoot(root.id);
+  await chmod(join(root.dir, "locked"), 0o000);
+  try {
+    await write(root.dir, "copy/k-copy.cbz", bytes);
+    const result = await scanRoot(root.id, { maxSkipped: 0 });
+    assert.equal(result.counters.moved, 0);
+    assert.equal(result.counters.unseen + result.counters.missing, 0);
+    assert.match(result.message ?? "", /could not be read/);
+    const paths = (await rows(root.id)).map((r) => r.relative_path);
+    assert.deepEqual(paths, ["copy/k-copy.cbz", "locked/k.cbz", "plain/p.cbz"]);
+  } finally {
+    await chmod(join(root.dir, "locked"), 0o755);
+  }
 });
 
 const benchmarkFiles = Number(process.env.LIBRARY_BENCH_FILES ?? 100_000);

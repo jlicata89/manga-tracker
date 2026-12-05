@@ -18,6 +18,9 @@ CREATE TABLE scan_jobs (
   root_id uuid NOT NULL REFERENCES library_roots,
   mode text NOT NULL CHECK (mode IN ('incremental', 'full', 'dry-run')),
   status text NOT NULL CHECK (status IN ('running', 'completed', 'root-unavailable', 'failed')),
+  -- The current owner of a running scan. Every write of a running scan is fenced on it, so a scan taken over after
+  -- it stopped responding cannot keep writing.
+  lease uuid,
   checkpoint jsonb NOT NULL DEFAULT '{}',
   counters jsonb NOT NULL DEFAULT '{}',
   error text,

@@ -9,7 +9,12 @@
 import { pool } from "../db/index.ts";
 import { RootConfigurationError } from "./paths.ts";
 import { addRoot, findRoot, listRoots, setRootEnabled } from "./roots.ts";
-import { ScanInProgressError, scanRoot, type ScanMode } from "./scan.ts";
+import {
+  ScanInProgressError,
+  ScanLeaseLostError,
+  scanRoot,
+  type ScanMode,
+} from "./scan.ts";
 
 class UsageError extends Error {}
 
@@ -128,7 +133,8 @@ try {
   if (
     error instanceof UsageError ||
     error instanceof RootConfigurationError ||
-    error instanceof ScanInProgressError
+    error instanceof ScanInProgressError ||
+    error instanceof ScanLeaseLostError
   ) {
     console.error(error.message);
     process.exitCode = error instanceof UsageError ? 2 : 1;

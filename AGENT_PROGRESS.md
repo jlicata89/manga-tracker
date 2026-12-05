@@ -525,3 +525,73 @@ Outstanding:
 - Independent review of the PR head by another provider or the owner.
 - Owner merge.
 - Then MANGA-008 (issue #6, matching).
+
+## PR #16 Copilot review corrections (MANGA-004), 5 December 2026
+
+Copilot reviewed `b4eab29` and left 13 findings (6 P1, 7 P2). Each was confirmed against the code before it was fixed; none was dismissed.
+
+| Finding | Resolution |
+|---|---|
+| P1: hashing and inspection reopened a path the walk had checked, so a swapped link could be read, and two opens could mix files | New `read.ts`: each file is opened once with `O_NOFOLLOW` where available. It is read only if the open file has the walked device and inode and its real path is inside the root (`/proc/self/fd` on Linux, a checked `realpath` elsewhere). SHA-256 and `inspectHandle` read that one handle, and stability is checked on the handle afterwards |
+| P1: `EIO`, `ESTALE` and `ENOTCONN` became "unreadable" and reconciliation went on; the inspector called them corrupt | Only permission errors give a retryable unreadable row. Every other read error stops the scan (`failed`, or `root-unavailable`) with nothing marked missing. `packages/comicinfo/inspect.ts` throws operating-system errors instead of reporting `corrupt-data` |
+| P1: stale-scan takeover was not atomic | The takeover is one `UPDATE … WHERE heartbeat stale … RETURNING` that sets a new `lease`. Batch writes, failure writes and completion are fenced on the lease (`ScanLeaseLostError`) |
+| P1: the heartbeat was renewed only per batch | A background heartbeat renews the lease every 30 s (`heartbeatMs`), also during slow reads. Losing the lease stops work at the next check, including between hash chunks |
+| P1: an empty mount point on resume could mark the rest missing | The checkpoint records the root's device and inode. A resume on a different root fails the old scan and starts over, so the empty-root guard applies. Completion also requires the same identity |
+| P1: a directory could be replaced by a link after its parent was listed | The walk checks each directory with `lstat` before listing (a link is reported, not followed) and again after; a changed directory is skipped. Files are also protected by the open-time containment check |
+| P2: concurrent root registration could create overlapping roots | Overlap check and insert in one transaction under an advisory lock |
+| P2: new files diluted the mass-disappearance guard | The baseline is files present before this scan (`first_seen_scan_id` is not this scan) |
+| P2: dry-run `wouldBeUnseen` disagreed with a real scan | Counted from the same population: present rows outside skipped paths, less present rows seen |
+| P2: a move indexed by a scan that never completed was stranded | Move and "added" candidates include rows first seen by any scan of the root that did not complete, if seen now. Their events move to the surviving row |
+| P2: skipped-path overflow still allowed moves | Moves are also disabled on overflow (`maxSkipped`, default 1000) |
+| P2: completion was not atomic with the job's terminal state | The completed status, counters and checkpoint commit in the reconciliation transaction |
+| P2: a leading U+FEFF in a name was stripped | `TextDecoder` with `ignoreBOM: true` |
+
+Schema: `015_library.sql` gains `scan_jobs.lease`. The migration is unmerged and has never been applied outside disposable validation databases, so it was edited in place rather than followed by a new migration.
+
+Tests:
+- `tests/library-walk.test.ts`, 5 new, now 14:
+  - open-time identity and containment (a replaced file, a parent linked outside the root);
+  - read-error classification;
+  - a leading U+FEFF;
+  - a directory swapped for a link mid-walk;
+  - `sha256Handle`, its throttle and stop signal;
+  - `mapLimit` stopping after a failure.
+- `tests/cbz-archive.test.ts`: the inspector rethrows a disk read error (a handle that fails its last read).
+- `tests/library-scan.integration.ts`, 8 new, now 18:
+  - concurrent root registration;
+  - exactly one winner of a stale takeover, and lease fencing;
+  - heartbeat renewal during a slow batch;
+  - a remounted or empty root on resume;
+  - additions not diluting the guard;
+  - dry-run prediction with unreadable and missing files;
+  - a move after a superseded scan;
+  - skipped-path overflow.
+
+Mutation check (run once): the 7 unit-testable fixes were reverted one at a time:
+- BOM handling;
+- `lstat` before descending;
+- the open identity check;
+- the open containment check;
+- fatal error classification;
+- the inspector's rethrow;
+- `mapLimit` stopping.
+
+Each was caught. The `mapLimit` mutation first survived; its test was strengthened to two workers and now catches it. The database-side fixes are covered by the integration tests above, but were not mutation-tested, because each run needs the isolated stack. All files were restored and verified by hash.
+
+Validation (5 December, Windows PowerShell 5.1, Node 26 on the host):
+
+| Command | Result |
+|---|---|
+| `scripts/validate.ps1 -Stage All` | Passed (exit 0) |
+| – Unit | 89 passed, 1 skipped |
+| – Guard self-test | 40 of 40 cases as expected |
+| – Integration suites | 52/52 passed |
+| – Playwright | 9 passed |
+| – Restart check and teardown of `mtval-20261205195915-ee3ca6` | Passed; the live `manga-tracker` containers were untouched |
+| Benchmark (same run) | First scan 200.0 s (about 500 files/s), rescan 18.5 s, heap 13 MiB at every tenth, peak RSS 293 MiB |
+
+The `mapLimit` test was strengthened after that run, and Static and Unit were rerun for it.
+- The first rerun stopped because `npm ci` exceeded its 720 s limit while downloading packages (a slow registry, not a code failure). It had already removed `node_modules`, so Unit could not find `tsx`.
+- The retry passed: Static passed (`npm ci` took 12 minutes), and Unit passed with 89 tests and 1 skipped.
+
+Review: the corrections need independent re-review on the new head.
