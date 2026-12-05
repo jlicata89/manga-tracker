@@ -269,3 +269,171 @@ PR #14 was merged by the owner as `7876c52`. Merging it into PR #13 conflicted o
 PR #13 was corrected for the owner review of `1db7c18`: the owner decision is linked, the unsupported manual browser acceptance claim and the workstation path are removed, and the Software Factory note is dated as historical.
 
 Next authorized step: re-review of the corrected PR #13 head; then the owner merges PR #13 and decides whether to authorize Phase 3, starting with MANGA-003 (issue #4).
+
+## Phase 3 / MANGA-003 • CBZ inspector and ComicInfo.xml, 3 December 2026
+
+The owner authorized Phase 3 on 3 December 2026, after PR #13 merged. Its packages proceed in dependency order, one at a time; each is independently reviewed and merged by the owner before the next starts. This is the first package: MANGA-003 (issue #4) on `feature/manga-003-comicinfo`.
+
+Design note and contract: `docs/comicinfo.md`.
+
+Changes:
+
+- New workspace package `packages/comicinfo` (`@manga/comicinfo`), with no new dependencies (Node `zlib` and the existing `saxes`):
+  - `zip.ts`: a ZIP reader for untrusted archives;
+  - `inspect.ts`: `inspectCbz`;
+  - `comicinfo.ts`: tolerant reader, strict validator, merge and serializer;
+  - `writer.ts`: `writeCbzWithComicInfo`, copy-on-write;
+  - `schema.ts` plus the vendored `schema/ComicInfo-v2.0.xsd`, pinned to Anansi commit `75d00db` (SHA-256 `3d9109ef…311c`).
+- Tests: `tests/comicinfo-xml.test.ts` (12 tests), `tests/cbz-archive.test.ts` (22 tests), and `tests/support/zip-builder.ts`, which builds synthetic archives byte by byte (generated PNG pages, no copyrighted content).
+- `package-lock.json`: only the two workspace-link entries for the new package.
+- Documentation: `docs/comicinfo.md` (new), `docs/KNOWN_LIMITATIONS.md` (unsupported archive types, limits, pinned schema, page order, Komga not yet verified), `IMPLEMENTATION_PLAN.md` (row 3/003 and the Phase 3 authorization), `ARCHITECTURE.md` (the new package).
+
+Coverage of the issue #4 acceptance criteria:
+
+| Criterion | Tests |
+|---|---|
+| Valid XML; empty and missing ComicInfo; non-ASCII content; existing XML with unknown fields | `comicinfo-xml`: reading, empty, UTF-8/UTF-16/8-bit encodings, unknown and invalid items. `cbz-archive`: absent, empty, unreadable, nested and wrong-case ComicInfo; UTF-8 and CP437 entry names; refusal and explicit reported drop of unknown fields |
+| Large archives | 72 MiB archive (48 incompressible pages, stored and deflated) written normally and with forced ZIP64 |
+| Malicious archives: traversal, ratio bomb, duplicates, encrypted entries, truncated central directory | `cbz-archive`: 9 traversal and absolute-path names, 5 duplicate variants (exact, case, Unicode normalization, trailing dot, `\` separator), traditional/strong/AES encryption, truncated or miscounted directory, 32 MiB-of-zeros ratio bomb |
+| Additional cases | Size lies (stopped at the declared size), CRC mismatch, corrupt deflate data, unsupported method, local/central header mismatch, overlapping entries, symlinks, Unicode Path field, prepended and appended data, entry/size/directory limits |
+| Round trip: page bytes identical, same order, XML validates | Every copied entry is compared by name, position, CRC, sizes and SHA-256 of both compressed and decompressed bytes. Pages are unchanged. The written XML passes the strict v2.0 validator. The source file is unchanged |
+| Schema pinned; no invented elements; `YesAndRightToLeft` only when confirmed | The XSD cross-check test, the merge policy tests and serializer refusals |
+
+Mutation check (run once, not part of the suite): seven protections were removed one at a time, and the two new test files failed for each:
+- the traversal check;
+- the duplicate check;
+- the encryption check;
+- the ratio check;
+- the writer flipping one byte of a copied entry;
+- DOCTYPE acceptance;
+- the right-to-left rule.
+
+Every file was restored and verified by hash.
+
+Validation on this branch (3 December, Windows PowerShell 5.1, Node 26 on the host, Docker 29.7.2):
+
+| Command | Result |
+|---|---|
+| `npx tsx --test tests/comicinfo-xml.test.ts tests/cbz-archive.test.ts` | 34/34 passed (the large-archive test takes about 9 s) |
+| `scripts/validate.ps1 -Stage All` | Passed |
+| – Static (`npm ci`, `npm run check`, `npm run build`) | Passed |
+| – Unit (`npm test`) | 60/60 passed (26 existing + 34 new) |
+| – Integration guard self-test | 40/40 cases as expected |
+| – Integration suites (PostgreSQL, API, queue, worker health) | 34/34 passed |
+| – Synthetic seed and Playwright | 9 passed |
+| – Restart persistence | Passed |
+| – Teardown of `mtval-20261204025341-9b600d` | No Docker resources remain; the live `manga-tracker` project was untouched |
+
+Migration impact: none. Nothing in the running application calls the package yet; rollback is reverting the commit.
+
+Review: not yet independently reviewed. The implementer (Claude Code) is not an independent reviewer.
+
+Open decision for the owner and reviewer: ComicInfo v2.0 has no wildcard, so elements it does not define cannot be preserved in valid XML. The writer refuses such a write unless the drop is requested and reported (`docs/comicinfo.md`, Pinned schema).
+
+Outstanding:
+- Independent review of the PR head by another provider or the owner.
+- Owner merge.
+- Then MANGA-004 (issue #5, the library scanner), which depends on this package.
+
+## PR #15 Copilot review corrections (MANGA-003), 4 December 2026
+
+GitHub Copilot reviewed `a7b0925` and left 12 findings (2 high, 10 medium). Each was confirmed against the code before it was fixed; none was dismissed.
+
+| Finding | Resolution |
+|---|---|
+| Malformed extra blocks hid a differing Unicode Path record; the writer dropped the whole block | New `invalid-extra-field` error for central and local extra fields whose records do not fill them exactly. The writer now refuses, rather than empties, a block it cannot parse |
+| Unicode Path records in local headers were not checked | `extraFieldProblems` checks central and local records alike: a malformed record is `invalid-extra-field`, and a differing or non-UTF-8 name is `ambiguous-name` |
+| Attributes on scalar elements were lost | Recorded in `unknown` as `Element@attribute`, like root, Pages and Page attributes |
+| Children and text inside Page, Pages and the root were lost | Children are kept as `unknown` items (`Pages/Page[n]/Child`) with their text and attributes. Non-whitespace text is kept as `…#text` |
+| Duplicate elements were removed from the document | Kept as `invalid` items (`Series[2]`), so writing needs an explicit, reported drop. The reader still uses the first occurrence and warns |
+| The strict validator checked prefixes, not namespaces | The second pass resolves namespaces: an element in any namespace, or an attribute in a namespace other than `xmlns` or `xsi`, is reported at every depth |
+| The strict validator decoded only UTF-8 | It now uses the reader's encoding-aware decoder (UTF-16 and declared 8-bit encodings) |
+| Local-header structural errors escaped as exceptions | Each local header check reports a `ZipStructureError` as a problem; filesystem errors still propagate |
+| Directory entries were never verified | Only a physically empty entry (no bytes, size 0, CRC 0) is skipped; a directory with any bytes is decompressed and checked |
+| Writer cleanup could delete a file moved into the destination path | The writer records the device and inode of the file it created. It removes the destination only while it is still that file, and fails without touching it if it was replaced |
+| ZIP64 disk number was not read | When the start disk is `0xffff`, the ZIP64 record's disk number must be present and 0 |
+| Data descriptors were sized from the archive's ZIP64 flag and not compared | Each descriptor layout is tried (with or without its signature, 32- or 64-bit sizes; the entry's own ZIP64 format first) and accepted only when its CRC and sizes match the central directory. Local and central flags must now agree exactly, data-descriptor bit included |
+
+Tests:
+- `tests/comicinfo-xml.test.ts`: 2 new tests, now 14 in total; the existing unknown-items test expects the duplicate.
+- `tests/cbz-archive.test.ts`: 6 new tests, now 28 in total. They cover malformed and local extras, ZIP64 disk numbers, an out-of-range local ZIP64 size, directories with data, descriptor formats and mismatches, and cleanup after a failed verification.
+- The fixture builder gained options for local extras, mixed ZIP64 headers, descriptor CRCs, central flags and ZIP64 disk numbers. Its ZIP64 descriptors now use 64-bit sizes.
+
+Mutation check (run once): each of the 12 fixes was reverted on its own, and the two test files failed every time. All files were restored and verified by hash. The replacement case of the writer cleanup can only be reached through a race, so no test covers it. The new test covers removal of the writer's own output.
+
+Validation (4 December, Windows PowerShell 5.1, Node 26):
+
+| Command | Result |
+|---|---|
+| `scripts/validate.ps1 -Stage Static` | Passed: `npm ci`, `npm run check` (tsc, ESLint, Prettier) and `npm run build` |
+| `scripts/validate.ps1 -Stage Unit` | 68/68 passed |
+
+Integration and browser stages were not rerun. No application, worker or API code calls the package, and they passed on `a7b0925`.
+
+Review: the corrections still need independent re-review on the new head.
+
+## PR #15 second Copilot review corrections (MANGA-003), 5 December 2026
+
+Copilot reviewed `4dad78f` and left 10 new findings (1 high, 9 medium). Four older threads were re-anchored to the new head; `4dad78f` had already fixed them. Each new finding was confirmed against the code before it was fixed; none was dismissed.
+
+| Finding | Resolution |
+|---|---|
+| Compressed bytes after the deflate stream were ignored; padding could lower the declared ratio past the bomb check | `inflateEntry` rejects an entry (`corrupt-data`) when the inflater consumes fewer bytes than its compressed size. A test confirmed that Node's inflater stops at the end of the stream |
+| `trim()` accepted a vertical tab around a rating, which the serializer then wrote | Values are trimmed of XSD whitespace only (space, tab, CR, LF) |
+| `xsi:*` attributes were ignored by prefix, so a rebound prefix lost data | The reader resolves namespaces. It ignores only namespace declarations and the real `xsi` schema-location hints; every other attribute is evidence. An unbound prefix is now `invalid` (not namespace-well-formed) |
+| Empty elements did not take their XSD defaults | `FIELD_DEFAULTS` in `schema.ts`, cross-checked against the vendored XSD by the schema test, is applied to empty elements |
+| A prefixed `o:Image` was mapped onto `Image` | Only unqualified attributes are `ComicPageInfo` attributes; prefixed ones are kept as unknown items |
+| Strict validation accepted ` Yes ` for enumerations | The strict pass checks enumeration text as written |
+| `xsi:nil` and other schema-instance attributes passed strict validation | Only the schema-location hints are allowed; `xsi:nil` is reported by both the reader and the strict pass |
+| The zero-size shortcut skipped empty deflated entries and empty pages | The shortcut is removed: every entry is verified, and an empty page gets `page-not-image` |
+| The writer accepted `YesAndRightToLeft` without confirmation | `confirmedRightToLeft` is required by the writer too, unless the source's ComicInfo already has the value |
+| The source could be replaced between inspection and copy | The writer opens the source once (`inspectHandle`) and inspects and copies through that handle, comparing its size and `mtimeNs` after the write |
+
+Tests:
+- `tests/comicinfo-xml.test.ts`: 2 new tests, now 16 in total. The schema test also checks the XSD defaults.
+- `tests/cbz-archive.test.ts`: 3 new tests, now 31 in total. The round-trip test now passes `confirmedRightToLeft`.
+
+Mutation check (run once): each of the 9 testable fixes was reverted on its own, and the tests failed every time.
+- The first runs of two mutations survived: the rebound-prefix and prefixed-attribute mutations. The rebound-prefix test was strengthened, and the prefixed-attribute mutation was corrected to restore the original bug. Both are now caught.
+- The source-replacement fix can only be reached through a race, so no test covers it.
+- All files were restored and verified by hash.
+
+Validation (5 December, Windows PowerShell 5.1, Node 26):
+
+| Command | Result |
+|---|---|
+| `scripts/validate.ps1 -Stage Static` | Passed: `npm ci`, `npm run check` (tsc, ESLint, Prettier) and `npm run build` |
+| `scripts/validate.ps1 -Stage Unit` | 73/73 passed |
+
+Integration and browser stages were not rerun, because nothing in the application calls the package.
+
+Review: the corrections need independent re-review on the new head.
+
+## PR #15 owner review corrections (MANGA-003), 5 December 2026
+
+The owner independently reviewed `42e7330` ([review](https://github.com/jlicata89/manga-tracker/pull/15)) and required two changes. The owner verified the earlier trailing-deflate, XML validation and source-handle fixes. Both findings were confirmed against the code and fixed.
+
+| Finding | Resolution |
+|---|---|
+| P2: the writer could omit source ComicInfo items without reporting a drop, because it checked only the caller's document | The writer compares the source's inspected `ComicInfo.xml` with the write. The source's unknown and invalid items, or the whole file when it could not be read, need `dropUnrepresentable` and appear in `WriteResult.dropped`, each item once, even for a document built without `mergeComicInfo` |
+| P2: failed-write cleanup could remove a replacement file, because the identity check and path-based deletion were separate, and the identity was sometimes unknown | Output goes to a private `mkdtemp` staging directory next to the destination. It is verified there and published with a hard link, which fails rather than replace an existing name. Cleanup removes only the staged file and its empty staging directory; the destination path is never deleted. The identity-based cleanup is removed |
+
+Tests (`tests/cbz-archive.test.ts`, now 33):
+- A writer-level regression for a directly built replacement document. It covers refusal, an explicit drop, merged documents without duplicate reports, and an unreadable source `ComicInfo.xml`.
+- A failed write never creates the destination and leaves no staging behind.
+- A file created at the destination while the writer is running stays untouched, and the write fails. The test waits for the staging directory and then creates the file; it passed 5 of 5 isolated runs.
+
+Mutation check (run once): each fix was reverted on its own (the source-item check, the no-replace publish replaced with `copyFile`, and the staging cleanup), and the tests failed every time. All files were restored and verified by hash.
+
+New limitation (`docs/KNOWN_LIMITATIONS.md`): the destination filesystem must support hard links. A crash can leave a `.comicinfo-staging-…` directory holding an unpublished copy.
+
+Validation (5 December, Windows PowerShell 5.1, Node 26):
+
+| Command | Result |
+|---|---|
+| `scripts/validate.ps1 -Stage Static` | Passed |
+| `scripts/validate.ps1 -Stage Unit` | 75/75 passed |
+
+Integration and browser stages were not rerun, because nothing in the application calls the package.
+
+Review: the corrections need the owner's re-review on the new head.
