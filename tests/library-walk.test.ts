@@ -408,3 +408,78 @@ test("a directory replaced by a link after its parent was listed is not descende
     await rm(outside, { recursive: true, force: true });
   }
 });
+
+test("a parent replaced by a link after it was listed cannot bring outside files into the walk", async (t) => {
+  const outside = await tree(["secret/y.cbz"]);
+  const root = await tree(["b/x.cbz", "b/y.cbz"]);
+  try {
+    const walk = walkLibrary(root);
+    const first = await walk.next();
+    assert.equal(
+      first.value?.kind === "file" && first.value.relativePath,
+      "b/x.cbz",
+    );
+    // "b" was listed (x.cbz, y.cbz) before this swap; y.cbz is now reached through a link to outside the root.
+    await rename(join(root, "b"), join(root, "b-moved-away"));
+    try {
+      await symlink(
+        join(outside, "secret"),
+        join(root, "b"),
+        process.platform === "win32" ? "junction" : "dir",
+      );
+    } catch {
+      await walk.return(undefined);
+      t.skip("cannot create a directory link here");
+      return;
+    }
+    const rest: WalkEvent[] = [];
+    for await (const event of walk) rest.push(event);
+    assert.deepEqual(
+      rest.filter((e) => e.kind !== "symlink"),
+      [{ kind: "outside", relativePath: "b/y.cbz" }],
+      JSON.stringify(rest),
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+    await rm(outside, { recursive: true, force: true });
+  }
+});
+
+test("a subdirectory reached through a replaced ancestor is reported once and not listed", async (t) => {
+  const outside = await tree([
+    "secret/deeper/one.cbz",
+    "secret/deeper/two.cbz",
+  ]);
+  const root = await tree(["a/0.cbz", "a/deeper/one.cbz"]);
+  try {
+    const walk = walkLibrary(root);
+    const first = await walk.next();
+    assert.equal(
+      first.value?.kind === "file" && first.value.relativePath,
+      "a/0.cbz",
+    );
+    // "a" was listed (0.cbz, deeper) before this swap; "a/deeper" now resolves to a real directory outside the root.
+    await rename(join(root, "a"), join(root, "a-moved-away"));
+    try {
+      await symlink(
+        join(outside, "secret"),
+        join(root, "a"),
+        process.platform === "win32" ? "junction" : "dir",
+      );
+    } catch {
+      await walk.return(undefined);
+      t.skip("cannot create a directory link here");
+      return;
+    }
+    const rest: WalkEvent[] = [];
+    for await (const event of walk) rest.push(event);
+    assert.deepEqual(
+      rest.filter((e) => e.kind !== "symlink"),
+      [{ kind: "outside", relativePath: "a/deeper" }],
+      JSON.stringify(rest),
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+    await rm(outside, { recursive: true, force: true });
+  }
+});

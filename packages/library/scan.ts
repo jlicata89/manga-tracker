@@ -611,7 +611,11 @@ export async function scanRoot(
           else counters.skippedVanished++;
           addSkipped(event.relativePath);
         } else if (event.kind === "symlink") counters.symlinks++;
-        else counters.undecodable++;
+        else if (event.kind === "outside") {
+          // A path that now leads outside the root: not indexed, and its row (if any) is protected in this scan.
+          counters.replaced++;
+          addSkipped(event.relativePath);
+        } else counters.undecodable++;
       }
       if (batch.length > 0) await processBatch(batch);
     } catch (error) {
@@ -637,7 +641,8 @@ export async function scanRoot(
       );
 
     const skipped = skippedPatterns(checkpoint);
-    // Files present before this scan: the baseline for the empty-root and mass-disappearance guards.
+    // Files present before this scan (any earlier scan saw them): the baseline for the empty-root and
+    // mass-disappearance guards. Files first seen by this scan do not dilute it.
     const baseline = Number(
       (
         await pool.query(
@@ -678,18 +683,40 @@ export async function scanRoot(
         [id, lease],
       );
       if (owned.rowCount === 0) throw lost();
-      // Rows first seen by this scan, or by an earlier scan that never completed, and seen now: candidates for moves
-      // and "added" events. A failed or superseded scan therefore cannot strand a move.
-      await c.query(
-        `CREATE TEMP TABLE scan_fresh ON COMMIT DROP AS
-         SELECT * FROM library_files
-         WHERE root_id = $1 AND last_seen_scan_id = $2
-           AND first_seen_scan_id IN (SELECT id FROM scan_jobs WHERE root_id = $1 AND (id = $2 OR status <> 'completed'))`,
-        [rootId, id],
+
+      // Decide first, from what was absent before any reconciliation, whether this scan may change anything about
+      // absent files at all: no move, unseen or missing is applied when the scan is held.
+      const absent = Number(
+        (
+          await c.query(
+            `SELECT count(*) FROM library_files
+             WHERE root_id = $1 AND last_seen_scan_id <> $2 AND missing_since IS NULL AND ${NOT_SKIPPED}`,
+            [rootId, id, skipped.exact, skipped.like],
+          )
+        ).rows[0].count,
       );
-      if (!checkpoint.skippedOverflow) {
-        // Moves: a fresh file whose content matches exactly one file no longer at its old path. Not done when
-        // unreadable paths were too many to remember, since an unreadable file's row could be taken over.
+      const fraction = options.massMissingFraction ?? 0.5;
+      if (checkpoint.skippedOverflow) {
+        counters.missingHeld = absent;
+        message = `more than ${maxSkipped} paths could not be read; nothing was marked moved, unseen or missing`;
+      } else if (
+        !options.allowMassMissing &&
+        baseline > 0 &&
+        absent / baseline > fraction
+      ) {
+        counters.missingHeld = absent;
+        message = `${absent} of ${baseline} previously present files were not found at their paths; held as a likely mount or permission problem, and no move, unseen or missing was recorded. Rescan with allowMassMissing to accept it`;
+      }
+
+      if (counters.missingHeld === 0) {
+        // Rows not yet reconciled (first seen by this scan, or by an earlier scan that failed or was held) and seen
+        // now: candidates for moves and "added" events. A move is therefore never stranded by an unfinished scan.
+        await c.query(
+          `CREATE TEMP TABLE scan_fresh ON COMMIT DROP AS
+           SELECT * FROM library_files WHERE root_id = $1 AND last_seen_scan_id = $2 AND NOT reconciled`,
+          [rootId, id],
+        );
+        // Moves: a fresh file whose content matches exactly one file no longer at its old path.
         await c.query(
           `CREATE TEMP TABLE scan_moves ON COMMIT DROP AS
            WITH gone AS (
@@ -732,36 +759,17 @@ export async function scanRoot(
           [id],
         );
         counters.moved += moved.rowCount ?? 0;
-      }
-      const added = await c.query(
-        `INSERT INTO library_file_events (file_id, scan_id, kind, detail)
-         SELECT id, $1, 'added', jsonb_build_object('path', relative_path) FROM scan_fresh`,
-        [id],
-      );
-      counters.added = added.rowCount ?? 0;
+        const added = await c.query(
+          `INSERT INTO library_file_events (file_id, scan_id, kind, detail)
+           SELECT id, $1, 'added', jsonb_build_object('path', relative_path) FROM scan_fresh`,
+          [id],
+        );
+        counters.added = added.rowCount ?? 0;
+        await c.query(
+          "UPDATE library_files f SET reconciled = true FROM scan_fresh s WHERE f.id = s.id",
+        );
 
-      // Unseen, then missing after the grace period, unless too much of what was known disappeared at once.
-      const vanished = Number(
-        (
-          await c.query(
-            `SELECT count(*) FROM library_files
-             WHERE root_id = $1 AND last_seen_scan_id <> $2 AND missing_since IS NULL AND ${NOT_SKIPPED}`,
-            [rootId, id, skipped.exact, skipped.like],
-          )
-        ).rows[0].count,
-      );
-      const fraction = options.massMissingFraction ?? 0.5;
-      if (checkpoint.skippedOverflow) {
-        counters.missingHeld = vanished;
-        message = `more than ${maxSkipped} paths could not be read; nothing was marked moved, unseen or missing`;
-      } else if (
-        !options.allowMassMissing &&
-        baseline > 0 &&
-        vanished / baseline > fraction
-      ) {
-        counters.missingHeld = vanished;
-        message = `${vanished} of ${baseline} previously present files were not found; held as a likely mount or permission problem. Rescan with allowMassMissing to accept it`;
-      } else {
+        // Unseen, then missing after the grace period.
         const unseen = await c.query(
           `WITH u AS (
              UPDATE library_files SET unseen_since = now()
@@ -782,6 +790,9 @@ export async function scanRoot(
           [rootId, id, skipped.exact, skipped.like, root.grace_seconds],
         );
         counters.missing += missing.rowCount ?? 0;
+      } else {
+        // Held: new rows stay unreconciled, so a later accepted scan still finds their moves and records them.
+        counters.added = 0;
       }
       counters.duplicateGroups = Number(
         (

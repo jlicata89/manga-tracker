@@ -21,7 +21,7 @@ The worker runs scans on a separate `library` queue, one at a time, so disk-heav
 
 - `library_roots`: label, absolute path, `library` or `inbox`, enabled, `missing_grace` (default 24 hours), extra excluded directory names, last completed scan, last time the root was unavailable.
 - `scan_jobs`: mode, status (`running`, `completed`, `root-unavailable`, `failed`), the lease of the caller running it, checkpoint (including the root's device and inode), counters, message. A partial unique index allows one running scan per root.
-- `library_files`: one row per `(root, relative path)`: size, `mtime_ns`, device and inode, SHA-256, archive status (`valid`, `corrupt`, `unreadable`), page count, inspection problems, a ComicInfo summary, path evidence, inspector version, first and last scan seen, `unseen_since` and `missing_since`.
+- `library_files`: one row per `(root, relative path)`: size, `mtime_ns`, device and inode, SHA-256, archive status (`valid`, `corrupt`, `unreadable`), page count, inspection problems, a ComicInfo summary, path evidence, inspector version, first and last scan seen, `unseen_since`, `missing_since`, and `reconciled` (false until a completed, accepted scan has decided whether the row is a new file or a moved one).
 - `library_file_events`: append-only history: `added`, `changed`, `moved`, `unseen`, `missing`, `restored`.
 
 Manual ownership (`manual_tracking`) is untouched: file presence and manual ownership stay separate, and file-verified ownership comes later from matching.
@@ -31,7 +31,7 @@ Manual ownership (`manual_tracking`) is untouched: file presence and manual owne
 1. **Root check.** The root must exist and be a readable directory. Otherwise the scan is recorded as `root-unavailable` and nothing else changes.
 2. **Walk.** Directories are listed in sorted order and descended depth-first, which gives every CBZ file a fixed position. The walk:
    - skips hidden directories (including the ComicInfo writer's `.comicinfo-staging-…`), `@eaDir`, `#recycle`, `#snapshot`, `$RECYCLE.BIN`, `System Volume Information`, `lost+found` and the root's extra names;
-   - reports symbolic links and Windows junctions, and never follows them, so a scan cannot leave its root or loop. A directory is checked with `lstat` before it is listed and again after, so one replaced by a link after its parent was listed is not descended;
+   - reports symbolic links and Windows junctions, and never follows them, so a scan cannot leave its root or loop. A directory is checked with `lstat` before it is listed and again after, so one replaced by a link after its parent was listed is not descended. Before a directory is listed and before a file is reported, its real path must lie inside the root and resolve to the same device and inode; otherwise it is reported as `outside`, nothing under it is indexed, and its row is protected for the scan. This holds for unchanged files and reused hashes too, which are never opened;
    - reports names that are not valid Unicode and leaves them out. Names are kept exactly, including a leading U+FEFF;
    - reports unreadable directories and files as skipped and continues past them;
    - stops the scan on any other I/O error (`EIO`, `ESTALE`, `ENOTCONN`…). Nothing is marked missing then.
@@ -45,7 +45,8 @@ Manual ownership (`manual_tracking`) is untouched: file presence and manual owne
    - An interrupted scan (crash, restart, database outage) stays `running`. Once its heartbeat is older than 10 minutes, one caller takes it over atomically and resumes after the checkpoint; a concurrent caller is told a scan is in progress.
    - A scan in another mode supersedes it, and so does a resume on a root whose device and inode changed (a remount or an empty mount point): that scan starts over.
 5. **Completion.** The root must still have the device and inode it had at the start. Then, in one transaction that also records the scan as completed:
-   - **Moves.** A file first seen in this scan, or by an earlier scan that never completed, whose SHA-256 and size match exactly one row no longer at its old path takes over that row. The row keeps its id and history (including events recorded under the new path) and gets a `moved` event. Ambiguous matches are left as a new file plus an unseen one. No moves are made when too many paths were unreadable to remember.
+   - **Hold decision first.** From the files absent before any reconciliation, the scan decides whether it is held (see below). A held scan applies no move, `added`, unseen or missing change; its new rows stay unreconciled, so a later accepted scan still finds their moves.
+   - **Moves.** An unreconciled file seen in this scan (first seen now, or by an earlier scan that failed or was held) whose SHA-256 and size match exactly one row no longer at its old path takes over that row. The row keeps its id and history (including events recorded under the new path) and gets a `moved` event. Ambiguous matches are left as a new file plus an unseen one. No moves are made when too many paths were unreadable to remember.
    - **Unseen and missing.** A row not seen in this completed scan becomes `unseen`. It becomes `missing` once it has been unseen for the root's grace period. Rows under skipped directories are neither. A file that comes back is `restored`.
    - **Duplicates.** Groups of present files with the same SHA-256 are counted (`npm run library -- duplicates` lists them). Nothing is ever deleted.
 

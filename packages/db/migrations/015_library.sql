@@ -53,12 +53,14 @@ CREATE TABLE library_files (
   inspected_at timestamptz NOT NULL DEFAULT now(),
   unseen_since timestamptz,
   missing_since timestamptz,
+  -- False until a completed, not-held scan has decided whether the row is a new file or a moved one.
+  reconciled boolean NOT NULL DEFAULT false,
   UNIQUE (root_id, relative_path)
 );
 CREATE INDEX library_files_sha256 ON library_files (sha256) WHERE sha256 IS NOT NULL;
 CREATE INDEX library_files_file_id ON library_files (root_id, file_id) WHERE file_id IS NOT NULL;
 CREATE INDEX library_files_seen ON library_files (root_id, last_seen_scan_id);
-CREATE INDEX library_files_first_seen ON library_files (first_seen_scan_id);
+CREATE INDEX library_files_pending ON library_files (root_id) WHERE NOT reconciled;
 
 -- Append-only history of what scans observed. Nothing here deletes or changes a file on disk.
 CREATE TABLE library_file_events (

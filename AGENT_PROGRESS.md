@@ -595,3 +595,36 @@ The `mapLimit` test was strengthened after that run, and Static and Unit were re
 - The retry passed: Static passed (`npm ci` took 12 minutes), and Unit passed with 89 tests and 1 skipped.
 
 Review: the corrections need independent re-review on the new head.
+
+## PR #16 owner re-review corrections (MANGA-004), 5 December 2026
+
+The owner independently re-reviewed `3c31d7e` and found two remaining issues. The owner confirmed the lease, atomic-completion, read-error and same-handle fixes. Both findings were confirmed against the code and fixed.
+
+| Finding | Resolution |
+|---|---|
+| P1: containment was verified only for content reads; unchanged files and reused hashes could be indexed from a listing reached through a replaced ancestor | The walk checks containment before anything reaches indexing. A directory (before it is listed) and a file (before it is reported) must have a real path inside the root that resolves to the device and inode just seen. Otherwise an `outside` event is reported: not indexed, counted as `replaced`, and its row protected for the scan |
+| P2: moves were applied before the mass-disappearance hold, and changed what the hold counted | The hold is decided first, from the rows absent before any reconciliation. A held scan applies no move, `added`, unseen or missing change. New rows carry `reconciled = false` (new column in the unmerged `015_library.sql`) until a completed, accepted scan reconciles them, so a held scan's move is found by the accepted rescan. Move and `added` candidates are the unreconciled rows seen now |
+
+The guard's baseline stays "present and first seen before this scan". Basing it on `reconciled` was tried and rejected: rows indexed by a crashed first scan would not count, so an empty mount point on resume could mark them missing.
+
+Tests:
+- `tests/library-walk.test.ts`, now 16, adds 2 tests: a parent swapped for a link after listing (a file reported `outside`), and a subdirectory reached through a swapped ancestor (reported once, not listed).
+- `tests/library-scan.integration.ts`, now 19, adds the regression the owner asked for: a held mass disappearance with a move candidate. The held scan records no events and keeps the old row at its path. The accepted rescan records the move once, keeping the id, and a further scan records nothing. The dilution test also checks that a held scan leaves its new rows unreconciled.
+
+Mutation check: removing the per-file check and, separately, the per-directory check each failed a test. The directory mutation first survived, because the per-file check alone still caught every file; the subdirectory test was added for it. Files were restored and verified by hash.
+
+Validation (5 December, Windows PowerShell 5.1, Node 26 on the host):
+
+| Command | Result |
+|---|---|
+| `scripts/validate.ps1 -Stage All` | Passed (exit 0) |
+| – Unit | 91 passed, 1 skipped |
+| – Guard self-test | 40 of 40 cases as expected |
+| – Integration suites | 53/53 passed, 412 s |
+| – Playwright | 9 passed |
+| – Restart check and teardown of `mtval-20261205215548-ce29d1` | Passed; the live `manga-tracker` containers were untouched |
+| Benchmark (same run) | First scan 293.1 s (341 files/s), incremental rescan 52.7 s, heap 13 MiB at every tenth, peak RSS 306 MiB |
+
+Containment costs a `realpath` and a `stat` per file. The 100,000-file rescan rose from 18.5 s (previous run) to 52.7 s; the first-scan time varies between runs (200 s to 293 s). The integration suites now take 412 s of the 600 s the Integration stage allows them.
+
+Review: the corrections need the owner's re-review on the new head.

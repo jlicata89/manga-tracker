@@ -514,9 +514,59 @@ test("additions do not dilute the mass-disappearance guard", async () => {
   for (let i = 0; i < 10; i++)
     await write(root.dir, `new/${i}.cbz`, cbz(190 + i));
   const result = await scanRoot(root.id);
-  assert.equal(result.counters.added, 10);
   assert.equal(result.counters.missingHeld, 6, result.message);
   assert.equal(result.counters.missing, 0);
+  // Held: the new files are indexed but stay unreconciled until an accepted scan decides what they are.
+  assert.equal(result.counters.added, 0);
+  assert.equal(
+    (
+      await pool.query(
+        "SELECT count(*)::int AS n FROM library_files WHERE root_id = $1 AND NOT reconciled",
+        [root.id],
+      )
+    ).rows[0].n,
+    10,
+  );
+});
+
+test("a held mass disappearance applies no move; the accepted rescan records it once", async () => {
+  const root = await newRoot("held-move", 0);
+  for (let i = 0; i < 10; i++)
+    await write(root.dir, `h/${i}.cbz`, cbz(250 + i));
+  await scanRoot(root.id);
+  const before = await rows(root.id);
+  await rename(join(root.dir, "h", "0.cbz"), join(root.dir, "renamed.cbz"));
+  for (let i = 1; i < 7; i++) await unlink(join(root.dir, "h", `${i}.cbz`));
+
+  const held = await scanRoot(root.id);
+  assert.equal(held.counters.missingHeld, 7, held.message);
+  assert.equal(held.counters.moved, 0);
+  assert.equal(held.counters.unseen + held.counters.missing, 0);
+  assert.deepEqual(
+    (await events(held.scanId)).map((e) => e.kind),
+    [],
+    "a held scan records no moved, added, unseen or missing event",
+  );
+  const original = before.find((r) => r.relative_path === "h/0.cbz");
+  assert.ok(
+    (await rows(root.id)).some(
+      (r) => r.id === original.id && r.relative_path === "h/0.cbz",
+    ),
+    "the old row keeps its path while held",
+  );
+
+  const accepted = await scanRoot(root.id, { allowMassMissing: true });
+  assert.equal(accepted.counters.moved, 1);
+  assert.equal(accepted.counters.added, 0);
+  assert.equal(accepted.counters.missing, 6);
+  const after = await rows(root.id);
+  assert.equal(
+    after.find((r) => r.relative_path === "renamed.cbz").id,
+    original.id,
+  );
+  const again = await scanRoot(root.id);
+  assert.equal(again.counters.moved + again.counters.added, 0);
+  assert.deepEqual(await events(again.scanId), []);
 });
 
 test("a dry run predicts the unseen files a real scan finds, honouring unreadable and already-missing files", async (t) => {

@@ -1,5 +1,5 @@
 import type { BigIntStats } from "node:fs";
-import { lstat, readdir, stat } from "node:fs/promises";
+import { lstat, readdir, realpath, stat } from "node:fs/promises";
 import { join } from "node:path";
 import {
   compareSegments,
@@ -7,11 +7,14 @@ import {
   isCbzName,
   isExcludedDirectory,
 } from "./paths.ts";
+import { isInside } from "./read.ts";
 
 // A read-only, depth-first walk of one library root. Directory listings are sorted, so CBZ files come out in a fixed
 // order (see compareSegments) and a scan can resume after its last checkpoint. Symbolic links (and Windows junctions)
-// are reported and never followed, so a walk cannot leave its root or loop. Only directory listings and lstat results
-// are held in memory, never the whole tree.
+// are reported and never followed, so a walk cannot leave its root or loop. Every directory before it is listed and
+// every file before it is reported is checked to resolve, by its real path, to the same object inside the root, so a
+// parent replaced by a link after it was listed cannot bring outside files into the index. Only directory listings
+// and lstat results are held in memory, never the whole tree.
 
 export type WalkEvent =
   | {
@@ -29,6 +32,8 @@ export type WalkEvent =
       code: string;
     }
   | { kind: "symlink"; relativePath: string }
+  /** A path that now resolves outside the root (a parent was replaced by a link). It is not reported as a file. */
+  | { kind: "outside"; relativePath: string }
   /** A name that is not valid Unicode; it cannot be stored faithfully, so it is reported and left out. */
   | { kind: "undecodable"; parent: string };
 
@@ -130,6 +135,25 @@ export async function* walkLibrary(
   }
   if (!rootStat.isDirectory())
     throw new RootUnavailableError("ENOTDIR", "the root is not a directory");
+  let rootReal: string;
+  try {
+    rootReal = await realpath(root);
+  } catch (error) {
+    throw new RootUnavailableError(
+      codeOf(error),
+      `the root cannot be resolved (${codeOf(error)})`,
+    );
+  }
+  /** Whether `path` resolves to the object `seen` (same device and inode) at a real path inside the root. */
+  const contained = async (path: string, seen: BigIntStats) => {
+    const real = await realpath(path);
+    const target = await stat(real, { bigint: true });
+    return (
+      isInside(real, rootReal) &&
+      target.dev === seen.dev &&
+      target.ino === seen.ino
+    );
+  };
 
   const stack: Frame[] = [];
   try {
@@ -200,6 +224,10 @@ export async function* walkLibrary(
           continue;
         }
         if (!before.isDirectory()) continue;
+        if (!(await contained(absolutePath, before))) {
+          yield { kind: "outside", relativePath };
+          continue;
+        }
         const { entries, undecodable } = await list(absolutePath);
         const after = await lstat(absolutePath, { bigint: true });
         if (
@@ -240,8 +268,10 @@ export async function* walkLibrary(
     if (options.after && compareSegments(segments, options.after) <= 0)
       continue;
     let fileStat: BigIntStats;
+    let inside: boolean;
     try {
       fileStat = await lstat(absolutePath, { bigint: true });
+      inside = fileStat.isFile() && (await contained(absolutePath, fileStat));
     } catch (error) {
       const code = codeOf(error);
       if (PERMISSION.has(code) || VANISHED.has(code)) {
@@ -263,6 +293,10 @@ export async function* walkLibrary(
       continue;
     }
     if (!fileStat.isFile()) continue;
+    if (!inside) {
+      yield { kind: "outside", relativePath };
+      continue;
+    }
     yield {
       kind: "file",
       segments,
