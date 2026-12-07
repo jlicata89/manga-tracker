@@ -661,3 +661,35 @@ Validation (6 December, Windows PowerShell 5.1, Node 26 on the host):
 | Benchmark (same run) | First scan 231.3 s (432 files/s), incremental rescan 35.0 s, heap 13 MiB at every tenth (growth 0), peak RSS 300 MiB |
 
 Database migration impact: none in this round. Review: the corrections need the owner's re-review on the new head.
+
+## PR #16 owner third re-review corrections (MANGA-004), 7 December 2026
+
+The owner independently re-reviewed `43e252c`. The owner confirmed that the overflow fix is correct and that the Linux handle listing closes the reported ancestor-swap window. Two containment findings remained; both were confirmed against the code and fixed.
+
+| Finding | Resolution |
+|---|---|
+| P1: on a host without `/proc` (Windows, macOS, or Linux without a usable `/proc`), a scan still ran on the by-path listing with the known race | `scanRoot` refuses before any job is recorded, with the new `ListingUnsupportedError`; the CLI reports it and exits 1. `walkLibrary` also refuses by itself unless the caller passes `allowPathListing`, which only the Windows unit tests do. Scans run in the Linux containers (documented in `docs/library-scanner.md` and `docs/KNOWN_LIMITATIONS.md`) |
+| P1: the walker resolved the root independently of the scanner, so a root replaced after the scanner captured its identity could be listed and indexed before the final identity check | The scanner verifies the root once: its real path, then the device and inode at that path. It passes that `VerifiedRoot` to `walkLibrary` as `expectedRoot`. Before listing anything, the walk refuses (`RootUnavailableError`, `REPLACED`) a root whose real path, device or inode differs. On Linux, the root's handle listing is tied to that same identity. Child paths are built from the verified real path, no longer from the configured path |
+
+Tests:
+- `tests/library-walk.test.ts`, now 18, adds 2. One checks that a walk without handle listing is refused unless the caller opts in (it runs on Windows and skips on Linux). The other checks that a root that is no longer the verified directory, by device and inode or by real path, is refused before any event. The other Windows walk tests now opt into by-path listing explicitly.
+- `tests/library-scan.integration.ts`, now 22, adds a regression through a new `beforeWalk` test hook: the root is replaced after the scanner verified it and before the walk. The scan ends `root-unavailable` with `seen` 0, nothing from the replacement is indexed, and nothing is marked missing or recorded.
+
+Mutation checks:
+- Disabling both walk refusals failed exactly the 2 new unit tests (15 passed, 2 failed).
+- Removing `expectedRoot` from the scanner's walk call failed exactly the new integration test under `scripts/validate.ps1 -Stage Integration` (55 passed, 1 failed; it saw 1 file).
+- Files were restored and verified by SHA-256.
+
+Validation (7 December, Windows PowerShell 5.1, Node 26 on the host):
+
+| Command | Result |
+|---|---|
+| `scripts/validate.ps1 -Stage All` | Passed (exit 0) |
+| – Unit | 93 passed, 1 skipped |
+| – Guard self-test | 40 of 40 cases as expected |
+| – Integration suites | 56/56 passed, 353 s |
+| – Playwright | 9 passed |
+| – Restart check and teardown of `mtval-20261207134609-58d2ef` | Passed; the live `manga-tracker` containers were untouched |
+| Benchmark (same run) | First scan 259.0 s (386 files/s), incremental rescan 43.3 s, heap 13 MiB at every tenth (growth 0), peak RSS 317 MiB |
+
+Database migration impact: none in this round. Operational change: `npm run library -- scan` now refuses to run on Windows or macOS hosts; run it in the worker or API container. Review: the corrections need the owner's re-review on the new head.

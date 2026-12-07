@@ -747,6 +747,34 @@ test("an ancestor swapped between a directory's check and its listing cannot red
   );
 });
 
+test("a root replaced after the scanner verified it is never listed or indexed", async () => {
+  const root = await newRoot("verified-root", 0);
+  await write(root.dir, "kept.cbz", cbz(270));
+  await scanRoot(root.id);
+  const impostor = join(workspace, "verified-root-impostor");
+  await write(impostor, "intruder.cbz", cbz(271));
+  const result = await scanRoot(root.id, {
+    // The scanner has verified the root; the same path now names another directory before the walk lists it.
+    beforeWalk: async () => {
+      await rename(root.dir, root.dir + "-original");
+      await rename(impostor, root.dir);
+    },
+  });
+  assert.equal(result.status, "root-unavailable", result.message);
+  assert.equal(result.counters.seen, 0);
+  assert.deepEqual(
+    (await rows(root.id)).map((r) => r.relative_path),
+    ["kept.cbz"],
+    "nothing from the replacement was indexed",
+  );
+  assert.equal(
+    (await rows(root.id))[0].missing_since,
+    null,
+    "nothing was marked missing",
+  );
+  assert.deepEqual(await events(result.scanId), []);
+});
+
 const benchmarkFiles = Number(process.env.LIBRARY_BENCH_FILES ?? 100_000);
 /** Most heap, after garbage collection, the scanner may use at any tenth of the benchmark. */
 const HEAP_CEILING_MIB = 32;

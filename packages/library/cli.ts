@@ -12,6 +12,7 @@ import { addRoot, findRoot, listRoots, setRootEnabled } from "./roots.ts";
 import {
   ScanInProgressError,
   ScanLeaseLostError,
+  ListingUnsupportedError,
   scanRoot,
   type ScanMode,
 } from "./scan.ts";
@@ -134,7 +135,8 @@ try {
     error instanceof UsageError ||
     error instanceof RootConfigurationError ||
     error instanceof ScanInProgressError ||
-    error instanceof ScanLeaseLostError
+    error instanceof ScanLeaseLostError ||
+    error instanceof ListingUnsupportedError
   ) {
     console.error(error.message);
     process.exitCode = error instanceof UsageError ? 2 : 1;

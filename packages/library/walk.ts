@@ -23,9 +23,10 @@ import { isInside } from "./read.ts";
 // to resolve, by its real path, to the same object inside the root, so a parent replaced by a link after it was listed
 // cannot bring outside files into the index. A directory is opened once (O_NOFOLLOW), checked to be the directory
 // lstat saw at a real path inside the root, and listed through that open handle (/proc/self/fd), so swapping an
-// ancestor between the check and the listing cannot redirect the listing. Where /proc is unavailable (non-Linux
-// development hosts) the directory is checked by path before and after a by-path listing, which narrows but does not
-// close that race; see docs/library-scanner.md. Only directory listings and lstat results are held in memory.
+// ancestor between the check and the listing cannot redirect the listing. Where /proc is unavailable the walk refuses
+// to run (ListingUnsupportedError) unless the caller opts into a by-path listing that narrows but does not close that
+// race; only the Windows unit tests do. Given the root the caller verified, the walk refuses a root that is no longer
+// that directory before listing anything. Only directory listings and lstat results are held in memory.
 
 export type WalkEvent =
   | {
@@ -56,6 +57,22 @@ export class RootUnavailableError extends Error {
   ) {
     super(message);
   }
+}
+
+/** This host cannot list a directory through a verified handle, so a walk could not guarantee containment. */
+export class ListingUnsupportedError extends Error {
+  constructor() {
+    super(
+      "this host cannot list directories through a verified handle (/proc/self/fd, Linux); run scans in the Linux container",
+    );
+  }
+}
+
+/** The root the caller verified: its real path, device and inode. */
+export interface VerifiedRoot {
+  real: string;
+  dev: bigint;
+  ino: bigint;
 }
 
 /** An I/O error that is not a simple permission or vanished-entry case (EIO, ESTALE, ENOTCONN...). The walk stops. */
@@ -129,6 +146,13 @@ export interface WalkOptions {
   after?: readonly string[];
   /** Extra directory names to skip, besides hidden and system directories. */
   excludedNames?: readonly string[];
+  /** The root as the caller verified it; a root that is no longer this directory is refused before any listing. */
+  expectedRoot?: VerifiedRoot;
+  /**
+   * Lists by path, with checks before and after, where a verified handle listing is unavailable. That leaves a race
+   * an ancestor swap can win, so only tests on hosts without /proc set it; scans never do.
+   */
+  allowPathListing?: boolean;
   /** Test seam: runs after a directory is verified and before it is listed. */
   beforeList?: (relativePath: string) => Promise<void>;
   /** Test seam: runs after a directory is listed, before the listing is checked and used. */
@@ -178,6 +202,14 @@ export async function* walkLibrary(
       `the root cannot be resolved (${codeOf(error)})`,
     );
   }
+  if (options.expectedRoot && rootReal !== options.expectedRoot.real)
+    throw new RootUnavailableError(
+      "REPLACED",
+      "the root no longer resolves to the directory the scan verified",
+    );
+  const byHandle = await canListByHandle();
+  if (!byHandle && !options.allowPathListing)
+    throw new ListingUnsupportedError();
   /** Whether `path` resolves to the object `seen` (same device and inode) at a real path inside the root. */
   const contained = async (path: string, seen: BigIntStats) => {
     const real = await realpath(path);
@@ -188,7 +220,6 @@ export async function* walkLibrary(
       target.ino === seen.ino
     );
   };
-  const byHandle = await canListByHandle();
 
   /** Lists the directory `seen` (from lstat) at `path`, only if it is that directory and lies inside the root. */
   const listVerified = async (
@@ -242,6 +273,16 @@ export async function* walkLibrary(
   const stack: Frame[] = [];
   try {
     const rootSeen = await lstat(rootReal, { bigint: true });
+    // The listing below is tied to this identity, so checking it here ties the walk to the root the caller verified.
+    if (
+      options.expectedRoot &&
+      (rootSeen.dev !== options.expectedRoot.dev ||
+        rootSeen.ino !== options.expectedRoot.ino)
+    )
+      throw new RootUnavailableError(
+        "REPLACED",
+        "the root was replaced after the scan verified it",
+      );
     const listing = await listVerified(rootReal, "", rootSeen);
     if (listing.kind !== "listed")
       throw new RootUnavailableError(
@@ -268,7 +309,7 @@ export async function* walkLibrary(
     const entry = frame.entries[frame.index++];
     const segments = [...frame.segments, entry.name];
     const relativePath = segments.join("/");
-    const absolutePath = join(root, ...segments);
+    const absolutePath = join(rootReal, ...segments);
     let type = entry.type;
     if (type === "unknown") {
       // Some filesystems do not report entry types in directory listings.

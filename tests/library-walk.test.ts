@@ -32,7 +32,9 @@ import {
   validateRootInput,
 } from "../packages/library/paths";
 import {
+  ListingUnsupportedError,
   RootUnavailableError,
+  canListByHandle,
   walkLibrary,
   type WalkEvent,
 } from "../packages/library/walk";
@@ -47,12 +49,17 @@ async function tree(files: string[]) {
   return dir;
 }
 
+// The unit stage runs on Windows, which cannot list a directory through a handle; these tests opt into the by-path
+// listing that scans refuse. The handle listing is exercised by tests/library-scan.integration.ts on Linux.
+const pathListing = { allowPathListing: true } as const;
+
 async function collect(
   root: string,
   options?: Parameters<typeof walkLibrary>[1],
 ) {
   const events: WalkEvent[] = [];
-  for await (const event of walkLibrary(root, options)) events.push(event);
+  for await (const event of walkLibrary(root, { ...pathListing, ...options }))
+    events.push(event);
   return events;
 }
 const files = (events: WalkEvent[]) =>
@@ -381,7 +388,7 @@ test("a directory replaced by a link after its parent was listed is not descende
   const outside = await tree(["secret/outside.cbz"]);
   const root = await tree(["a.cbz", "b/inside.cbz"]);
   try {
-    const walk = walkLibrary(root);
+    const walk = walkLibrary(root, pathListing);
     const first = await walk.next();
     assert.equal(
       first.value?.kind === "file" && first.value.relativePath,
@@ -413,7 +420,7 @@ test("a parent replaced by a link after it was listed cannot bring outside files
   const outside = await tree(["secret/y.cbz"]);
   const root = await tree(["b/x.cbz", "b/y.cbz"]);
   try {
-    const walk = walkLibrary(root);
+    const walk = walkLibrary(root, pathListing);
     const first = await walk.next();
     assert.equal(
       first.value?.kind === "file" && first.value.relativePath,
@@ -452,7 +459,7 @@ test("a subdirectory reached through a replaced ancestor is reported once and no
   ]);
   const root = await tree(["a/0.cbz", "a/deeper/one.cbz"]);
   try {
-    const walk = walkLibrary(root);
+    const walk = walkLibrary(root, pathListing);
     const first = await walk.next();
     assert.equal(
       first.value?.kind === "file" && first.value.relativePath,
@@ -481,5 +488,56 @@ test("a subdirectory reached through a replaced ancestor is reported once and no
   } finally {
     await rm(root, { recursive: true, force: true });
     await rm(outside, { recursive: true, force: true });
+  }
+});
+
+test("without a verified handle listing, a walk is refused unless the caller opts into listing by path", async (t) => {
+  if (await canListByHandle()) {
+    t.skip("this host lists directories through handles");
+    return;
+  }
+  const root = await tree(["a/x.cbz"]);
+  try {
+    await assert.rejects(walkLibrary(root).next(), ListingUnsupportedError);
+    assert.deepEqual(files(await collect(root)), ["a/x.cbz"]);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("a root that is not the directory the caller verified is refused before anything is listed", async () => {
+  const root = await tree(["a/x.cbz"]);
+  const other = await tree(["b/y.cbz"]);
+  try {
+    const real = await realpath(root);
+    const s = await lstat(real, { bigint: true });
+    const verified = { real, dev: s.dev, ino: s.ino };
+    assert.deepEqual(files(await collect(root, { expectedRoot: verified })), [
+      "a/x.cbz",
+    ]);
+    // The same path now holds a different directory.
+    await rename(root, root + "-old");
+    await rename(other, root);
+    const events: WalkEvent[] = [];
+    await assert.rejects(async () => {
+      for await (const event of walkLibrary(root, {
+        ...pathListing,
+        expectedRoot: verified,
+      }))
+        events.push(event);
+    }, RootUnavailableError);
+    assert.deepEqual(events, [], "nothing was listed");
+    // A different real path is refused as well.
+    await assert.rejects(
+      walkLibrary(root + "-old", {
+        ...pathListing,
+        expectedRoot: verified,
+      }).next(),
+      RootUnavailableError,
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+    await rm(root + "-old", { recursive: true, force: true });
+    await rm(other, { recursive: true, force: true });
   }
 });

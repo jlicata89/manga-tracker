@@ -7,11 +7,16 @@ import { pathEvidence } from "./evidence.ts";
 import { mapLimit, statFingerprint } from "./fingerprint.ts";
 import { classifyReadError, openContained, sha256Handle } from "./read.ts";
 import {
+  ListingUnsupportedError,
   RootUnavailableError,
   WalkInterruptedError,
+  canListByHandle,
   walkLibrary,
+  type VerifiedRoot,
   type WalkEvent,
 } from "./walk.ts";
+
+export { ListingUnsupportedError };
 
 // The incremental, read-only library scanner (MANGA-004, spec section 5). It reads files and writes only database
 // rows: it never opens a library file for writing, never renames or deletes one, and never changes ownership. A
@@ -50,6 +55,8 @@ export interface ScanOptions {
     scanId: string;
     checkpoint: string[];
   }) => void | Promise<void>;
+  /** Test seam: runs after the root is verified and the job claimed, before the walk starts. */
+  beforeWalk?: () => Promise<void>;
 }
 
 export interface ScanCounters {
@@ -286,12 +293,21 @@ export async function scanRoot(
   if (!root.enabled)
     throw new Error(`Library root '${root.label}' is disabled`);
 
-  const identity = await rootIdentityOf(root.path);
-  const rootReal = identity
-    ? await realpath(root.path).catch(() => undefined)
-    : undefined;
-  if (!identity || !rootReal)
+  // Without a verified handle listing the walk cannot guarantee containment; refuse before any job is recorded.
+  if (!(await canListByHandle())) throw new ListingUnsupportedError();
+
+  // The root is verified once, here: its real path, then the device and inode at that path. The walk is given this
+  // exact identity and refuses anything else before listing, so a root replaced after this point is never indexed.
+  const verified: VerifiedRoot | undefined = await realpath(root.path)
+    .then(async (real) => {
+      const s = await stat(real, { bigint: true });
+      return s.isDirectory() ? { real, dev: s.dev, ino: s.ino } : undefined;
+    })
+    .catch(() => undefined);
+  if (!verified)
     return recordUnavailable(root, mode, "the root cannot be read");
+  const identity = `${verified.dev}:${verified.ino}`;
+  const rootReal = verified.real;
 
   // Take over a stale running scan atomically: only the caller whose UPDATE matches gets the new lease.
   const lease = randomUUID();
@@ -595,7 +611,9 @@ export async function scanRoot(
   try {
     try {
       let batch: FileEvent[] = [];
+      await options.beforeWalk?.();
       for await (const event of walkLibrary(root.path, {
+        expectedRoot: verified,
         after: checkpoint.after,
         excludedNames: root.excluded_names,
       })) {
