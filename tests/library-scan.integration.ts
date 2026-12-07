@@ -39,6 +39,8 @@ const { scanRoot, ScanInProgressError, ScanLeaseLostError } =
   await import("../packages/library/scan");
 type ScanResult = Awaited<ReturnType<typeof scanRoot>>;
 const { RootConfigurationError } = await import("../packages/library/paths");
+const { canListByHandle, walkLibrary } =
+  await import("../packages/library/walk");
 
 const workspace = await mkdtemp(join(tmpdir(), "mt-library-"));
 test.after(async () => {
@@ -644,6 +646,105 @@ test("when unreadable paths overflow, no row is moved, unseen or missing", async
   } finally {
     await chmod(join(root.dir, "locked"), 0o755);
   }
+});
+
+test("an overflow holds the scan even when nothing newly disappeared: an already-missing row is not moved", async (t) => {
+  if (process.getuid?.() === 0 || process.platform === "win32") {
+    t.skip("permissions cannot be withdrawn here");
+    return;
+  }
+  const root = await newRoot("overflow-missing", 0);
+  const bytes = cbz(250);
+  await write(root.dir, "gone.cbz", bytes);
+  // Unreadable but holds no CBZ file, so nothing previously present can be absent because of it.
+  await mkdir(join(root.dir, "locked"));
+  await write(root.dir, "plain/p.cbz", cbz(252));
+  await write(root.dir, "plain/q.cbz", cbz(253));
+  await scanRoot(root.id);
+  const away = join(workspace, "overflow-missing-gone.cbz");
+  await rename(join(root.dir, "gone.cbz"), away);
+  const lost = await scanRoot(root.id);
+  assert.equal(lost.counters.missing, 1, lost.message);
+  const missingRow = (await rows(root.id)).find(
+    (r) => r.relative_path === "gone.cbz",
+  );
+  assert.ok(missingRow.missing_since);
+
+  await chmod(join(root.dir, "locked"), 0o000);
+  try {
+    // The same content returns at a new path while the walk is incomplete. Every previously present row is seen,
+    // so nothing is newly absent; the overflow alone must hold the scan.
+    await write(root.dir, "back/gone.cbz", bytes);
+    const result = await scanRoot(root.id, { maxSkipped: 0 });
+    assert.equal(result.status, "completed");
+    assert.match(result.message ?? "", /could not be read/);
+    assert.equal(
+      result.counters.missingHeld,
+      0,
+      "no previously present row is absent",
+    );
+    assert.equal(result.counters.moved, 0);
+    assert.equal(result.counters.added, 0);
+    const after = await rows(root.id);
+    const old = after.find((r) => r.id === missingRow.id);
+    assert.equal(
+      old.relative_path,
+      "gone.cbz",
+      "the missing row keeps its path",
+    );
+    assert.ok(old.missing_since, "and stays missing");
+    assert.ok(after.some((r) => r.relative_path === "back/gone.cbz"));
+    assert.equal(
+      (await events(result.scanId)).filter((e) => e.kind === "moved").length,
+      0,
+    );
+  } finally {
+    await chmod(join(root.dir, "locked"), 0o755);
+  }
+  // Once the walk completes, the move is recorded against the surviving row.
+  const accepted = await scanRoot(root.id);
+  assert.equal(accepted.counters.moved, 1, accepted.message);
+  const moved = (await rows(root.id)).find((r) => r.id === missingRow.id);
+  assert.equal(moved.relative_path, "back/gone.cbz");
+  assert.equal(moved.missing_since, null);
+});
+
+// Here, not in the unit tests: the unit stage runs on Windows, and the handle listing exists only on Linux.
+test("an ancestor swapped between a directory's check and its listing cannot redirect the listing", async () => {
+  assert.ok(
+    await canListByHandle(),
+    "the scanner container must list directories through their handles",
+  );
+  const outside = join(workspace, "swap-outside");
+  const root = join(workspace, "swap-root");
+  await write(outside, "a/b/evil.cbz", cbz(260));
+  await write(root, "a/b/x.cbz", cbz(261));
+  // "a/b" has been verified; its ancestor points outside the root only while the listing runs.
+  const events: { kind: string; path: string }[] = [];
+  for await (const event of walkLibrary(root, {
+    beforeList: async (path) => {
+      if (path !== "a/b") return;
+      await rename(join(root, "a"), join(root, "a-moved-away"));
+      await symlink(join(outside, "a"), join(root, "a"), "dir");
+    },
+    afterList: async (path) => {
+      if (path !== "a/b") return;
+      await unlink(join(root, "a"));
+      await rename(join(root, "a-moved-away"), join(root, "a"));
+    },
+  }))
+    events.push({
+      kind: event.kind,
+      path: "relativePath" in event ? event.relativePath : event.parent,
+    });
+  assert.ok(
+    !JSON.stringify(events).includes("evil"),
+    `nothing outside the root was listed: ${JSON.stringify(events)}`,
+  );
+  assert.deepEqual(
+    events.flatMap((e) => (e.kind === "file" ? [e.path] : [])),
+    ["a/b/x.cbz"],
+  );
 });
 
 const benchmarkFiles = Number(process.env.LIBRARY_BENCH_FILES ?? 100_000);

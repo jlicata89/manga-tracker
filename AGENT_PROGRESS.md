@@ -628,3 +628,36 @@ Validation (5 December, Windows PowerShell 5.1, Node 26 on the host):
 Containment costs a `realpath` and a `stat` per file. The 100,000-file rescan rose from 18.5 s (previous run) to 52.7 s; the first-scan time varies between runs (200 s to 293 s). The integration suites now take 412 s of the 600 s the Integration stage allows them.
 
 Review: the corrections need the owner's re-review on the new head.
+
+## PR #16 owner second re-review corrections (MANGA-004), 6 December 2026
+
+The owner independently re-reviewed `b063e36` and confirmed that the hold decision now runs before moves, and that the traversal tests cover ancestor links already in place when they are checked. Two findings remained; both were confirmed against the code and fixed.
+
+| Finding | Resolution |
+|---|---|
+| P1: a directory was checked by path and then listed by path in a separate operation, so an ancestor swapped in between could redirect the listing outside the root | On Linux (the containers) `walkLibrary` opens each directory once with `O_DIRECTORY \| O_NOFOLLOW`, requires the open handle to be the directory `lstat` saw (device and inode), and requires its `/proc/self/fd` path to be inside the root. It then lists through that link, which the kernel resolves to the open directory and not by name, and checks the handle's path again afterwards. The root is listed the same way. Node has no `openat`, so non-Linux development hosts keep a by-path listing with real-path checks before and after. That narrows the window but does not close it; it is documented in `docs/library-scanner.md` and `docs/KNOWN_LIMITATIONS.md` |
+| P2: a skipped-path overflow with zero newly absent rows left `missingHeld` at 0, so reconciliation ran and an already-missing row could be moved | The completion transaction keeps a separate `held` flag, set by an overflow or by the mass-disappearance guard, and reconciles only when not held |
+
+Tests (`tests/library-scan.integration.ts`, now 21):
+- **Overflow:** an overflow with zero newly absent rows and an already-missing move candidate. The held scan reports `missingHeld` 0, moves nothing, adds nothing, and the row stays missing at its old path. The next complete scan records the move against the surviving row.
+- **Ancestor swap:** an ancestor of `a/b` is swapped for a link to outside the root exactly between the directory's check and its listing, then restored, through new `beforeList`/`afterList` test hooks on `walkLibrary`. Nothing outside the root may appear, and `a/b/x.cbz` is reported. The test is in the integration suite because the Unit stage runs on Windows, where handle listing does not exist. It fails, rather than skips, if the container cannot list by handle.
+
+The first run of the two new tests failed on test defects, which were corrected:
+- The overflow fixture's unreadable directory held a CBZ file. Because overflow does not remember skipped paths, that file counted as newly absent. The unreadable directory is now empty.
+- The walk events were serialized with `JSON.stringify` while still carrying BigInt stats.
+
+Mutation check: with handle listing disabled and the gate restored to `missingHeld === 0`, `scripts/validate.ps1 -Stage Integration` failed exactly the two new tests (53 passed, 2 failed). The ancestor-swap test reported `a/b/evil.cbz` from outside the root; the overflow test recorded a move. Files were restored and verified by SHA-256.
+
+Validation (6 December, Windows PowerShell 5.1, Node 26 on the host):
+
+| Command | Result |
+|---|---|
+| `scripts/validate.ps1 -Stage All` | Passed (exit 0) |
+| – Unit | 91 passed, 1 skipped |
+| – Guard self-test | 40 of 40 cases as expected |
+| – Integration suites | 55/55 passed, 311 s |
+| – Playwright | 9 passed |
+| – Restart check and teardown of `mtval-20261206232958-375ded` | Passed; the live `manga-tracker` containers were untouched |
+| Benchmark (same run) | First scan 231.3 s (432 files/s), incremental rescan 35.0 s, heap 13 MiB at every tenth (growth 0), peak RSS 300 MiB |
+
+Database migration impact: none in this round. Review: the corrections need the owner's re-review on the new head.

@@ -1,5 +1,13 @@
 import type { BigIntStats } from "node:fs";
-import { lstat, readdir, realpath, stat } from "node:fs/promises";
+import { constants } from "node:fs";
+import {
+  lstat,
+  open,
+  readdir,
+  readlink,
+  realpath,
+  stat,
+} from "node:fs/promises";
 import { join } from "node:path";
 import {
   compareSegments,
@@ -11,10 +19,13 @@ import { isInside } from "./read.ts";
 
 // A read-only, depth-first walk of one library root. Directory listings are sorted, so CBZ files come out in a fixed
 // order (see compareSegments) and a scan can resume after its last checkpoint. Symbolic links (and Windows junctions)
-// are reported and never followed, so a walk cannot leave its root or loop. Every directory before it is listed and
-// every file before it is reported is checked to resolve, by its real path, to the same object inside the root, so a
-// parent replaced by a link after it was listed cannot bring outside files into the index. Only directory listings
-// and lstat results are held in memory, never the whole tree.
+// are reported and never followed, so a walk cannot leave its root or loop. Every file before it is reported is checked
+// to resolve, by its real path, to the same object inside the root, so a parent replaced by a link after it was listed
+// cannot bring outside files into the index. A directory is opened once (O_NOFOLLOW), checked to be the directory
+// lstat saw at a real path inside the root, and listed through that open handle (/proc/self/fd), so swapping an
+// ancestor between the check and the listing cannot redirect the listing. Where /proc is unavailable (non-Linux
+// development hosts) the directory is checked by path before and after a by-path listing, which narrows but does not
+// close that race; see docs/library-scanner.md. Only directory listings and lstat results are held in memory.
 
 export type WalkEvent =
   | {
@@ -118,7 +129,30 @@ export interface WalkOptions {
   after?: readonly string[];
   /** Extra directory names to skip, besides hidden and system directories. */
   excludedNames?: readonly string[];
+  /** Test seam: runs after a directory is verified and before it is listed. */
+  beforeList?: (relativePath: string) => Promise<void>;
+  /** Test seam: runs after a directory is listed, before the listing is checked and used. */
+  afterList?: (relativePath: string) => Promise<void>;
 }
+
+const LINK = new Set(["ELOOP", "EMLINK"]);
+
+/** Whether an open directory can be listed through its handle (/proc/self/fd), which Linux provides. */
+export async function canListByHandle(): Promise<boolean> {
+  if (process.platform !== "linux") return false;
+  try {
+    await readlink("/proc/self/exe");
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+type Listing =
+  | { kind: "listed"; entries: Entry[]; undecodable: number }
+  | { kind: "symlink" }
+  | { kind: "outside" }
+  | { kind: "replaced" };
 
 export async function* walkLibrary(
   root: string,
@@ -154,14 +188,71 @@ export async function* walkLibrary(
       target.ino === seen.ino
     );
   };
+  const byHandle = await canListByHandle();
+
+  /** Lists the directory `seen` (from lstat) at `path`, only if it is that directory and lies inside the root. */
+  const listVerified = async (
+    path: string,
+    relativePath: string,
+    seen: BigIntStats,
+  ): Promise<Listing> => {
+    if (!byHandle) {
+      if (!(await contained(path, seen))) return { kind: "outside" };
+      await options.beforeList?.(relativePath);
+      const listing = await list(path);
+      await options.afterList?.(relativePath);
+      if (!(await contained(path, seen))) return { kind: "outside" };
+      return { kind: "listed", ...listing };
+    }
+    let handle;
+    try {
+      handle = await open(
+        path,
+        constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW,
+      );
+    } catch (error) {
+      if (LINK.has(codeOf(error))) return { kind: "symlink" };
+      throw error;
+    }
+    try {
+      const opened = await handle.stat({ bigint: true });
+      if (
+        !opened.isDirectory() ||
+        opened.dev !== seen.dev ||
+        opened.ino !== seen.ino
+      )
+        return { kind: "replaced" };
+      // The kernel resolves this link straight to the open directory, never by name, so the listing below reads
+      // the directory verified here whatever happens to its ancestors meanwhile.
+      const fdPath = `/proc/self/fd/${handle.fd}`;
+      if (!isInside(await readlink(fdPath), rootReal))
+        return { kind: "outside" };
+      await options.beforeList?.(relativePath);
+      const listing = await list(fdPath);
+      await options.afterList?.(relativePath);
+      // Moved out of the root while it was listed: its contents are no longer part of the library.
+      if (!isInside(await readlink(fdPath), rootReal))
+        return { kind: "outside" };
+      return { kind: "listed", ...listing };
+    } finally {
+      await handle.close();
+    }
+  };
 
   const stack: Frame[] = [];
   try {
-    const { entries, undecodable } = await list(root);
-    for (let i = 0; i < undecodable; i++)
+    const rootSeen = await lstat(rootReal, { bigint: true });
+    const listing = await listVerified(rootReal, "", rootSeen);
+    if (listing.kind !== "listed")
+      throw new RootUnavailableError(
+        "REPLACED",
+        "the root was replaced while it was being listed",
+      );
+    for (let i = 0; i < listing.undecodable; i++)
       yield { kind: "undecodable", parent: "" };
-    stack.push({ segments: [], entries, index: 0 });
+    stack.push({ segments: [], entries: listing.entries, index: 0 });
   } catch (error) {
+    if (error instanceof RootUnavailableError) throw error;
     throw new RootUnavailableError(
       codeOf(error),
       `the root cannot be listed (${codeOf(error)})`,
@@ -224,13 +315,18 @@ export async function* walkLibrary(
           continue;
         }
         if (!before.isDirectory()) continue;
-        if (!(await contained(absolutePath, before))) {
+        const listing = await listVerified(absolutePath, relativePath, before);
+        if (listing.kind === "symlink") {
+          yield { kind: "symlink", relativePath };
+          continue;
+        }
+        if (listing.kind === "outside") {
           yield { kind: "outside", relativePath };
           continue;
         }
-        const { entries, undecodable } = await list(absolutePath);
         const after = await lstat(absolutePath, { bigint: true });
         if (
+          listing.kind === "replaced" ||
           !after.isDirectory() ||
           after.dev !== before.dev ||
           after.ino !== before.ino
@@ -243,9 +339,9 @@ export async function* walkLibrary(
           };
           continue;
         }
-        for (let i = 0; i < undecodable; i++)
+        for (let i = 0; i < listing.undecodable; i++)
           yield { kind: "undecodable", parent: relativePath };
-        stack.push({ segments, entries, index: 0 });
+        stack.push({ segments, entries: listing.entries, index: 0 });
       } catch (error) {
         const code = codeOf(error);
         if (PERMISSION.has(code) || VANISHED.has(code)) {

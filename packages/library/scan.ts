@@ -696,7 +696,11 @@ export async function scanRoot(
         ).rows[0].count,
       );
       const fraction = options.massMissingFraction ?? 0.5;
+      // Held is its own decision: an overflow holds the scan even when no previously present row is absent, since
+      // already-missing rows are still move candidates and must not be reassigned on an incomplete walk.
+      let held = false;
       if (checkpoint.skippedOverflow) {
+        held = true;
         counters.missingHeld = absent;
         message = `more than ${maxSkipped} paths could not be read; nothing was marked moved, unseen or missing`;
       } else if (
@@ -704,11 +708,12 @@ export async function scanRoot(
         baseline > 0 &&
         absent / baseline > fraction
       ) {
+        held = true;
         counters.missingHeld = absent;
         message = `${absent} of ${baseline} previously present files were not found at their paths; held as a likely mount or permission problem, and no move, unseen or missing was recorded. Rescan with allowMassMissing to accept it`;
       }
 
-      if (counters.missingHeld === 0) {
+      if (!held) {
         // Rows not yet reconciled (first seen by this scan, or by an earlier scan that failed or was held) and seen
         // now: candidates for moves and "added" events. A move is therefore never stranded by an unfinished scan.
         await c.query(
