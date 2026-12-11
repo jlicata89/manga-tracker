@@ -31,13 +31,16 @@ Manual ownership (`manual_tracking`) is untouched: file presence and manual owne
 1. **Root check.** The root must exist and be a readable directory. Otherwise the scan is recorded as `root-unavailable` and nothing else changes.
 2. **Walk.** Directories are listed in sorted order and descended depth-first, which gives every CBZ file a fixed position. The walk:
    - skips hidden directories (including the ComicInfo writer's `.comicinfo-staging-…`), `@eaDir`, `#recycle`, `#snapshot`, `$RECYCLE.BIN`, `System Volume Information`, `lost+found` and the root's extra names;
-   - reports symbolic links and Windows junctions, and never follows them, so a scan cannot leave its root or loop. A directory is checked with `lstat` before it is listed and again after, so one replaced by a link after its parent was listed is not descended. On Linux (the containers) a directory is opened once, without following a final link, and listed through that open handle (`/proc/self/fd`) only if it is the directory `lstat` saw and its real path lies inside the root, before and after the listing; the listing therefore reads the verified directory even if an ancestor is swapped for a link meanwhile. A scan refuses to start (`ListingUnsupportedError`, before any job is recorded) on a host where that handle listing is unavailable, such as Windows or macOS, so scans run in the Linux containers. The walk's by-path listing with checks before and after exists only for the Windows unit tests, which must opt into it. The scanner verifies the root once (its real path, then the device and inode there) and gives the walk that identity; the walk refuses a root that is no longer that directory before listing anything, so a root replaced after verification is never indexed. Before a file is reported, its real path must lie inside the root and resolve to the same device and inode. Anything that fails these checks is reported as `outside`, nothing under it is indexed, and its row is protected for the scan. This holds for unchanged files and reused hashes too, which are never opened;
+   - reports symbolic links and Windows junctions, and never follows them, so a scan cannot leave its root or loop. A directory is checked with `lstat` before it is listed and again after, so one replaced by a link after its parent was listed is not descended;
+   - is anchored to the verified root. The scanner opens the root once and takes its device and inode from that open handle; the walk refuses to start if the root's path no longer names that directory. Every directory is then opened from its parent's open handle (`/proc/self/fd/N/name`, without following a final link), checked to be the directory `lstat` saw, listed through its own handle, and kept open while its entries are visited. No path is resolved again from the top, so a root replaced or remounted at any point of the scan, or an ancestor swapped for a link, cannot bring other files into the index;
+   - requires each directory to still be at its expected path when it is listed and when each of its files is reported. One that left the root is reported as `outside`, one renamed within it as skipped; nothing more under it is indexed, and its rows are protected for the scan. If the root itself was moved, the scan ends as `root-unavailable`. A mount placed over the root does not move it: the scan keeps reading the verified directory and ends as `root-unavailable` at the final root check. Batches committed before then describe only the verified root. These rules hold for unchanged files and reused hashes too, which are never opened;
+   - needs Linux (`/proc/self/fd`). A scan refuses to start (`ListingUnsupportedError`, before any job is recorded) on a host such as Windows or macOS, so scans run in the Linux containers. A by-path walk with checks before and after exists only for the Windows unit tests, which must opt into it;
    - reports names that are not valid Unicode and leaves them out. Names are kept exactly, including a leading U+FEFF;
    - reports unreadable directories and files as skipped and continues past them;
    - stops the scan on any other I/O error (`EIO`, `ESTALE`, `ENOTCONN`…). Nothing is marked missing then.
 3. **Change detection.** In batches (default 250), each file's size and `mtime_ns` are compared with its row.
    - Unchanged files are only marked seen: no content is read.
-   - New and changed files are hashed (SHA-256) and inspected with the MANGA-003 inspector, with contents verified, two at a time by default. Each file is opened once, without following a final link, and read only if the open file has the device and inode the walk saw and its real path (`/proc/self/fd` on Linux) is inside the root. The hash and inspection read that same handle. A file that became a link or left the root is not read (`replaced`) and its row is protected for this scan.
+   - New and changed files are hashed (SHA-256) and inspected with the MANGA-003 inspector, with contents verified, two at a time by default. Each file is opened once, from the root's open handle and without following a final link, and read only if the open file has the device and inode the walk saw and its real path (`/proc/self/fd` on Linux) is inside the root. The hash and inspection read that same handle. A file that became a link or left the root is not read (`replaced`) and its row is protected for this scan.
    - Permission errors make a retryable `unreadable` row. Any other I/O error (`EIO`, `ESTALE`, `ENOTCONN`…), from the walk, the hash or the inspector, stops the scan as `failed` (or `root-unavailable`) with nothing marked missing; the inspector throws such errors instead of reporting a corrupt archive.
    - A file whose device, inode, size and `mtime_ns` match another row (a hard link, or a moved file) reuses that row's hash and inspection.
    - A file that changes while it is read is stored as `unreadable` and read again on the next scan.
@@ -46,7 +49,7 @@ Manual ownership (`manual_tracking`) is untouched: file presence and manual owne
    - A scan in another mode supersedes it, and so does a resume on a root whose device and inode changed (a remount or an empty mount point): that scan starts over.
 5. **Completion.** The root must still have the device and inode it had at the start. Then, in one transaction that also records the scan as completed:
    - **Hold decision first.** From the files absent before any reconciliation, the scan decides whether it is held (see below). A held scan applies no move, `added`, unseen or missing change; its new rows stay unreconciled, so a later accepted scan still finds their moves.
-   - **Moves.** An unreconciled file seen in this scan (first seen now, or by an earlier scan that failed or was held) whose SHA-256 and size match exactly one row no longer at its old path takes over that row. The row keeps its id and history (including events recorded under the new path) and gets a `moved` event. Ambiguous matches are left as a new file plus an unseen one. No moves are made when too many paths were unreadable to remember: that overflow holds the scan by itself, even when no previously present file is absent, because rows already missing are still move candidates.
+   - **Moves.** An unreconciled file seen in this scan (first seen now, or by an earlier scan that failed or was held) whose SHA-256 and size match exactly one row no longer at its old path takes over that row. The row keeps its id and history (including events recorded under the new path), gets a `moved` event and counts as reconciled, even if an unfinished first scan had indexed it, so a later scan does not report it as added. Ambiguous matches are left as a new file plus an unseen one. No moves are made when too many paths were unreadable to remember: that overflow holds the scan by itself, even when no previously present file is absent, because rows already missing are still move candidates.
    - **Unseen and missing.** A row not seen in this completed scan becomes `unseen`. It becomes `missing` once it has been unseen for the root's grace period. Rows under skipped directories are neither. A file that comes back is `restored`.
    - **Duplicates.** Groups of present files with the same SHA-256 are counted (`npm run library -- duplicates` lists them). Nothing is ever deleted.
 
@@ -61,6 +64,18 @@ An unavailable share is not a deletion:
 - If more than 1,000 paths could not be read, nothing is marked moved, unseen or missing.
 
 Restoring the share and rescanning finds the files unchanged.
+
+### Failed scans and automation
+
+A scan's result is always recorded in `scan_jobs`. How it reaches a caller depends on its status:
+
+| Status | Worker job | CLI exit code |
+|---|---|---|
+| `completed` (also when held) | Completed | 0 |
+| `root-unavailable` | Completed: an offline share is an expected outcome | 0 |
+| `failed` (an I/O error stopped it) | Failed, with the scan's id and message | 1, after printing the result |
+
+The scheduled `scan-all` job scans every enabled root first, then fails if any of their scans failed.
 
 ### Modes
 
@@ -80,7 +95,7 @@ npm run library -- scans manga
 npm run library -- duplicates
 ```
 
-Mount library directories read-only into the worker and API containers (for example `/mnt/user/Manga:/library:ro`). The repository's Compose file mounts no library. Roots must not contain one another, including through links. A scan reads file contents only to hash and inspect new or changed files. Use `--hash-mib-per-second` to throttle a full scan on a NAS or parity array.
+Mount library directories read-only into the worker and API containers (for example `/mnt/user/Manga:/library:ro`). The repository's Compose file mounts no library. Roots must not contain one another, including through links. A scan reads file contents only to hash and inspect new or changed files. While a scan runs it keeps the root open, so the share cannot be unmounted normally until the scan stops. Use `--hash-mib-per-second` to throttle a full scan on a NAS or parity array.
 
 ## Verification
 
@@ -93,7 +108,9 @@ Mount library directories read-only into the worker and API containers (for exam
   - the first scan, with corrupt, duplicate, non-ASCII and ComicInfo files;
   - incremental rescans with changes, additions and renames, and full mode;
   - the grace period and restore, offline and empty-mount roots, the mass-disappearance hold, unreadable directories, resume after a simulated crash and dry runs;
+  - a root replaced before the walk, after the first batch, and only while a directory is listed; the walk closing every handle it opened;
   - the benchmark.
+- `tests/library-jobs.integration.ts` (PostgreSQL and Redis) covers a failed scan failing its BullMQ job and the CLI, the other roots still being scanned, and an offline root not counting as a failure.
 
 The benchmark generates 100,000 small synthetic CBZ files (1,000 directories of 100). It scans them, measuring heap after garbage collection at each tenth, then rescans incrementally. It fails if the heap grows by 64 MiB or more between the first and last tenth, or if the heap after garbage collection reaches 32 MiB at any tenth (it was 13 MiB when the ceiling was set). The benchmark runs in every Integration validation, by owner decision, so a change that raises memory use fails testing. `LIBRARY_BENCH_FILES` changes the count. Results are recorded in AGENT_PROGRESS.md with their environment; there is no speed target.
 

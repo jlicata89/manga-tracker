@@ -693,3 +693,44 @@ Validation (7 December, Windows PowerShell 5.1, Node 26 on the host):
 | Benchmark (same run) | First scan 259.0 s (386 files/s), incremental rescan 43.3 s, heap 13 MiB at every tenth (growth 0), peak RSS 317 MiB |
 
 Database migration impact: none in this round. Operational change: `npm run library -- scan` now refuses to run on Windows or macOS hosts; run it in the worker or API container. Review: the corrections need the owner's re-review on the new head.
+
+## PR #16 owner fourth re-review corrections (MANGA-004), 10 December 2026
+
+The owner independently re-reviewed `08320e5` and reported three findings. All were confirmed against the code and fixed.
+
+| Finding | Resolution |
+|---|---|
+| P1: the root's identity was checked before the first listing, but children were then resolved through the root's path, so a root remounted or replaced during the walk could have its files committed by later batches | The scanner opens the root once (`openRoot`) and takes the identity from that handle. `walkLibrary` opens each directory from its parent's open handle (`/proc/self/fd/N/name`, `O_NOFOLLOW`) and keeps one handle open per level; files are hashed and inspected from the root's handle. No path is resolved again from the top. Each directory must still be at its expected path when it is listed and when each of its files is reported; if the root itself moved, the walk stops and the scan ends `root-unavailable`. This replaces the per-file `realpath` and `stat` |
+| P2: a move kept the surviving row's `reconciled = false` when an interrupted first scan had indexed it, so the next scan recorded a false `added` event | The move sets `reconciled = true` on the surviving row |
+| P2: a `failed` scan completed its BullMQ job and the CLI exited 0 | The worker fails the job with the scan's id and message; `scan-all` scans every root first. The CLI prints the result and exits 1. The result stays in `scan_jobs`. `root-unavailable` (an offline share) stays a normal outcome: the job completes and the CLI exits 0 |
+
+Files: `packages/library/walk.ts`, `scan.ts`, `cli.ts`, `apps/worker/library.ts`, `docs/library-scanner.md` and the tests below.
+
+Tests:
+- `tests/library-scan.integration.ts`, now 26, adds 4:
+  - a root replaced after the first committed batch, by a directory with the same paths, other content and an extra file: no row changes;
+  - a root swapped only while a subdirectory is listed, then restored, and a root swapped between two entries;
+  - no directory handle left open after a complete, abandoned or failed walk;
+  - a move of a row an interrupted first scan indexed, followed by a scan that records nothing.
+- `tests/library-jobs.integration.ts`, new, 1 test on a throwaway queue: a real I/O error (`ENAMETOOLONG`) fails the `scan` and `scan-all` jobs and the CLI, the next root is still scanned, the result is kept, and an offline root is not a failure.
+- `tests/library-walk.test.ts`: two expectations now depend on the host. A handle walk reports an entry of a directory renamed inside the root as skipped (`MOVED`); the Windows by-path walk reports it as `outside`. The unit suite passed on Linux as well (93 passed, 1 skipped).
+
+Mutation checks, in throwaway containers with a smaller benchmark: the previous code failed all 5 new tests. Removing each of these failed its tests: `reconciled = true`, the worker's failure, the CLI's exit code, child access through handles, the moved-root check and the closing of handles.
+
+One-off check with a real mount (a throwaway container with `SYS_ADMIN`): a tmpfs was mounted over the root after the first batch. The previous code committed the replacement's content for two existing rows and a file that exists only there. The new code left every row describing the original root. Both ended `root-unavailable`. This is not in the suite, because the validation containers cannot mount.
+
+Validation (10 December, Windows PowerShell 5.1, Node 26 on the host):
+
+| Command | Result |
+|---|---|
+| `scripts/validate.ps1 -Stage All` | Passed (exit 0) |
+| – Unit | 93 passed, 1 skipped |
+| – Guard self-test | 40 of 40 cases as expected |
+| – Integration suites | 61/61 passed, 302 s |
+| – Playwright | 9 passed |
+| – Restart check and teardown of `mtval-20261211010527-48ebaf` | Passed; the live `manga-tracker` containers were untouched |
+| Benchmark (same run) | First scan 231.2 s (433 files/s), incremental rescan 31.4 s, heap 13 to 14 MiB at every tenth (growth 0), peak RSS 298 MiB |
+
+Limitations: a running scan keeps the root open, so the share cannot be unmounted normally until the scan stops. GitHub's `Verify` workflow runs four named integration suites and neither library suite, so the scanner's integration evidence comes from the local `validate.ps1` run; changing CI was outside this task.
+
+Database migration impact: none. Rollback: revert the commit; no stored data changes shape. Review: the corrections need the owner's re-review on the new head. Next step after acceptance and the owner's merge: MANGA-008.

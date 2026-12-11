@@ -6,6 +6,8 @@ import {
   chmod,
   mkdir,
   mkdtemp,
+  readdir,
+  readlink,
   rename,
   rm,
   symlink,
@@ -39,7 +41,7 @@ const { scanRoot, ScanInProgressError, ScanLeaseLostError } =
   await import("../packages/library/scan");
 type ScanResult = Awaited<ReturnType<typeof scanRoot>>;
 const { RootConfigurationError } = await import("../packages/library/paths");
-const { canListByHandle, walkLibrary } =
+const { RootUnavailableError, canListByHandle, openRoot, walkLibrary } =
   await import("../packages/library/walk");
 
 const workspace = await mkdtemp(join(tmpdir(), "mt-library-"));
@@ -773,6 +775,137 @@ test("a root replaced after the scanner verified it is never listed or indexed",
     "nothing was marked missing",
   );
   assert.deepEqual(await events(result.scanId), []);
+});
+
+test("a root replaced after the first batch contributes nothing: later batches never commit its files", async () => {
+  const root = await newRoot("replaced-mid-scan", 0);
+  const names = ["a/1.cbz", "a/2.cbz", "b/1.cbz", "c.cbz", "d.cbz"];
+  for (const [i, name] of names.entries())
+    await write(root.dir, name, cbz(280 + i));
+  await scanRoot(root.id);
+  const before = await rows(root.id);
+  // The replacement has the same paths with other content, and a file of its own in a directory not yet listed.
+  const impostor = join(workspace, "replaced-mid-scan-impostor");
+  for (const [i, name] of [...names, "b/intruder.cbz"].entries())
+    await write(impostor, name, cbz(290 + i));
+  let batches = 0;
+  const result = await scanRoot(root.id, {
+    batchSize: 1,
+    onBatch: async () => {
+      if (++batches !== 1) return;
+      await rename(root.dir, root.dir + "-original");
+      await rename(impostor, root.dir);
+    },
+  });
+  assert.equal(batches, 1, "no batch is committed after the replacement");
+  assert.equal(result.status, "root-unavailable", result.message);
+  assert.equal(result.counters.changed + result.counters.added, 0);
+  assert.deepEqual(await rows(root.id), before, "no row changed");
+  assert.deepEqual(await events(result.scanId), []);
+});
+
+test("a walk reads only the verified root, even if its path names another directory for a while", async () => {
+  const root = join(workspace, "anchored");
+  const impostor = join(workspace, "anchored-impostor");
+  for (const name of ["a/1.cbz", "b/1.cbz"]) await write(root, name, cbz(300));
+  for (const name of ["a/1.cbz", "b/1.cbz", "b/intruder.cbz"])
+    await write(impostor, name, cbz(301));
+  const swap = async () => {
+    await rename(root, root + "-original");
+    await rename(impostor, root);
+  };
+  const restore = async () => {
+    await rename(root, impostor);
+    await rename(root + "-original", root);
+  };
+
+  // Swapped exactly while "b" is listed, then restored: no check by path before or after the listing can see it.
+  const verified = await openRoot(root);
+  try {
+    const found: string[] = [];
+    for await (const event of walkLibrary(root, {
+      expectedRoot: verified,
+      beforeList: async (path) => (path === "b" ? swap() : undefined),
+      afterList: async (path) => (path === "b" ? restore() : undefined),
+    }))
+      if (event.kind === "file") found.push(event.relativePath);
+    assert.deepEqual(found, ["a/1.cbz", "b/1.cbz"]);
+
+    // Left in place between two entries: the walk stops instead of reporting anything more.
+    const walk = walkLibrary(root, { expectedRoot: verified });
+    const first = await walk.next();
+    assert.ok(first.value?.kind === "file");
+    await swap();
+    await assert.rejects(walk.next(), RootUnavailableError);
+    await restore();
+    // The walk leaves the caller's handle open.
+    assert.ok((await verified.handle.stat()).isDirectory());
+  } finally {
+    await verified.handle.close();
+  }
+});
+
+test("a walk closes every directory it opened, also when it is abandoned or fails", async () => {
+  const root = join(workspace, "descriptors");
+  for (let i = 0; i < 5; i++)
+    await write(root, `a/b${i}/c/d/${i}.cbz`, cbz(310 + i));
+  const open = async () => {
+    const targets = await Promise.all(
+      (await readdir("/proc/self/fd")).map((fd) =>
+        readlink("/proc/self/fd/" + fd).catch(() => ""),
+      ),
+    );
+    return targets.filter((t) => t.startsWith(root)).length;
+  };
+  let most = 0;
+  for await (const event of walkLibrary(root)) {
+    assert.equal(event.kind, "file");
+    most = Math.max(most, await open());
+  }
+  assert.ok(most > 0 && most <= 6, `one handle per level, saw ${most}`);
+  assert.equal(await open(), 0, "after a complete walk");
+  for await (const event of walkLibrary(root)) {
+    assert.equal(event.kind, "file");
+    break;
+  }
+  assert.equal(await open(), 0, "after an abandoned walk");
+  const walk = walkLibrary(root);
+  await walk.next();
+  await rename(root, root + "-away");
+  await assert.rejects(async () => {
+    for await (const event of walk) assert.ok(event);
+  }, RootUnavailableError);
+  await rename(root + "-away", root);
+  assert.equal(await open(), 0, "after a failed walk");
+});
+
+test("a move of a file an interrupted first scan indexed is settled: the next scan records nothing", async () => {
+  const root = await newRoot("unreconciled-move", 0);
+  for (let i = 0; i < 4; i++) await write(root.dir, `v${i}.cbz`, cbz(320 + i));
+  await assert.rejects(
+    scanRoot(root.id, {
+      batchSize: 3,
+      onBatch: () => {
+        throw new Error("simulated crash");
+      },
+    }),
+    /simulated crash/,
+  );
+  const original = (await rows(root.id)).find(
+    (r) => r.relative_path === "v0.cbz",
+  );
+  await rename(join(root.dir, "v0.cbz"), join(root.dir, "renamed.cbz"));
+  const moved = await scanRoot(root.id, { mode: "full", staleAfterMs: 0 });
+  assert.equal(moved.status, "completed", moved.message);
+  assert.equal(moved.counters.moved, 1);
+  assert.equal(
+    (await rows(root.id)).find((r) => r.relative_path === "renamed.cbz").id,
+    original.id,
+  );
+  const again = await scanRoot(root.id);
+  assert.equal(again.counters.unchanged, 4);
+  assert.equal(again.counters.added + again.counters.moved, 0);
+  assert.deepEqual(await events(again.scanId), []);
 });
 
 const benchmarkFiles = Number(process.env.LIBRARY_BENCH_FILES ?? 100_000);

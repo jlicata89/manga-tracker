@@ -62,6 +62,14 @@ async function collect(
     events.push(event);
   return events;
 }
+/**
+ * How an entry of a directory that was renamed inside the root, with a link to outside left in its place, is refused:
+ * a by-path walk resolves it through the link; a handle walk still holds the renamed directory.
+ */
+const refused = async (relativePath: string): Promise<WalkEvent> =>
+  (await canListByHandle())
+    ? { kind: "skipped", relativePath, reason: "vanished", code: "MOVED" }
+    : { kind: "outside", relativePath };
 const files = (events: WalkEvent[]) =>
   events.flatMap((e) => (e.kind === "file" ? [e.relativePath] : []));
 
@@ -443,7 +451,7 @@ test("a parent replaced by a link after it was listed cannot bring outside files
     for await (const event of walk) rest.push(event);
     assert.deepEqual(
       rest.filter((e) => e.kind !== "symlink"),
-      [{ kind: "outside", relativePath: "b/y.cbz" }],
+      [await refused("b/y.cbz")],
       JSON.stringify(rest),
     );
   } finally {
@@ -482,7 +490,7 @@ test("a subdirectory reached through a replaced ancestor is reported once and no
     for await (const event of walk) rest.push(event);
     assert.deepEqual(
       rest.filter((e) => e.kind !== "symlink"),
-      [{ kind: "outside", relativePath: "a/deeper" }],
+      [await refused("a/deeper")],
       JSON.stringify(rest),
     );
   } finally {

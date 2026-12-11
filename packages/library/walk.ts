@@ -7,6 +7,7 @@ import {
   readlink,
   realpath,
   stat,
+  type FileHandle,
 } from "node:fs/promises";
 import { join } from "node:path";
 import {
@@ -19,14 +20,18 @@ import { isInside } from "./read.ts";
 
 // A read-only, depth-first walk of one library root. Directory listings are sorted, so CBZ files come out in a fixed
 // order (see compareSegments) and a scan can resume after its last checkpoint. Symbolic links (and Windows junctions)
-// are reported and never followed, so a walk cannot leave its root or loop. Every file before it is reported is checked
-// to resolve, by its real path, to the same object inside the root, so a parent replaced by a link after it was listed
-// cannot bring outside files into the index. A directory is opened once (O_NOFOLLOW), checked to be the directory
-// lstat saw at a real path inside the root, and listed through that open handle (/proc/self/fd), so swapping an
-// ancestor between the check and the listing cannot redirect the listing. Where /proc is unavailable the walk refuses
-// to run (ListingUnsupportedError) unless the caller opts into a by-path listing that narrows but does not close that
-// race; only the Windows unit tests do. Given the root the caller verified, the walk refuses a root that is no longer
-// that directory before listing anything. Only directory listings and lstat results are held in memory.
+// are reported and never followed, so a walk cannot leave its root or loop.
+//
+// The walk is anchored to the verified root's open handle, not to the root's path. Each directory is opened once from
+// its parent's open handle (/proc/self/fd/N/name with O_NOFOLLOW, which is what openat does), checked to be the
+// directory lstat saw, listed through its own handle, and kept open while its entries are visited. A path is therefore
+// never resolved again from the top, so replacing or remounting the root, or swapping an ancestor for a link, cannot
+// bring another directory's files into the walk. A directory must also still be at its expected path when it is listed
+// and when each of its files is reported; if the root itself has moved, the walk stops (RootUnavailableError).
+//
+// Where /proc is unavailable the walk refuses to run (ListingUnsupportedError) unless the caller opts into a by-path
+// walk that narrows but does not close those races; only the Windows unit tests do. Only directory listings, lstat
+// results and one open handle per level are held.
 
 export type WalkEvent =
   | {
@@ -73,6 +78,32 @@ export interface VerifiedRoot {
   real: string;
   dev: bigint;
   ino: bigint;
+  /** The verified directory, open. The walk reads through it and leaves it open; without it the walk opens its own. */
+  handle?: FileHandle;
+}
+
+/** The kernel resolves this link straight to the open object, never by name. */
+export const fdPath = (handle: FileHandle) => `/proc/self/fd/${handle.fd}`;
+
+const DIRECTORY_FLAGS =
+  constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW;
+
+/**
+ * Opens a root and takes its identity from the open handle, so everything read through that handle belongs to the
+ * directory verified here. The caller closes the handle. Needs a host where canListByHandle() holds.
+ */
+export async function openRoot(
+  path: string,
+): Promise<VerifiedRoot & { handle: FileHandle }> {
+  const real = await realpath(path);
+  const handle = await open(real, DIRECTORY_FLAGS);
+  try {
+    const s = await handle.stat({ bigint: true });
+    return { real, dev: s.dev, ino: s.ino, handle };
+  } catch (error) {
+    await handle.close();
+    throw error;
+  }
 }
 
 /** An I/O error that is not a simple permission or vanished-entry case (EIO, ESTALE, ENOTCONN...). The walk stops. */
@@ -99,6 +130,10 @@ interface Frame {
   segments: string[];
   entries: Entry[];
   index: number;
+  /** Where this directory's entries are reached: its open handle, or its path in a by-path walk. */
+  base: string;
+  /** The directory, held open while its entries are visited (absent in a by-path walk). */
+  handle?: FileHandle;
 }
 
 // ignoreBOM keeps a leading U+FEFF in a name; the default would strip it and name a different file.
@@ -149,8 +184,8 @@ export interface WalkOptions {
   /** The root as the caller verified it; a root that is no longer this directory is refused before any listing. */
   expectedRoot?: VerifiedRoot;
   /**
-   * Lists by path, with checks before and after, where a verified handle listing is unavailable. That leaves a race
-   * an ancestor swap can win, so only tests on hosts without /proc set it; scans never do.
+   * Walks by path, with checks before and after, where a verified handle listing is unavailable. That leaves races
+   * an ancestor or root swap can win, so only tests on hosts without /proc set it; scans never do.
    */
   allowPathListing?: boolean;
   /** Test seam: runs after a directory is verified and before it is listed. */
@@ -173,15 +208,22 @@ export async function canListByHandle(): Promise<boolean> {
 }
 
 type Listing =
-  | { kind: "listed"; entries: Entry[]; undecodable: number }
+  | {
+      kind: "listed";
+      entries: Entry[];
+      undecodable: number;
+      handle?: FileHandle;
+    }
   | { kind: "symlink" }
   | { kind: "outside" }
+  | { kind: "moved" }
   | { kind: "replaced" };
 
 export async function* walkLibrary(
   root: string,
   options: WalkOptions = {},
 ): AsyncGenerator<WalkEvent> {
+  const { expectedRoot } = options;
   let rootStat;
   try {
     rootStat = await stat(root);
@@ -202,7 +244,7 @@ export async function* walkLibrary(
       `the root cannot be resolved (${codeOf(error)})`,
     );
   }
-  if (options.expectedRoot && rootReal !== options.expectedRoot.real)
+  if (expectedRoot && rootReal !== expectedRoot.real)
     throw new RootUnavailableError(
       "REPLACED",
       "the root no longer resolves to the directory the scan verified",
@@ -210,7 +252,11 @@ export async function* walkLibrary(
   const byHandle = await canListByHandle();
   if (!byHandle && !options.allowPathListing)
     throw new ListingUnsupportedError();
-  /** Whether `path` resolves to the object `seen` (same device and inode) at a real path inside the root. */
+
+  let rootHandle: FileHandle | undefined;
+  const stack: Frame[] = [];
+
+  /** By-path walk only: whether `path` resolves to the object `seen` at a real path inside the root. */
   const contained = async (path: string, seen: BigIntStats) => {
     const real = await realpath(path);
     const target = await stat(real, { bigint: true });
@@ -221,12 +267,31 @@ export async function* walkLibrary(
     );
   };
 
-  /** Lists the directory `seen` (from lstat) at `path`, only if it is that directory and lies inside the root. */
+  /**
+   * Where an open directory of this walk is now: "here" at its expected path, "moved" elsewhere inside the root, or
+   * "outside" it. If it is the root that moved, nothing more can be said about any path and the walk stops.
+   */
+  const locate = async (
+    handle: FileHandle,
+    segments: readonly string[],
+  ): Promise<"here" | "moved" | "outside"> => {
+    const path = await readlink(fdPath(handle));
+    if (path === join(rootReal, ...segments)) return "here";
+    if (!rootHandle || (await readlink(fdPath(rootHandle))) !== rootReal)
+      throw new RootUnavailableError(
+        "REPLACED",
+        "the root was moved or replaced while it was being walked",
+      );
+    return isInside(path, rootReal) ? "moved" : "outside";
+  };
+
+  /** Lists the directory `seen` (from lstat) at `path`, only if it is that directory at its expected place. */
   const listVerified = async (
     path: string,
-    relativePath: string,
+    segments: readonly string[],
     seen: BigIntStats,
   ): Promise<Listing> => {
+    const relativePath = segments.join("/");
     if (!byHandle) {
       if (!(await contained(path, seen))) return { kind: "outside" };
       await options.beforeList?.(relativePath);
@@ -235,16 +300,14 @@ export async function* walkLibrary(
       if (!(await contained(path, seen))) return { kind: "outside" };
       return { kind: "listed", ...listing };
     }
-    let handle;
+    let handle: FileHandle;
     try {
-      handle = await open(
-        path,
-        constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW,
-      );
+      handle = await open(path, DIRECTORY_FLAGS);
     } catch (error) {
       if (LINK.has(codeOf(error))) return { kind: "symlink" };
       throw error;
     }
+    let keep = false;
     try {
       const opened = await handle.stat({ bigint: true });
       if (
@@ -253,193 +316,220 @@ export async function* walkLibrary(
         opened.ino !== seen.ino
       )
         return { kind: "replaced" };
-      // The kernel resolves this link straight to the open directory, never by name, so the listing below reads
-      // the directory verified here whatever happens to its ancestors meanwhile.
-      const fdPath = `/proc/self/fd/${handle.fd}`;
-      if (!isInside(await readlink(fdPath), rootReal))
-        return { kind: "outside" };
+      const before = await locate(handle, segments);
+      if (before !== "here") return { kind: before };
       await options.beforeList?.(relativePath);
-      const listing = await list(fdPath);
+      const listing = await list(fdPath(handle));
       await options.afterList?.(relativePath);
-      // Moved out of the root while it was listed: its contents are no longer part of the library.
-      if (!isInside(await readlink(fdPath), rootReal))
-        return { kind: "outside" };
-      return { kind: "listed", ...listing };
+      // Moved while it was listed: its contents are no longer at the paths they would be reported under.
+      const after = await locate(handle, segments);
+      if (after !== "here") return { kind: after };
+      keep = true;
+      return { kind: "listed", ...listing, handle };
     } finally {
-      await handle.close();
+      if (!keep) await handle.close();
     }
   };
 
-  const stack: Frame[] = [];
   try {
-    const rootSeen = await lstat(rootReal, { bigint: true });
-    // The listing below is tied to this identity, so checking it here ties the walk to the root the caller verified.
-    if (
-      options.expectedRoot &&
-      (rootSeen.dev !== options.expectedRoot.dev ||
-        rootSeen.ino !== options.expectedRoot.ino)
-    )
-      throw new RootUnavailableError(
-        "REPLACED",
-        "the root was replaced after the scan verified it",
-      );
-    const listing = await listVerified(rootReal, "", rootSeen);
-    if (listing.kind !== "listed")
-      throw new RootUnavailableError(
-        "REPLACED",
-        "the root was replaced while it was being listed",
-      );
-    for (let i = 0; i < listing.undecodable; i++)
-      yield { kind: "undecodable", parent: "" };
-    stack.push({ segments: [], entries: listing.entries, index: 0 });
-  } catch (error) {
-    if (error instanceof RootUnavailableError) throw error;
-    throw new RootUnavailableError(
-      codeOf(error),
-      `the root cannot be listed (${codeOf(error)})`,
-    );
-  }
-
-  while (stack.length > 0) {
-    const frame = stack[stack.length - 1];
-    if (frame.index >= frame.entries.length) {
-      stack.pop();
-      continue;
-    }
-    const entry = frame.entries[frame.index++];
-    const segments = [...frame.segments, entry.name];
-    const relativePath = segments.join("/");
-    const absolutePath = join(rootReal, ...segments);
-    let type = entry.type;
-    if (type === "unknown") {
-      // Some filesystems do not report entry types in directory listings.
-      try {
-        const s = await lstat(absolutePath);
-        type = s.isSymbolicLink()
-          ? "symlink"
-          : s.isDirectory()
-            ? "directory"
-            : s.isFile()
-              ? "file"
-              : "other";
-      } catch (error) {
-        const code = codeOf(error);
-        if (PERMISSION.has(code) || VANISHED.has(code)) {
-          yield {
-            kind: "skipped",
-            relativePath,
-            reason: PERMISSION.has(code) ? "permission" : "vanished",
-            code,
-          };
-          continue;
-        }
-        throw new WalkInterruptedError(
-          code,
-          `cannot read '${relativePath}' (${code})`,
-        );
+    try {
+      let rootPath = rootReal;
+      if (byHandle) {
+        rootHandle = expectedRoot?.handle ?? (await openRoot(rootReal)).handle;
+        rootPath = fdPath(rootHandle);
       }
+      // Both the directory at the root's path now and, through its handle, the one the walk will read must be the
+      // root the caller verified.
+      const current = await lstat(rootReal, { bigint: true });
+      const opened = rootHandle
+        ? await rootHandle.stat({ bigint: true })
+        : current;
+      const expected = expectedRoot ?? opened;
+      for (const s of [current, opened])
+        if (s.dev !== expected.dev || s.ino !== expected.ino)
+          throw new RootUnavailableError(
+            "REPLACED",
+            "the root was replaced after the scan verified it",
+          );
+      // "." because the handle's /proc entry is itself a link, which O_NOFOLLOW would refuse.
+      const listing = await listVerified(
+        byHandle ? rootPath + "/." : rootPath,
+        [],
+        opened,
+      );
+      if (listing.kind !== "listed")
+        throw new RootUnavailableError(
+          "REPLACED",
+          "the root was replaced while it was being listed",
+        );
+      stack.push({
+        segments: [],
+        entries: listing.entries,
+        index: 0,
+        base: listing.handle ? fdPath(listing.handle) : rootReal,
+        handle: listing.handle,
+      });
+      for (let i = 0; i < listing.undecodable; i++)
+        yield { kind: "undecodable", parent: "" };
+    } catch (error) {
+      if (error instanceof RootUnavailableError) throw error;
+      throw new RootUnavailableError(
+        codeOf(error),
+        `the root cannot be listed (${codeOf(error)})`,
+      );
     }
 
-    if (type === "symlink") {
-      yield { kind: "symlink", relativePath };
-      continue;
-    }
-    if (type === "directory") {
-      if (isExcludedDirectory(entry.name, options.excludedNames)) continue;
-      if (directoryBeforeCheckpoint(segments, options.after)) continue;
-      // The listing's entry type may be stale: the directory could have been replaced by a link since. Check it
-      // with lstat before listing and again after, and refuse it unless it is the same real directory both times.
-      try {
-        const before = await lstat(absolutePath, { bigint: true });
-        if (before.isSymbolicLink()) {
-          yield { kind: "symlink", relativePath };
+    while (stack.length > 0) {
+      const frame = stack[stack.length - 1];
+      if (frame.index >= frame.entries.length) {
+        stack.pop();
+        await frame.handle?.close();
+        continue;
+      }
+      const entry = frame.entries[frame.index++];
+      const segments = [...frame.segments, entry.name];
+      const relativePath = segments.join("/");
+      /** The entry, reached from its parent's open handle. */
+      const entryPath = join(frame.base, entry.name);
+      let type = entry.type;
+      if (type === "unknown") {
+        // Some filesystems do not report entry types in directory listings.
+        try {
+          const s = await lstat(entryPath);
+          type = s.isSymbolicLink()
+            ? "symlink"
+            : s.isDirectory()
+              ? "directory"
+              : s.isFile()
+                ? "file"
+                : "other";
+        } catch (error) {
+          yield skippedOrStop(error, relativePath, "read");
           continue;
         }
-        if (!before.isDirectory()) continue;
-        const listing = await listVerified(absolutePath, relativePath, before);
-        if (listing.kind === "symlink") {
-          yield { kind: "symlink", relativePath };
+      }
+
+      if (type === "symlink") {
+        yield { kind: "symlink", relativePath };
+        continue;
+      }
+      if (type === "directory") {
+        if (isExcludedDirectory(entry.name, options.excludedNames)) continue;
+        if (directoryBeforeCheckpoint(segments, options.after)) continue;
+        // The listing's entry type may be stale: the directory could have been replaced by a link since. Check it
+        // with lstat before listing and again after, and refuse it unless it is the same real directory both times.
+        let listing: Listing;
+        try {
+          const before = await lstat(entryPath, { bigint: true });
+          if (before.isSymbolicLink()) listing = { kind: "symlink" };
+          else if (!before.isDirectory()) continue;
+          else listing = await listVerified(entryPath, segments, before);
+          if (listing.kind === "listed") {
+            let same = false;
+            try {
+              const after = await lstat(entryPath, { bigint: true });
+              same =
+                after.isDirectory() &&
+                after.dev === before.dev &&
+                after.ino === before.ino;
+            } finally {
+              if (!same) await listing.handle?.close();
+            }
+            if (!same) listing = { kind: "replaced" };
+          }
+        } catch (error) {
+          yield skippedOrStop(error, relativePath, "list");
           continue;
         }
-        if (listing.kind === "outside") {
-          yield { kind: "outside", relativePath };
-          continue;
-        }
-        const after = await lstat(absolutePath, { bigint: true });
-        if (
-          listing.kind === "replaced" ||
-          !after.isDirectory() ||
-          after.dev !== before.dev ||
-          after.ino !== before.ino
-        ) {
+        if (listing.kind === "listed") {
+          stack.push({
+            segments,
+            entries: listing.entries,
+            index: 0,
+            base: listing.handle ? fdPath(listing.handle) : entryPath,
+            handle: listing.handle,
+          });
+          for (let i = 0; i < listing.undecodable; i++)
+            yield { kind: "undecodable", parent: relativePath };
+        } else if (listing.kind === "symlink" || listing.kind === "outside")
+          yield { kind: listing.kind, relativePath };
+        else
           yield {
             kind: "skipped",
             relativePath,
             reason: "vanished",
-            code: "REPLACED",
+            code: listing.kind === "moved" ? "MOVED" : "REPLACED",
           };
-          continue;
-        }
-        for (let i = 0; i < listing.undecodable; i++)
-          yield { kind: "undecodable", parent: relativePath };
-        stack.push({ segments, entries: listing.entries, index: 0 });
-      } catch (error) {
-        const code = codeOf(error);
-        if (PERMISSION.has(code) || VANISHED.has(code)) {
-          yield {
-            kind: "skipped",
-            relativePath,
-            reason: PERMISSION.has(code) ? "permission" : "vanished",
-            code,
-          };
-          continue;
-        }
-        throw new WalkInterruptedError(
-          code,
-          `cannot list '${relativePath}' (${code})`,
-        );
+        continue;
       }
-      continue;
-    }
-    if (type !== "file" || !isCbzName(entry.name)) continue;
-    if (options.after && compareSegments(segments, options.after) <= 0)
-      continue;
-    let fileStat: BigIntStats;
-    let inside: boolean;
-    try {
-      fileStat = await lstat(absolutePath, { bigint: true });
-      inside = fileStat.isFile() && (await contained(absolutePath, fileStat));
-    } catch (error) {
-      const code = codeOf(error);
-      if (PERMISSION.has(code) || VANISHED.has(code)) {
+      if (type !== "file" || !isCbzName(entry.name)) continue;
+      if (options.after && compareSegments(segments, options.after) <= 0)
+        continue;
+      let fileStat: BigIntStats;
+      let place: "here" | "moved" | "outside" = "here";
+      try {
+        fileStat = await lstat(entryPath, { bigint: true });
+        if (fileStat.isFile())
+          // An entry of a directory that is still in its place is inside the root; no need to resolve its path.
+          place = frame.handle
+            ? await locate(frame.handle, frame.segments)
+            : (await contained(entryPath, fileStat))
+              ? "here"
+              : "outside";
+      } catch (error) {
+        yield skippedOrStop(error, relativePath, "stat");
+        continue;
+      }
+      if (fileStat.isSymbolicLink()) {
+        yield { kind: "symlink", relativePath };
+        continue;
+      }
+      if (!fileStat.isFile()) continue;
+      if (place === "outside") {
+        yield { kind: "outside", relativePath };
+        continue;
+      }
+      if (place === "moved") {
         yield {
           kind: "skipped",
           relativePath,
-          reason: PERMISSION.has(code) ? "permission" : "vanished",
-          code,
+          reason: "vanished",
+          code: "MOVED",
         };
         continue;
       }
-      throw new WalkInterruptedError(
-        code,
-        `cannot stat '${relativePath}' (${code})`,
-      );
+      yield {
+        kind: "file",
+        segments,
+        relativePath,
+        absolutePath: join(rootReal, ...segments),
+        stat: fileStat,
+      };
     }
-    if (fileStat.isSymbolicLink()) {
-      yield { kind: "symlink", relativePath };
-      continue;
-    }
-    if (!fileStat.isFile()) continue;
-    if (!inside) {
-      yield { kind: "outside", relativePath };
-      continue;
-    }
-    yield {
-      kind: "file",
-      segments,
-      relativePath,
-      absolutePath,
-      stat: fileStat,
-    };
+  } finally {
+    for (const frame of stack) await frame.handle?.close();
+    if (rootHandle && rootHandle !== expectedRoot?.handle)
+      await rootHandle.close();
   }
+}
+
+/** The event for an entry that could not be read; an error that may mean a failing share stops the walk instead. */
+function skippedOrStop(
+  error: unknown,
+  relativePath: string,
+  action: "read" | "list" | "stat",
+): WalkEvent {
+  if (error instanceof RootUnavailableError) throw error;
+  const code = codeOf(error);
+  if (PERMISSION.has(code) || VANISHED.has(code))
+    return {
+      kind: "skipped",
+      relativePath,
+      reason: PERMISSION.has(code) ? "permission" : "vanished",
+      code,
+    };
+  throw new WalkInterruptedError(
+    code,
+    `cannot ${action} '${relativePath}' (${code})`,
+  );
 }

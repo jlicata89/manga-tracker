@@ -5,7 +5,8 @@
 //   npm run library -- scan <label> [--mode incremental|full|dry-run] [--allow-mass-missing] [--hash-mib-per-second N]
 //   npm run library -- scans <label>
 //   npm run library -- duplicates
-// Scans only read files. Output is JSON.
+// Scans only read files. Output is JSON. A scan that ends "failed" prints its result and exits 1; an unavailable root
+// (an offline share) is an expected result and exits 0.
 import { pool } from "../db/index.ts";
 import { RootConfigurationError } from "./paths.ts";
 import { addRoot, findRoot, listRoots, setRootEnabled } from "./roots.ts";
@@ -87,14 +88,14 @@ async function main(argv: string[]) {
       if (!["incremental", "full", "dry-run"].includes(mode))
         throw new UsageError("--mode is incremental, full or dry-run");
       const mib = one("hash-mib-per-second");
-      return print(
-        await scanRoot(root.id, {
-          mode,
-          allowMassMissing: values.has("allow-mass-missing"),
-          hashBytesPerSecond:
-            mib === undefined ? undefined : Number(mib) * 1024 * 1024,
-        }),
-      );
+      const result = await scanRoot(root.id, {
+        mode,
+        allowMassMissing: values.has("allow-mass-missing"),
+        hashBytesPerSecond:
+          mib === undefined ? undefined : Number(mib) * 1024 * 1024,
+      });
+      if (result.status === "failed") process.exitCode = 1;
+      return print(result);
     }
     case "scans": {
       const root = await rootOrFail(positional[0]);

@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { realpath, stat } from "node:fs/promises";
+import { stat } from "node:fs/promises";
 import type pg from "pg";
 import { inspectHandle, type CbzInspection } from "../comicinfo/index.ts";
 import { pool, transaction } from "../db/index.ts";
@@ -11,8 +11,9 @@ import {
   RootUnavailableError,
   WalkInterruptedError,
   canListByHandle,
+  fdPath,
+  openRoot,
   walkLibrary,
-  type VerifiedRoot,
   type WalkEvent,
 } from "./walk.ts";
 
@@ -158,6 +159,7 @@ interface ExistingRow {
 }
 
 type FileEvent = Extract<WalkEvent, { kind: "file" }>;
+type OpenRoot = Awaited<ReturnType<typeof openRoot>>;
 
 interface Inspected {
   sha256: string | null;
@@ -195,17 +197,22 @@ function comicInfoSummary(inspection: CbzInspection) {
 }
 
 /**
- * Hashes and inspects one file through a single handle opened without following links and checked to be the file the
- * walk saw, inside the root. Permission problems become a retryable "unreadable" row; any other I/O error stops the
- * scan (WalkInterruptedError), because a failing share must not lead to files being marked missing.
+ * Hashes and inspects one file through a single handle, opened from the verified root's open handle without following a
+ * final link and checked to be the file the walk saw, inside the root. Permission problems become a retryable
+ * "unreadable" row; any other I/O error stops the scan (WalkInterruptedError), because a failing share must not lead to
+ * files being marked missing.
  */
 async function inspectFile(
   file: FileEvent,
-  rootReal: string,
+  root: OpenRoot,
   options: ScanOptions,
   guard: () => void,
 ): Promise<Inspected | "vanished" | "replaced"> {
-  const opened = await openContained(file.absolutePath, rootReal, file.stat);
+  const opened = await openContained(
+    `${fdPath(root.handle)}/${file.relativePath}`,
+    root.real,
+    file.stat,
+  );
   if ("failure" in opened) {
     if (opened.failure === "vanished") return "vanished";
     if (opened.failure === "replaced") return "replaced";
@@ -278,10 +285,6 @@ export async function scanRoot(
   rootId: string,
   options: ScanOptions = {},
 ): Promise<ScanResult> {
-  const mode = options.mode ?? "incremental";
-  const batchSize = options.batchSize ?? 250;
-  const concurrency = options.concurrency ?? 2;
-  const maxSkipped = options.maxSkipped ?? 1000;
   const root: RootRow | undefined = (
     await pool.query(
       `SELECT id, label, path, enabled, extract(epoch FROM missing_grace)::float8 AS grace_seconds, excluded_names
@@ -296,18 +299,34 @@ export async function scanRoot(
   // Without a verified handle listing the walk cannot guarantee containment; refuse before any job is recorded.
   if (!(await canListByHandle())) throw new ListingUnsupportedError();
 
-  // The root is verified once, here: its real path, then the device and inode at that path. The walk is given this
-  // exact identity and refuses anything else before listing, so a root replaced after this point is never indexed.
-  const verified: VerifiedRoot | undefined = await realpath(root.path)
-    .then(async (real) => {
-      const s = await stat(real, { bigint: true });
-      return s.isDirectory() ? { real, dev: s.dev, ino: s.ino } : undefined;
-    })
-    .catch(() => undefined);
+  // The root is verified once, here: its real path is opened and its device and inode are read from that open handle.
+  // The walk and every file read go through the handle, so a root replaced or remounted after this point, however late
+  // in the scan, is never listed, read or indexed.
+  const verified = await openRoot(root.path).catch(() => undefined);
   if (!verified)
-    return recordUnavailable(root, mode, "the root cannot be read");
+    return recordUnavailable(
+      root,
+      options.mode ?? "incremental",
+      "the root cannot be read",
+    );
+  try {
+    return await scanVerifiedRoot(root, verified, options);
+  } finally {
+    await verified.handle.close();
+  }
+}
+
+async function scanVerifiedRoot(
+  root: RootRow,
+  verified: OpenRoot,
+  options: ScanOptions,
+): Promise<ScanResult> {
+  const rootId = root.id;
+  const mode = options.mode ?? "incremental";
+  const batchSize = options.batchSize ?? 250;
+  const concurrency = options.concurrency ?? 2;
+  const maxSkipped = options.maxSkipped ?? 1000;
   const identity = `${verified.dev}:${verified.ino}`;
-  const rootReal = verified.real;
 
   // Take over a stale running scan atomically: only the caller whose UPDATE matches gets the new lease.
   const lease = randomUUID();
@@ -509,7 +528,7 @@ export async function scanRoot(
           inspectorVersion: INSPECTOR_VERSION,
         } satisfies Inspected;
       }
-      const inspected = await inspectFile(file, rootReal, options, guard);
+      const inspected = await inspectFile(file, verified, options, guard);
       if (typeof inspected !== "string" && inspected.sha256) counters.hashed++;
       return inspected;
     });
@@ -771,7 +790,8 @@ export async function scanRoot(
           `UPDATE library_files g SET relative_path = m.to_path, size_bytes = m.size_bytes, mtime_ns = m.mtime_ns,
              file_id = m.file_id, archive_status = m.archive_status, page_count = m.page_count, problems = m.problems,
              comicinfo = m.comicinfo, path_evidence = m.path_evidence, inspector_version = m.inspector_version,
-             last_seen_scan_id = $1, last_seen_at = now(), unseen_since = NULL, missing_since = NULL
+             last_seen_scan_id = $1, last_seen_at = now(), unseen_since = NULL, missing_since = NULL,
+             reconciled = true -- it may come from an unfinished first scan; the move settles it
            FROM scan_moves m WHERE g.id = m.gone_id`,
           [id],
         );
