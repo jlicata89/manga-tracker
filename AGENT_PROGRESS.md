@@ -437,3 +437,333 @@ Validation (5 December, Windows PowerShell 5.1, Node 26):
 Integration and browser stages were not rerun, because nothing in the application calls the package.
 
 Review: the corrections need the owner's re-review on the new head.
+
+## Phase 3 / MANGA-004 • Read-only library scanner, 5 December 2026
+
+PR #15 (MANGA-003) was merged by the owner as `3271f2f` after the owner's independent re-review. Under the Phase 3 authorization of 3 December, MANGA-004 (issue #5) is implemented on `feature/manga-004-scanner`. Design note: `docs/library-scanner.md`.
+
+Changes:
+- `packages/db/migrations/015_library.sql` (additive, new tables only): `library_roots`, `scan_jobs` (one running per root), `library_files` (unique `(root_id, relative_path)`, SHA-256, `mtime_ns`, device and inode, archive status, ComicInfo summary, path evidence, `unseen_since`, `missing_since`) and the append-only `library_file_events`. `manual_tracking` is untouched.
+- New workspace package `packages/library` (`@manga/library`):
+  - `paths.ts`, `walk.ts`, `evidence.ts` and `fingerprint.ts`: pure modules;
+  - `scan.ts`: the scanner, on PostgreSQL;
+  - `roots.ts`: rejects overlapping roots, including through links;
+  - `cli.ts`: `npm run library`.
+- `apps/worker`: a separate `library` queue, concurrency 1. A `scan-all` schedule exists only when `LIBRARY_SCAN_INTERVAL_MS` is set (Compose passes it to the worker, empty by default).
+- `Dockerfile` copies the `comicinfo` and `library` workspace manifests before `npm ci`. `package.json` adds the `library` script; `package-lock.json` adds the workspace link.
+- Docs: `docs/library-scanner.md` (new), `docs/KNOWN_LIMITATIONS.md`, `ARCHITECTURE.md`, `IMPLEMENTATION_PLAN.md` (row 003 merged, row 004 implemented), `.env.example`.
+
+Scope kept out, per the issue: matching, ownership, importing, file moves, metadata writes, API endpoints and web pages (MANGA-008, 009, 010). No library is mounted in Compose or tests.
+
+Coverage of the issue #5 acceptance criteria:
+
+| Criterion | Tests |
+|---|---|
+| An incremental rescan skips unchanged files; additions, renames and changes reconcile | `library-scan.integration`: no file read on rescan (`hashed` 0, `inspected_at` unchanged); a change by `mtime`; an addition; a rename across directories that keeps the row id with a `moved` event; full mode re-reads everything |
+| An offline root never marks files deleted; restoring and rescanning recovers | A missing root path and an empty mount point both give `root-unavailable` with no row changed; the restored root rescans unchanged. Also: the grace period, a restore after missing, the mass-disappearance hold, and unreadable directories never unseen |
+| Corrupt archives, duplicate SHA-256, non-ASCII paths and existing ComicInfo | First-scan test: a corrupt archive is `corrupt`, byte duplicates are counted and both kept, a Japanese path is preserved, and ComicInfo fields and unknown elements are summarized |
+| 100,000-record benchmark without unbounded memory growth | The benchmark test (results below) |
+| Migrations apply twice cleanly on an isolated database | Applied twice at suite start and once more in the test, in a fresh schema of the isolated stack |
+| Read-only, bounded concurrency, checkpoint, no links outside roots, permission errors | `library-walk.test` (walk order and resume after every checkpoint, links and junctions not followed, exclusions, unreadable directories), plus the integration resume-after-crash test (each file hashed once) |
+
+Validation (5 December, Windows PowerShell 5.1, Node 26 on the host, Docker Desktop):
+
+| Command | Result |
+|---|---|
+| `scripts/validate.ps1 -Stage All` | Passed (exit 0) |
+| – Static (`npm ci`, `npm run check`, `npm run build`) | Passed |
+| – Unit (`npm test`) | 84 passed, 1 skipped (the unreadable-directory test cannot withdraw permissions on Windows; the integration suite covers it in the Linux container) |
+| – Guard self-test | 40 of 40 cases as expected |
+| – Integration suites (5 files, in the API container) | 44/44 passed (34 existing + 10 new), 367 s |
+| – Synthetic seed and Playwright | 9 passed |
+| – Restart persistence | Passed |
+| – Teardown of `mtval-20261205034251-2b7386` | Completed; the live `manga-tracker` containers were untouched (up 5 days) |
+
+The worker's `LIBRARY_SCAN_INTERVAL_MS` line in `docker-compose.yml` was added after this run had rendered the Compose file, so the Integration stage did not cover it. It passes an empty value by default, so no scan is scheduled; the worker code that reads it was covered.
+
+Benchmark (`tests/library-scan.integration.ts`, isolated stack: API container `node:24-bookworm-slim`, Node v24.23.0, linux x64, Docker Desktop on Windows 10, PostgreSQL 17):
+
+| Measure | Result |
+|---|---|
+| Files | 100,000 synthetic CBZ (1,000 directories of 100, two stored entries each) |
+| Generation | 40.8 s |
+| First scan (hash and inspect everything) | 280.9 s, about 356 files/s, concurrency 2, batches of 250 |
+| Incremental rescan (nothing changed) | 36.3 s |
+| Heap after GC at each tenth | 13 MiB at every tenth (growth 0 MiB; the test fails at 64 MiB) |
+| Peak RSS | 295 MiB |
+
+There is no speed target; these figures describe this machine only. The benchmark takes about 6 of the 10 minutes the Integration stage allows its suites. Owner decision (5 December 2026): the full 100,000-file benchmark stays in every Integration validation, so a change that raises the scanner's memory use is caught during testing. It is test-only and never runs in the deployed application.
+
+Fixed memory ceiling (owner request, 5 December): the benchmark also fails if the heap after garbage collection reaches 32 MiB at any tenth (`HEAP_CEILING_MIB`), so a change that raises memory use evenly fails testing too. The growth check stays.
+
+Revalidation with the ceiling: `scripts/validate.ps1 -Stage All` passed (exit 0).
+
+| Step | Result |
+|---|---|
+| Static | Passed |
+| Unit | 84 passed, 1 skipped |
+| Guard self-test | 40 of 40 cases as expected |
+| Integration suites | 44/44 passed, 328 s |
+| Playwright | 9 passed |
+| Restart check and teardown of `mtval-20261205040446-c6f591` | Passed; the live `manga-tracker` containers were untouched |
+
+This run also covered the `LIBRARY_SCAN_INTERVAL_MS` Compose line.
+
+| Benchmark measure | Result |
+|---|---|
+| Generation | 40.8 s |
+| First scan | 256.8 s, about 389 files/s |
+| Incremental rescan | 21.7 s |
+| Heap after GC at each tenth | 13 MiB throughout (ceiling 32 MiB) |
+| Peak RSS | 297 MiB |
+
+Migration impact: additive. Rollback is reverting the code and, after a backup, dropping the four new tables (`docs/library-scanner.md`). No library file is ever written.
+
+Review: not yet independently reviewed. The implementer (Claude Code) is not an independent reviewer.
+
+Outstanding:
+- Independent review of the PR head by another provider or the owner.
+- Owner merge.
+- Then MANGA-008 (issue #6, matching).
+
+## PR #16 Copilot review corrections (MANGA-004), 5 December 2026
+
+Copilot reviewed `b4eab29` and left 13 findings (6 P1, 7 P2). Each was confirmed against the code before it was fixed; none was dismissed.
+
+| Finding | Resolution |
+|---|---|
+| P1: hashing and inspection reopened a path the walk had checked, so a swapped link could be read, and two opens could mix files | New `read.ts`: each file is opened once with `O_NOFOLLOW` where available. It is read only if the open file has the walked device and inode and its real path is inside the root (`/proc/self/fd` on Linux, a checked `realpath` elsewhere). SHA-256 and `inspectHandle` read that one handle, and stability is checked on the handle afterwards |
+| P1: `EIO`, `ESTALE` and `ENOTCONN` became "unreadable" and reconciliation went on; the inspector called them corrupt | Only permission errors give a retryable unreadable row. Every other read error stops the scan (`failed`, or `root-unavailable`) with nothing marked missing. `packages/comicinfo/inspect.ts` throws operating-system errors instead of reporting `corrupt-data` |
+| P1: stale-scan takeover was not atomic | The takeover is one `UPDATE … WHERE heartbeat stale … RETURNING` that sets a new `lease`. Batch writes, failure writes and completion are fenced on the lease (`ScanLeaseLostError`) |
+| P1: the heartbeat was renewed only per batch | A background heartbeat renews the lease every 30 s (`heartbeatMs`), also during slow reads. Losing the lease stops work at the next check, including between hash chunks |
+| P1: an empty mount point on resume could mark the rest missing | The checkpoint records the root's device and inode. A resume on a different root fails the old scan and starts over, so the empty-root guard applies. Completion also requires the same identity |
+| P1: a directory could be replaced by a link after its parent was listed | The walk checks each directory with `lstat` before listing (a link is reported, not followed) and again after; a changed directory is skipped. Files are also protected by the open-time containment check |
+| P2: concurrent root registration could create overlapping roots | Overlap check and insert in one transaction under an advisory lock |
+| P2: new files diluted the mass-disappearance guard | The baseline is files present before this scan (`first_seen_scan_id` is not this scan) |
+| P2: dry-run `wouldBeUnseen` disagreed with a real scan | Counted from the same population: present rows outside skipped paths, less present rows seen |
+| P2: a move indexed by a scan that never completed was stranded | Move and "added" candidates include rows first seen by any scan of the root that did not complete, if seen now. Their events move to the surviving row |
+| P2: skipped-path overflow still allowed moves | Moves are also disabled on overflow (`maxSkipped`, default 1000) |
+| P2: completion was not atomic with the job's terminal state | The completed status, counters and checkpoint commit in the reconciliation transaction |
+| P2: a leading U+FEFF in a name was stripped | `TextDecoder` with `ignoreBOM: true` |
+
+Schema: `015_library.sql` gains `scan_jobs.lease`. The migration is unmerged and has never been applied outside disposable validation databases, so it was edited in place rather than followed by a new migration.
+
+Tests:
+- `tests/library-walk.test.ts`, 5 new, now 14:
+  - open-time identity and containment (a replaced file, a parent linked outside the root);
+  - read-error classification;
+  - a leading U+FEFF;
+  - a directory swapped for a link mid-walk;
+  - `sha256Handle`, its throttle and stop signal;
+  - `mapLimit` stopping after a failure.
+- `tests/cbz-archive.test.ts`: the inspector rethrows a disk read error (a handle that fails its last read).
+- `tests/library-scan.integration.ts`, 8 new, now 18:
+  - concurrent root registration;
+  - exactly one winner of a stale takeover, and lease fencing;
+  - heartbeat renewal during a slow batch;
+  - a remounted or empty root on resume;
+  - additions not diluting the guard;
+  - dry-run prediction with unreadable and missing files;
+  - a move after a superseded scan;
+  - skipped-path overflow.
+
+Mutation check (run once): the 7 unit-testable fixes were reverted one at a time:
+- BOM handling;
+- `lstat` before descending;
+- the open identity check;
+- the open containment check;
+- fatal error classification;
+- the inspector's rethrow;
+- `mapLimit` stopping.
+
+Each was caught. The `mapLimit` mutation first survived; its test was strengthened to two workers and now catches it. The database-side fixes are covered by the integration tests above, but were not mutation-tested, because each run needs the isolated stack. All files were restored and verified by hash.
+
+Validation (5 December, Windows PowerShell 5.1, Node 26 on the host):
+
+| Command | Result |
+|---|---|
+| `scripts/validate.ps1 -Stage All` | Passed (exit 0) |
+| – Unit | 89 passed, 1 skipped |
+| – Guard self-test | 40 of 40 cases as expected |
+| – Integration suites | 52/52 passed |
+| – Playwright | 9 passed |
+| – Restart check and teardown of `mtval-20261205195915-ee3ca6` | Passed; the live `manga-tracker` containers were untouched |
+| Benchmark (same run) | First scan 200.0 s (about 500 files/s), rescan 18.5 s, heap 13 MiB at every tenth, peak RSS 293 MiB |
+
+The `mapLimit` test was strengthened after that run, and Static and Unit were rerun for it.
+- The first rerun stopped because `npm ci` exceeded its 720 s limit while downloading packages (a slow registry, not a code failure). It had already removed `node_modules`, so Unit could not find `tsx`.
+- The retry passed: Static passed (`npm ci` took 12 minutes), and Unit passed with 89 tests and 1 skipped.
+
+Review: the corrections need independent re-review on the new head.
+
+## PR #16 owner re-review corrections (MANGA-004), 5 December 2026
+
+The owner independently re-reviewed `3c31d7e` and found two remaining issues. The owner confirmed the lease, atomic-completion, read-error and same-handle fixes. Both findings were confirmed against the code and fixed.
+
+| Finding | Resolution |
+|---|---|
+| P1: containment was verified only for content reads; unchanged files and reused hashes could be indexed from a listing reached through a replaced ancestor | The walk checks containment before anything reaches indexing. A directory (before it is listed) and a file (before it is reported) must have a real path inside the root that resolves to the device and inode just seen. Otherwise an `outside` event is reported: not indexed, counted as `replaced`, and its row protected for the scan |
+| P2: moves were applied before the mass-disappearance hold, and changed what the hold counted | The hold is decided first, from the rows absent before any reconciliation. A held scan applies no move, `added`, unseen or missing change. New rows carry `reconciled = false` (new column in the unmerged `015_library.sql`) until a completed, accepted scan reconciles them, so a held scan's move is found by the accepted rescan. Move and `added` candidates are the unreconciled rows seen now |
+
+The guard's baseline stays "present and first seen before this scan". Basing it on `reconciled` was tried and rejected: rows indexed by a crashed first scan would not count, so an empty mount point on resume could mark them missing.
+
+Tests:
+- `tests/library-walk.test.ts`, now 16, adds 2 tests: a parent swapped for a link after listing (a file reported `outside`), and a subdirectory reached through a swapped ancestor (reported once, not listed).
+- `tests/library-scan.integration.ts`, now 19, adds the regression the owner asked for: a held mass disappearance with a move candidate. The held scan records no events and keeps the old row at its path. The accepted rescan records the move once, keeping the id, and a further scan records nothing. The dilution test also checks that a held scan leaves its new rows unreconciled.
+
+Mutation check: removing the per-file check and, separately, the per-directory check each failed a test. The directory mutation first survived, because the per-file check alone still caught every file; the subdirectory test was added for it. Files were restored and verified by hash.
+
+Validation (5 December, Windows PowerShell 5.1, Node 26 on the host):
+
+| Command | Result |
+|---|---|
+| `scripts/validate.ps1 -Stage All` | Passed (exit 0) |
+| – Unit | 91 passed, 1 skipped |
+| – Guard self-test | 40 of 40 cases as expected |
+| – Integration suites | 53/53 passed, 412 s |
+| – Playwright | 9 passed |
+| – Restart check and teardown of `mtval-20261205215548-ce29d1` | Passed; the live `manga-tracker` containers were untouched |
+| Benchmark (same run) | First scan 293.1 s (341 files/s), incremental rescan 52.7 s, heap 13 MiB at every tenth, peak RSS 306 MiB |
+
+Containment costs a `realpath` and a `stat` per file. The 100,000-file rescan rose from 18.5 s (previous run) to 52.7 s; the first-scan time varies between runs (200 s to 293 s). The integration suites now take 412 s of the 600 s the Integration stage allows them.
+
+Review: the corrections need the owner's re-review on the new head.
+
+## PR #16 owner second re-review corrections (MANGA-004), 6 December 2026
+
+The owner independently re-reviewed `b063e36` and confirmed that the hold decision now runs before moves, and that the traversal tests cover ancestor links already in place when they are checked. Two findings remained; both were confirmed against the code and fixed.
+
+| Finding | Resolution |
+|---|---|
+| P1: a directory was checked by path and then listed by path in a separate operation, so an ancestor swapped in between could redirect the listing outside the root | On Linux (the containers) `walkLibrary` opens each directory once with `O_DIRECTORY \| O_NOFOLLOW`, requires the open handle to be the directory `lstat` saw (device and inode), and requires its `/proc/self/fd` path to be inside the root. It then lists through that link, which the kernel resolves to the open directory and not by name, and checks the handle's path again afterwards. The root is listed the same way. Node has no `openat`, so non-Linux development hosts keep a by-path listing with real-path checks before and after. That narrows the window but does not close it; it is documented in `docs/library-scanner.md` and `docs/KNOWN_LIMITATIONS.md` |
+| P2: a skipped-path overflow with zero newly absent rows left `missingHeld` at 0, so reconciliation ran and an already-missing row could be moved | The completion transaction keeps a separate `held` flag, set by an overflow or by the mass-disappearance guard, and reconciles only when not held |
+
+Tests (`tests/library-scan.integration.ts`, now 21):
+- **Overflow:** an overflow with zero newly absent rows and an already-missing move candidate. The held scan reports `missingHeld` 0, moves nothing, adds nothing, and the row stays missing at its old path. The next complete scan records the move against the surviving row.
+- **Ancestor swap:** an ancestor of `a/b` is swapped for a link to outside the root exactly between the directory's check and its listing, then restored, through new `beforeList`/`afterList` test hooks on `walkLibrary`. Nothing outside the root may appear, and `a/b/x.cbz` is reported. The test is in the integration suite because the Unit stage runs on Windows, where handle listing does not exist. It fails, rather than skips, if the container cannot list by handle.
+
+The first run of the two new tests failed on test defects, which were corrected:
+- The overflow fixture's unreadable directory held a CBZ file. Because overflow does not remember skipped paths, that file counted as newly absent. The unreadable directory is now empty.
+- The walk events were serialized with `JSON.stringify` while still carrying BigInt stats.
+
+Mutation check: with handle listing disabled and the gate restored to `missingHeld === 0`, `scripts/validate.ps1 -Stage Integration` failed exactly the two new tests (53 passed, 2 failed). The ancestor-swap test reported `a/b/evil.cbz` from outside the root; the overflow test recorded a move. Files were restored and verified by SHA-256.
+
+Validation (6 December, Windows PowerShell 5.1, Node 26 on the host):
+
+| Command | Result |
+|---|---|
+| `scripts/validate.ps1 -Stage All` | Passed (exit 0) |
+| – Unit | 91 passed, 1 skipped |
+| – Guard self-test | 40 of 40 cases as expected |
+| – Integration suites | 55/55 passed, 311 s |
+| – Playwright | 9 passed |
+| – Restart check and teardown of `mtval-20261206232958-375ded` | Passed; the live `manga-tracker` containers were untouched |
+| Benchmark (same run) | First scan 231.3 s (432 files/s), incremental rescan 35.0 s, heap 13 MiB at every tenth (growth 0), peak RSS 300 MiB |
+
+Database migration impact: none in this round. Review: the corrections need the owner's re-review on the new head.
+
+## PR #16 owner third re-review corrections (MANGA-004), 7 December 2026
+
+The owner independently re-reviewed `43e252c`. The owner confirmed that the overflow fix is correct and that the Linux handle listing closes the reported ancestor-swap window. Two containment findings remained; both were confirmed against the code and fixed.
+
+| Finding | Resolution |
+|---|---|
+| P1: on a host without `/proc` (Windows, macOS, or Linux without a usable `/proc`), a scan still ran on the by-path listing with the known race | `scanRoot` refuses before any job is recorded, with the new `ListingUnsupportedError`; the CLI reports it and exits 1. `walkLibrary` also refuses by itself unless the caller passes `allowPathListing`, which only the Windows unit tests do. Scans run in the Linux containers (documented in `docs/library-scanner.md` and `docs/KNOWN_LIMITATIONS.md`) |
+| P1: the walker resolved the root independently of the scanner, so a root replaced after the scanner captured its identity could be listed and indexed before the final identity check | The scanner verifies the root once: its real path, then the device and inode at that path. It passes that `VerifiedRoot` to `walkLibrary` as `expectedRoot`. Before listing anything, the walk refuses (`RootUnavailableError`, `REPLACED`) a root whose real path, device or inode differs. On Linux, the root's handle listing is tied to that same identity. Child paths are built from the verified real path, no longer from the configured path |
+
+Tests:
+- `tests/library-walk.test.ts`, now 18, adds 2. One checks that a walk without handle listing is refused unless the caller opts in (it runs on Windows and skips on Linux). The other checks that a root that is no longer the verified directory, by device and inode or by real path, is refused before any event. The other Windows walk tests now opt into by-path listing explicitly.
+- `tests/library-scan.integration.ts`, now 22, adds a regression through a new `beforeWalk` test hook: the root is replaced after the scanner verified it and before the walk. The scan ends `root-unavailable` with `seen` 0, nothing from the replacement is indexed, and nothing is marked missing or recorded.
+
+Mutation checks:
+- Disabling both walk refusals failed exactly the 2 new unit tests (15 passed, 2 failed).
+- Removing `expectedRoot` from the scanner's walk call failed exactly the new integration test under `scripts/validate.ps1 -Stage Integration` (55 passed, 1 failed; it saw 1 file).
+- Files were restored and verified by SHA-256.
+
+Validation (7 December, Windows PowerShell 5.1, Node 26 on the host):
+
+| Command | Result |
+|---|---|
+| `scripts/validate.ps1 -Stage All` | Passed (exit 0) |
+| – Unit | 93 passed, 1 skipped |
+| – Guard self-test | 40 of 40 cases as expected |
+| – Integration suites | 56/56 passed, 353 s |
+| – Playwright | 9 passed |
+| – Restart check and teardown of `mtval-20261207134609-58d2ef` | Passed; the live `manga-tracker` containers were untouched |
+| Benchmark (same run) | First scan 259.0 s (386 files/s), incremental rescan 43.3 s, heap 13 MiB at every tenth (growth 0), peak RSS 317 MiB |
+
+Database migration impact: none in this round. Operational change: `npm run library -- scan` now refuses to run on Windows or macOS hosts; run it in the worker or API container. Review: the corrections need the owner's re-review on the new head.
+
+## PR #16 owner fourth re-review corrections (MANGA-004), 10 December 2026
+
+The owner independently re-reviewed `08320e5` and reported three findings. All were confirmed against the code and fixed.
+
+| Finding | Resolution |
+|---|---|
+| P1: the root's identity was checked before the first listing, but children were then resolved through the root's path, so a root remounted or replaced during the walk could have its files committed by later batches | The scanner opens the root once (`openRoot`) and takes the identity from that handle. `walkLibrary` opens each directory from its parent's open handle (`/proc/self/fd/N/name`, `O_NOFOLLOW`) and keeps one handle open per level; files are hashed and inspected from the root's handle. No path is resolved again from the top. Each directory must still be at its expected path when it is listed and when each of its files is reported; if the root itself moved, the walk stops and the scan ends `root-unavailable`. This replaces the per-file `realpath` and `stat` |
+| P2: a move kept the surviving row's `reconciled = false` when an interrupted first scan had indexed it, so the next scan recorded a false `added` event | The move sets `reconciled = true` on the surviving row |
+| P2: a `failed` scan completed its BullMQ job and the CLI exited 0 | The worker fails the job with the scan's id and message; `scan-all` scans every root first. The CLI prints the result and exits 1. The result stays in `scan_jobs`. `root-unavailable` (an offline share) stays a normal outcome: the job completes and the CLI exits 0 |
+
+Files: `packages/library/walk.ts`, `scan.ts`, `cli.ts`, `apps/worker/library.ts`, `docs/library-scanner.md` and the tests below.
+
+Tests:
+- `tests/library-scan.integration.ts`, now 26, adds 4:
+  - a root replaced after the first committed batch, by a directory with the same paths, other content and an extra file: no row changes;
+  - a root swapped only while a subdirectory is listed, then restored, and a root swapped between two entries;
+  - no directory handle left open after a complete, abandoned or failed walk;
+  - a move of a row an interrupted first scan indexed, followed by a scan that records nothing.
+- `tests/library-jobs.integration.ts`, new, 1 test on a throwaway queue: a real I/O error (`ENAMETOOLONG`) fails the `scan` and `scan-all` jobs and the CLI, the next root is still scanned, the result is kept, and an offline root is not a failure.
+- `tests/library-walk.test.ts`: two expectations now depend on the host. A handle walk reports an entry of a directory renamed inside the root as skipped (`MOVED`); the Windows by-path walk reports it as `outside`. The unit suite passed on Linux as well (93 passed, 1 skipped).
+
+Mutation checks, in throwaway containers with a smaller benchmark: the previous code failed all 5 new tests. Removing each of these failed its tests: `reconciled = true`, the worker's failure, the CLI's exit code, child access through handles, the moved-root check and the closing of handles.
+
+One-off check with a real mount (a throwaway container with `SYS_ADMIN`): a tmpfs was mounted over the root after the first batch. The previous code committed the replacement's content for two existing rows and a file that exists only there. The new code left every row describing the original root. Both ended `root-unavailable`. This is not in the suite, because the validation containers cannot mount.
+
+Validation (10 December, Windows PowerShell 5.1, Node 26 on the host):
+
+| Command | Result |
+|---|---|
+| `scripts/validate.ps1 -Stage All` | Passed (exit 0) |
+| – Unit | 93 passed, 1 skipped |
+| – Guard self-test | 40 of 40 cases as expected |
+| – Integration suites | 61/61 passed, 302 s |
+| – Playwright | 9 passed |
+| – Restart check and teardown of `mtval-20261211010527-48ebaf` | Passed; the live `manga-tracker` containers were untouched |
+| Benchmark (same run) | First scan 231.2 s (433 files/s), incremental rescan 31.4 s, heap 13 to 14 MiB at every tenth (growth 0), peak RSS 298 MiB |
+
+Limitations: a running scan keeps the root open, so the share cannot be unmounted normally until the scan stops. GitHub's `Verify` workflow runs four named integration suites and neither library suite, so the scanner's integration evidence comes from the local `validate.ps1` run; changing CI was outside this task.
+
+Database migration impact: none. Rollback: revert the commit; no stored data changes shape. Review: the corrections need the owner's re-review on the new head. Next step after acceptance and the owner's merge: MANGA-008.
+
+## PR #16 owner fifth re-review correction (MANGA-004), 12 December 2026
+
+The owner independently re-reviewed `9343c6e` and accepted the three earlier corrections. One new finding was confirmed against the code and fixed.
+
+| Finding | Resolution |
+|---|---|
+| P2: `mapLimit` rejected at the first failure while other reads were still running. The scan could close the root handle under them, and a read already open could keep hashing after BullMQ started the next job, overlapping two scans | `mapLimit` records the first failure, starts no new item and aborts a stop signal. It settles only after every call has settled, then rethrows the first failure. The scan's per-file check now also throws once that signal is aborted, so other reads stop before their next 1 MiB read. `sha256Handle` waits out its throttle in steps of at most 100 ms and checks between them, so a slow throttle also stops within about 100 ms. An inspection already under way finishes its archive; `packages/comicinfo` was not changed |
+
+Files: `packages/library/fingerprint.ts`, `read.ts`, `scan.ts`, `docs/library-scanner.md` and the tests below. Contract change: `mapLimit`'s callback receives a second argument, an `AbortSignal`; its only caller is the scanner.
+
+Tests:
+- `tests/library-walk.test.ts` adds 2 unit tests: `mapLimit` rejects only after a call in flight has finished its cleanup, reports the first failure rather than a later one, and asks that call to stop; a throttled hash stops during its wait.
+- `tests/library-scan.integration.ts`, now 27, adds 1: one file fails with a real I/O error (`ENAMETOOLONG`, from a file whose directory path fits in PATH_MAX but whose own path does not) while a throttled 512 KiB file is being read. The scan fails on that file, no file handle under the root is open when `scanRoot` returns, and the slow read stopped early.
+
+Mutation checks: both unit tests fail on `9343c6e`. In a throwaway container, the integration test fails with all of `9343c6e`'s versions of the three files (a read still open when the scan returned, 210 ms in), with only the old throttle (8,050 ms), and with only the old scan callback (8,112 ms).
+
+Validation (12 December, Windows PowerShell 5.1, Node 26 on the host):
+
+| Command | Result |
+|---|---|
+| `npm run check` | Passed |
+| `scripts/validate.ps1 -Stage All` | Passed (exit 0) |
+| – Unit | 95 passed, 1 skipped |
+| – Guard self-test | 40 of 40 cases as expected |
+| – Integration suites | 62/62 passed, 487 s |
+| – Playwright | 9 passed |
+| – Restart check and teardown of `mtval-20261212030119-a76f85` | Passed; the live `manga-tracker` containers were untouched |
+| Benchmark (same run) | First scan 349.7 s (286 files/s), incremental rescan 55.2 s, heap 13 to 14 MiB at every tenth (growth 0), peak RSS 322 MiB |
+
+The benchmark was slower than on 10 December (231 s and 31 s). A back-to-back comparison in one throwaway container at 10,000 files, alternating old and new code twice, measured first scans of 48.6 and 48.4 s (old) against 49.1 and 49.0 s (new). The slowdown is the host's, not the change's. The integration stage used 487 s of the 600 s it allows its suites; if the host stays this slow, the benchmark's place in every Integration run may need the owner's review.
+
+Database migration impact: none. Rollback: revert the commit. Review: the correction needs the owner's re-review on the new head. Next step after acceptance and the owner's merge: MANGA-008.
