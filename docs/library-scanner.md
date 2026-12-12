@@ -42,6 +42,7 @@ Manual ownership (`manual_tracking`) is untouched: file presence and manual owne
    - Unchanged files are only marked seen: no content is read.
    - New and changed files are hashed (SHA-256) and inspected with the MANGA-003 inspector, with contents verified, two at a time by default. Each file is opened once, from the root's open handle and without following a final link, and read only if the open file has the device and inode the walk saw and its real path (`/proc/self/fd` on Linux) is inside the root. The hash and inspection read that same handle. A file that became a link or left the root is not read (`replaced`) and its row is protected for this scan.
    - Permission errors make a retryable `unreadable` row. Any other I/O error (`EIO`, `ESTALE`, `ENOTCONN`…), from the walk, the hash or the inspector, stops the scan as `failed` (or `root-unavailable`) with nothing marked missing; the inspector throws such errors instead of reporting a corrupt archive.
+   - When one file's read fails, the batch takes no new file and the reads in flight stop at their next check: before each 1 MiB read, and every 100 ms of a throttle wait (an inspection already under way finishes its archive). The scan ends only after every read has stopped and closed its file, so no read outlives the scan, its root handle or its worker job, and the next job cannot overlap it. The first failure is the one reported.
    - A file whose device, inode, size and `mtime_ns` match another row (a hard link, or a moved file) reuses that row's hash and inspection.
    - A file that changes while it is read is stored as `unreadable` and read again on the next scan.
 4. **Checkpoint and lease.** Each batch is committed in one transaction together with the scan's checkpoint (the last path processed) and counters. The running scan holds a lease and renews its heartbeat every 30 seconds in the background, also during slow reads. Every write is fenced on the lease, so a scan that lost it stops without writing more.
@@ -102,13 +103,15 @@ Mount library directories read-only into the worker and API containers (for exam
 - `tests/library-walk.test.ts` (unit) covers:
   - walk order and resume after every checkpoint;
   - excluded and hidden directories, non-ASCII names, links not followed, unreadable directories and unavailable roots;
-  - checkpoint helpers, root overlap, path evidence, hashing and the throttle.
+  - checkpoint helpers, root overlap, path evidence, hashing and the throttle;
+  - the batch helper settling only after every call in flight has, and asking them to stop; a throttled hash stopping during its wait.
 - `tests/library-scan.integration.ts` (PostgreSQL, Integration stage) covers:
   - migrations applied twice, and root overlap through a link;
   - the first scan, with corrupt, duplicate, non-ASCII and ComicInfo files;
   - incremental rescans with changes, additions and renames, and full mode;
   - the grace period and restore, offline and empty-mount roots, the mass-disappearance hold, unreadable directories, resume after a simulated crash and dry runs;
   - a root replaced before the walk, after the first batch, and only while a directory is listed; the walk closing every handle it opened;
+  - a file failing with a real I/O error (`ENAMETOOLONG`) while another is read: the scan fails only after that read has stopped early and closed its file;
   - the benchmark.
 - `tests/library-jobs.integration.ts` (PostgreSQL and Redis) covers a failed scan failing its BullMQ job and the CLI, the other roots still being scanned, and an offline root not counting as a failure.
 

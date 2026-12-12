@@ -510,28 +510,39 @@ async function scanVerifiedRoot(
         reusable.set(`${r.file_id}|${r.size_bytes}|${r.mtime_ns}`, r);
     }
 
-    const results = await mapLimit(work, concurrency, async ({ file }) => {
-      guard();
-      const fp = statFingerprint(file.stat);
-      const reuse =
-        fp.fileId !== undefined
-          ? reusable.get(`${fp.fileId}|${fp.size}|${fp.mtimeNs}`)
-          : undefined;
-      if (reuse) {
-        counters.reused++;
-        return {
-          sha256: reuse.sha256 as string,
-          archiveStatus: reuse.archive_status as Inspected["archiveStatus"],
-          pageCount: reuse.page_count as number | null,
-          problems: reuse.problems as unknown[],
-          comicinfo: reuse.comicinfo,
-          inspectorVersion: INSPECTOR_VERSION,
-        } satisfies Inspected;
-      }
-      const inspected = await inspectFile(file, verified, options, guard);
-      if (typeof inspected !== "string" && inspected.sha256) counters.hashed++;
-      return inspected;
-    });
+    // mapLimit settles only after every read in flight has settled, so none outlives the root handle or this job. Once
+    // one file fails, the others stop at their next check instead of reading to the end.
+    const results = await mapLimit(
+      work,
+      concurrency,
+      async ({ file }, stopped) => {
+        const check = () => {
+          guard();
+          stopped.throwIfAborted();
+        };
+        check();
+        const fp = statFingerprint(file.stat);
+        const reuse =
+          fp.fileId !== undefined
+            ? reusable.get(`${fp.fileId}|${fp.size}|${fp.mtimeNs}`)
+            : undefined;
+        if (reuse) {
+          counters.reused++;
+          return {
+            sha256: reuse.sha256 as string,
+            archiveStatus: reuse.archive_status as Inspected["archiveStatus"],
+            pageCount: reuse.page_count as number | null,
+            problems: reuse.problems as unknown[],
+            comicinfo: reuse.comicinfo,
+            inspectorVersion: INSPECTOR_VERSION,
+          } satisfies Inspected;
+        }
+        const inspected = await inspectFile(file, verified, options, check);
+        if (typeof inspected !== "string" && inspected.sha256)
+          counters.hashed++;
+        return inspected;
+      },
+    );
 
     const records: Record<string, unknown>[] = [];
     const changedEvents: { id: string; detail: unknown }[] = [];

@@ -16,30 +16,39 @@ export function statFingerprint(stat: BigIntStats): StatFingerprint {
   };
 }
 
-/** Runs `fn` over `items` with at most `limit` calls in flight, keeping results in input order; stops at a failure. */
+/**
+ * Runs `fn` over `items` with at most `limit` calls in flight, keeping results in input order.
+ *
+ * At the first failure no new item is started and `stopped` is aborted, so calls in flight can end early. The returned
+ * promise settles only after every call has settled, then rejects with that first failure; later failures are dropped.
+ * A caller may therefore release what the calls use (the scan's root handle) as soon as it settles.
+ */
 export async function mapLimit<T, R>(
   items: readonly T[],
   limit: number,
-  fn: (item: T) => Promise<R>,
+  fn: (item: T, stopped: AbortSignal) => Promise<R>,
 ): Promise<R[]> {
   const results = new Array<R>(items.length);
+  const stop = new AbortController();
+  let firstFailure: unknown;
   let next = 0;
-  let failed = false;
   const workers = Array.from(
     { length: Math.max(1, Math.min(limit, items.length)) },
     async () => {
-      // After a failure no new item is started; calls already in flight finish.
-      while (!failed && next < items.length) {
+      while (!stop.signal.aborted && next < items.length) {
         const i = next++;
         try {
-          results[i] = await fn(items[i]);
+          results[i] = await fn(items[i], stop.signal);
         } catch (error) {
-          failed = true;
-          throw error;
+          if (!stop.signal.aborted) {
+            firstFailure = error;
+            stop.abort(new Error("stopped: another item failed"));
+          }
         }
       }
     },
   );
   await Promise.all(workers);
+  if (stop.signal.aborted) throw firstFailure;
   return results;
 }

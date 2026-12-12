@@ -108,7 +108,10 @@ export async function openContained(
   }
 }
 
-/** SHA-256 of an open file from its start, in 1 MiB reads, optionally throttled to `bytesPerSecond`. */
+/**
+ * SHA-256 of an open file from its start, in 1 MiB reads, optionally throttled to `bytesPerSecond`. `signal` is called
+ * before each read and during throttle waits; it throws to stop the hash.
+ */
 export async function sha256Handle(
   handle: FileHandle,
   options: { bytesPerSecond?: number; signal?: () => void } = {},
@@ -124,9 +127,12 @@ export async function sha256Handle(
     hash.update(buffer.subarray(0, bytesRead));
     position += bytesRead;
     if (options.bytesPerSecond && options.bytesPerSecond > 0) {
-      const wait =
-        started + (position / options.bytesPerSecond) * 1000 - Date.now();
-      if (wait > 0) await sleep(wait);
+      const due = started + (position / options.bytesPerSecond) * 1000;
+      // Wait in short steps so a stop request is noticed within about 100 ms, however slow the throttle.
+      for (let wait = due - Date.now(); wait > 0; wait = due - Date.now()) {
+        await sleep(Math.min(wait, 100));
+        options.signal?.();
+      }
     }
   }
   return hash.digest("hex");

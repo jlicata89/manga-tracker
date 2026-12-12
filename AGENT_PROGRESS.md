@@ -734,3 +734,36 @@ Validation (10 December, Windows PowerShell 5.1, Node 26 on the host):
 Limitations: a running scan keeps the root open, so the share cannot be unmounted normally until the scan stops. GitHub's `Verify` workflow runs four named integration suites and neither library suite, so the scanner's integration evidence comes from the local `validate.ps1` run; changing CI was outside this task.
 
 Database migration impact: none. Rollback: revert the commit; no stored data changes shape. Review: the corrections need the owner's re-review on the new head. Next step after acceptance and the owner's merge: MANGA-008.
+
+## PR #16 owner fifth re-review correction (MANGA-004), 12 December 2026
+
+The owner independently re-reviewed `9343c6e` and accepted the three earlier corrections. One new finding was confirmed against the code and fixed.
+
+| Finding | Resolution |
+|---|---|
+| P2: `mapLimit` rejected at the first failure while other reads were still running. The scan could close the root handle under them, and a read already open could keep hashing after BullMQ started the next job, overlapping two scans | `mapLimit` records the first failure, starts no new item and aborts a stop signal. It settles only after every call has settled, then rethrows the first failure. The scan's per-file check now also throws once that signal is aborted, so other reads stop before their next 1 MiB read. `sha256Handle` waits out its throttle in steps of at most 100 ms and checks between them, so a slow throttle also stops within about 100 ms. An inspection already under way finishes its archive; `packages/comicinfo` was not changed |
+
+Files: `packages/library/fingerprint.ts`, `read.ts`, `scan.ts`, `docs/library-scanner.md` and the tests below. Contract change: `mapLimit`'s callback receives a second argument, an `AbortSignal`; its only caller is the scanner.
+
+Tests:
+- `tests/library-walk.test.ts` adds 2 unit tests: `mapLimit` rejects only after a call in flight has finished its cleanup, reports the first failure rather than a later one, and asks that call to stop; a throttled hash stops during its wait.
+- `tests/library-scan.integration.ts`, now 27, adds 1: one file fails with a real I/O error (`ENAMETOOLONG`, from a file whose directory path fits in PATH_MAX but whose own path does not) while a throttled 512 KiB file is being read. The scan fails on that file, no file handle under the root is open when `scanRoot` returns, and the slow read stopped early.
+
+Mutation checks: both unit tests fail on `9343c6e`. In a throwaway container, the integration test fails with all of `9343c6e`'s versions of the three files (a read still open when the scan returned, 210 ms in), with only the old throttle (8,050 ms), and with only the old scan callback (8,112 ms).
+
+Validation (12 December, Windows PowerShell 5.1, Node 26 on the host):
+
+| Command | Result |
+|---|---|
+| `npm run check` | Passed |
+| `scripts/validate.ps1 -Stage All` | Passed (exit 0) |
+| – Unit | 95 passed, 1 skipped |
+| – Guard self-test | 40 of 40 cases as expected |
+| – Integration suites | 62/62 passed, 487 s |
+| – Playwright | 9 passed |
+| – Restart check and teardown of `mtval-20261212030119-a76f85` | Passed; the live `manga-tracker` containers were untouched |
+| Benchmark (same run) | First scan 349.7 s (286 files/s), incremental rescan 55.2 s, heap 13 to 14 MiB at every tenth (growth 0), peak RSS 322 MiB |
+
+The benchmark was slower than on 10 December (231 s and 31 s). A back-to-back comparison in one throwaway container at 10,000 files, alternating old and new code twice, measured first scans of 48.6 and 48.4 s (old) against 49.1 and 49.0 s (new). The slowdown is the host's, not the change's. The integration stage used 487 s of the 600 s it allows its suites; if the host stays this slow, the benchmark's place in every Integration run may need the owner's review.
+
+Database migration impact: none. Rollback: revert the commit. Review: the correction needs the owner's re-review on the new head. Next step after acceptance and the owner's merge: MANGA-008.

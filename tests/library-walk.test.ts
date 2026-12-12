@@ -329,6 +329,69 @@ test("SHA-256 hashing reads an open handle, and mapLimit keeps order within its 
   assert.deepEqual(started, [1, 2], "nothing new starts after a failure");
 });
 
+test("mapLimit settles only after every call in flight has, and asks them to stop", async () => {
+  const tick = () => new Promise((r) => setTimeout(r, 10));
+  // Item 1 reads for up to 2 s and still has cleanup to do when it stops; item 2 fails while it runs.
+  let running = 0;
+  let stopSeen = false;
+  const started = Date.now();
+  await assert.rejects(
+    mapLimit([1, 2, 3], 2, async (n, stopped) => {
+      if (n === 3) throw new Error("item 3 must not start");
+      if (n === 2) {
+        await tick();
+        throw new Error("first failure");
+      }
+      running++;
+      try {
+        for (let i = 0; i < 200; i++) {
+          if (stopped.aborted) {
+            stopSeen = true;
+            throw new Error("later failure");
+          }
+          await tick();
+        }
+        return n;
+      } finally {
+        await new Promise((r) => setTimeout(r, 30));
+        running--;
+      }
+    }),
+    /first failure/,
+    "the first failure is reported, not a later one",
+  );
+  assert.equal(running, 0, "no call is still running once mapLimit rejects");
+  assert.ok(stopSeen, "the call in flight was asked to stop");
+  assert.ok(Date.now() - started < 1000, "and stopped early");
+});
+
+test("a throttled hash notices a stop request while it waits", async () => {
+  const dir = await tree([]);
+  try {
+    const path = join(dir, "slow.cbz");
+    await writeFile(path, Buffer.alloc(2 * 1024 * 1024, 0x33));
+    const handle = await open(path, "r");
+    try {
+      // At 512 KiB/s each 1 MiB read is followed by a wait of about 2 s; the stop comes 150 ms in.
+      const started = Date.now();
+      await assert.rejects(
+        sha256Handle(handle, {
+          bytesPerSecond: 512 * 1024,
+          signal: () => {
+            if (Date.now() - started > 150) throw new Error("stop");
+          },
+        }),
+        /stop/,
+      );
+      assert.ok(Date.now() - started < 600, "stopped during the wait");
+    } finally {
+      await handle.close();
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("a file is read only if it is still the walked file and inside the root", async (t) => {
   const outside = await tree(["elsewhere/secret.cbz"]);
   const root = await tree(["a.cbz", "b.cbz"]);

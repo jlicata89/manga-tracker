@@ -6,6 +6,7 @@ import {
   chmod,
   mkdir,
   mkdtemp,
+  open,
   readdir,
   readlink,
   rename,
@@ -877,6 +878,70 @@ test("a walk closes every directory it opened, also when it is abandoned or fail
   }, RootUnavailableError);
   await rename(root + "-away", root);
   assert.equal(await open(), 0, "after a failed walk");
+});
+
+/**
+ * Writes a CBZ file into a directory whose own path still fits in PATH_MAX (4,096 bytes) while the file's does not.
+ * The walk lists it through directory handles, but reading it fails with a real I/O error (ENAMETOOLONG) when its real
+ * path is resolved for the containment check: one file failing after the walk reported it.
+ */
+async function writeBeyondPathMax(root: string, bytes: Uint8Array) {
+  const fileName = "x".repeat(200) + ".cbz";
+  // The file's real path is 4,100 bytes; the path the scanner opens it by, relative to the root's handle, is shorter.
+  const directoryLength = 4100 - 1 - fileName.length;
+  let directory = root;
+  while (directoryLength - directory.length > 250)
+    directory = join(directory, "d".repeat(200));
+  directory = join(
+    directory,
+    "e".repeat(directoryLength - directory.length - 1),
+  );
+  await mkdir(directory, { recursive: true });
+  const handle = await open(directory, "r");
+  try {
+    await writeFile(`/proc/self/fd/${handle.fd}/${fileName}`, bytes);
+  } finally {
+    await handle.close();
+  }
+}
+
+test("a failing read ends the scan only after the reads in flight have stopped and closed their files", async (t) => {
+  const root = await newRoot("failing-read", 0);
+  // rm -rf deletes by descriptor, so it can remove a path longer than PATH_MAX; fs.rm cannot.
+  t.after(() => execFileSync("rm", ["-rf", root.dir]));
+  // At 64 KiB/s the 512 KiB a-slow.cbz takes 8 s to hash. It sorts first, so it is being read when the second file
+  // fails.
+  await write(
+    root.dir,
+    "a-slow.cbz",
+    cbz(330, [
+      { name: "pad.bin", data: Buffer.alloc(512 * 1024, 7), method: 0 },
+    ]),
+  );
+  await writeBeyondPathMax(root.dir, cbz(331));
+  const openUnderRoot = async () =>
+    (
+      await Promise.all(
+        (await readdir("/proc/self/fd")).map((fd) =>
+          readlink("/proc/self/fd/" + fd).catch(() => ""),
+        ),
+      )
+    ).filter((target) => target.startsWith(root.dir)).length;
+
+  const started = Date.now();
+  const result = await scanRoot(root.id, {
+    concurrency: 2,
+    hashBytesPerSecond: 64 * 1024,
+  });
+  const elapsed = Date.now() - started;
+  assert.equal(await openUnderRoot(), 0, "no read outlives the scan");
+  assert.equal(result.status, "failed", result.message);
+  assert.match(
+    result.message ?? "",
+    /cannot read 'd+\/.*\.cbz' \(ENAMETOOLONG/,
+  );
+  assert.ok(elapsed < 4000, `the slow read stopped early, ${elapsed} ms`);
+  assert.deepEqual(await rows(root.id), [], "nothing from the failed batch");
 });
 
 test("a move of a file an interrupted first scan indexed is settled: the next scan records nothing", async () => {
