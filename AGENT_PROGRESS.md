@@ -767,3 +767,58 @@ Validation (12 December, Windows PowerShell 5.1, Node 26 on the host):
 The benchmark was slower than on 10 December (231 s and 31 s). A back-to-back comparison in one throwaway container at 10,000 files, alternating old and new code twice, measured first scans of 48.6 and 48.4 s (old) against 49.1 and 49.0 s (new). The slowdown is the host's, not the change's. The integration stage used 487 s of the 600 s it allows its suites; if the host stays this slow, the benchmark's place in every Integration run may need the owner's review.
 
 Database migration impact: none. Rollback: revert the commit. Review: the correction needs the owner's re-review on the new head. Next step after acceptance and the owner's merge: MANGA-008.
+
+## Phase 3 / MANGA-008 • Matching, hard gates and calibration, 18 December 2026
+
+The owner merged PR #16 (MANGA-004) as `423138c` after the owner's independent re-review of `497fd5d`, and authorized MANGA-008 (issue #6) on 18 December 2026. It is implemented on `feature/manga-008-matching`, branched from `423138c`. Design note: `docs/matching-calibration.md`.
+
+Changes:
+- New workspace package `packages/matching` (`@manga/matching`), with no new dependencies:
+  - pure modules: `normalize.ts`, `isbn.ts`, `evidence.ts`, `score.ts` (the spec's provisional weights as ranking weights, policy `manga-008/provisional-1`), `decide.ts` (15 hard gates and the decision) and `calibration.ts` (logistic model, held-out split by file, reliability bins, Brier score, ECE, false-acceptance rate with a Clopper-Pearson 95% interval, per-group rates, fixed demonstration requirements);
+  - `service.ts`: candidate retrieval, stored results, selections, locks, labels, settings and calibration runs on PostgreSQL.
+- `packages/db/migrations/016_matching.sql` (additive, new tables only plus one settings row): `audit_events`, `calibration_runs`, `matching_settings` (threshold 0.95, exact-ISBN rule off), `file_matches`, `file_match_selections`, `field_overrides`, `series_mappings`, `match_labels`.
+- `apps/api/matching.ts`: the evidence API (match, stored match, review list, selection with revision and `Idempotency-Key`, rejection, field locks, settings, calibration runs and activation), registered in `apps/api/app.ts` and described in the OpenAPI document.
+- `packages/library/scan.ts`: the ComicInfo summary keeps the value of a v2.1 `GTIN` element in `identifiers`, and `INSPECTOR_VERSION` is now 2, so the next scan of each root re-reads every file once.
+- `Dockerfile` copies the `matching` workspace manifest before `npm ci`; `package-lock.json` adds the workspace link.
+- Docs: `docs/matching-calibration.md` (new), `docs/KNOWN_LIMITATIONS.md` (calibration status), `docs/library-scanner.md`, `ARCHITECTURE.md`, `IMPLEMENTATION_PLAN.md` (row 004 merged, row 008 implemented).
+
+Scope kept out, per the issue: import execution, file writes, ComicInfo writes and UI. Nothing lowers or bypasses the 0.95 threshold or review: the import-plan gate fails for every file until MANGA-009 exists, so no file can be approved automatically yet.
+
+Coverage of the issue #6 acceptance criteria:
+
+| Criterion | Tests |
+|---|---|
+| All essential fixture cases in spec section 7, plus false-positive regressions | `matching.test`: one test per fixture case (same title from two publishers; English vs Japanese; omnibus vs single; `Vol. 01`, `v1`, `001`, `Vol 1.5`; `One Piece 01.cbz` style; `Series (2025) v02`; `Series Deluxe Edition 1`; variant covers; two ISBNs; similar English names; one-shot; volume vs chapter collection; missing or invalid ComicInfo; misleading filename; mismatched ISBN; duplicate copies) and four false-positive regressions (right title with wrong volume, digital file against a print edition, empty catalog, one shared word) |
+| Every match below 0.95, uncalibrated, or violating a hard gate enters review | `matching.test`: a perfect raw score without calibration needs review; each of the 15 gates fails on its own trigger; calibrated threshold and margin; the exact-ISBN rule's six refusals, each on its own. `matching.integration`: every scanned file's stored status is `needs-review`, and no file is ever `auto-approved` |
+| Manual selections and field locks persist across catalog refresh | `matching.integration`: a selection (choose another) and field locks survive a publisher re-delivery with a new title and date plus a full rescan; a release chosen by manual search stays scored after rematching |
+| Insufficient evidence leaves automatic approval disabled; KNOWN_LIMITATIONS records the calibration status | `matching.test` and `matching.integration`: a calibration on too few labels is stored as not demonstrated and cannot be activated; `docs/KNOWN_LIMITATIONS.md` states "not calibrated, automatic approval disabled" |
+| Response contents (candidates, raw score, calibrated confidence or null, per-feature evidence, conflicts, source URLs, policy version, explanation) | `matching.test` response test; `matching.integration` response and OpenAPI tests |
+| Calibration framework with held-out evaluation, reliability data and a FAR interval; configurable threshold, lowering with warnings | `matching.test`: Clopper-Pearson reference values, deterministic split that keeps one file's labels together, an overconfident model fails, demonstration needs the bound within 1 − threshold. `matching.integration`: a demonstrated run on 3,200 synthetic labels activates and gives calibrated confidence; a threshold change deactivates it; lowering the threshold or enabling the exact-ISBN rule needs confirmation and a reason, warns and is audited |
+
+Validation (18 December, Windows PowerShell 5.1, Node 26 on the host, Docker Desktop):
+
+| Command | Result |
+|---|---|
+| `npm run check` | Passed |
+| `npm test` | 133 tests: 132 passed, 1 skipped (the existing unreadable-directory test, which cannot withdraw permissions on Windows) |
+| `scripts/validate.ps1 -Stage All` | Passed (exit 0) |
+| – Static (`npm ci`, `npm run check`, `npm run build`) | Passed |
+| – Unit | 132 passed, 1 skipped (37 new in `tests/matching.test.ts`) |
+| – Guard self-test | 40 of 40 cases as expected |
+| – Integration suites (7 files, in the API container) | 75/75 passed (62 existing + 13 new in `tests/matching.integration.ts`), 309 s |
+| – Synthetic seed and Playwright | 9 passed |
+| – Restart persistence | Passed |
+| – Teardown of `mtval-20261218025759-208c78` | Completed, no containers left. The live `manga-tracker` stack was not running before or after the run and was not touched |
+| Benchmark (same run) | 100,000 files: first scan 234.4 s (427 files/s), incremental rescan 25.1 s, heap 13 to 14 MiB at every tenth (growth 0), peak RSS 321 MiB |
+
+An earlier validation run was stopped by the implementer during its `npm ci` step, before any Compose resources existed, because a source file was changed while it ran. Only the run above counts.
+
+Database migration impact: additive (`016_matching.sql`). Inspector version 2 makes the next scan of each root hash and inspect every file once. Rollback: revert the code and, after a backup, drop the eight new tables (`docs/matching-calibration.md`).
+
+Review: not yet independently reviewed. The implementer (Claude Code) is not an independent reviewer.
+
+Outstanding:
+- Independent review of the PR head by another provider or the owner.
+- Owner merge.
+- Owner decision, after merge, on enabling the exact-ISBN rule (it stays off, and is inert until MANGA-009 supplies validated import plans).
+- Then MANGA-009 (issue #7, import engine).
