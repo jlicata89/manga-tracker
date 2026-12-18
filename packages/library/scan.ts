@@ -24,8 +24,11 @@ export { ListingUnsupportedError };
 // file that disappears is first "unseen", then "missing" after a completed scan, the root's grace period and a root
 // availability check. An unreadable, replaced or failing root is never taken as an empty one.
 
-/** Bumped when inspection results change meaning, so stored rows are re-inspected. 0 marks rows to retry. */
-export const INSPECTOR_VERSION = 1;
+/**
+ * Bumped when inspection results change meaning, so stored rows are re-inspected. 0 marks rows to retry.
+ * 2 (MANGA-008): the ComicInfo summary keeps the value of a v2.1 GTIN element, the ISBN evidence matching reads.
+ */
+export const INSPECTOR_VERSION = 2;
 const RETRY_INSPECTION = 0;
 
 export type ScanMode = "incremental" | "full" | "dry-run";
@@ -182,9 +185,22 @@ const retryLater = (code: string, message: string): Inspected => ({
   inspectorVersion: RETRY_INSPECTION,
 });
 
+// Identifier elements the pinned v2.0 schema does not define but matching reads as evidence (v2.1 GTIN: an ISBN or
+// EAN). Only their text is kept, capped; they are never written back.
+const IDENTIFIER_ELEMENTS = ["GTIN"] as const;
+
 function comicInfoSummary(inspection: CbzInspection) {
   const { comicInfo } = inspection;
   if (comicInfo.status === "absent") return null;
+  const identifiers = Object.fromEntries(
+    IDENTIFIER_ELEMENTS.flatMap((name) => {
+      const value = comicInfo.document?.unknown
+        .find((u) => u.path === name)
+        ?.value.trim()
+        .slice(0, 200);
+      return value ? [[name, value]] : [];
+    }),
+  );
   return {
     status: comicInfo.status,
     entryName: comicInfo.entryName,
@@ -192,6 +208,7 @@ function comicInfoSummary(inspection: CbzInspection) {
     pages: comicInfo.document?.pages?.length,
     unknown: comicInfo.document?.unknown.map((u) => u.path),
     invalid: comicInfo.document?.invalid.map((i) => i.path),
+    identifiers,
     warnings: comicInfo.warnings,
   };
 }
