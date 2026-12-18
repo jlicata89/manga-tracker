@@ -26,23 +26,27 @@ From the scanner's stored row (`library_files.comicinfo` and `path_evidence`):
 
 - Titles: ComicInfo `Series` and the filename's series text. When both exist and do not resemble each other, the file's evidence is internally inconsistent, which is a title conflict.
 - Number: ComicInfo `Number`, else `Volume` below 1000 (western comics use `Volume` for a series volume such as a year), and the filename's volume marker. Disagreeing sources are a number conflict. A chapter marker with no volume marks a chapter collection.
-- ISBN: ComicInfo `GTIN` (v2.1), ISBNs written in `Notes` or `Web`, and filename tags. Two different valid ISBNs in one file are a conflict.
-- Publisher: `Publisher` and `Imprint`. Language: the primary subtag of `LanguageISO`.
+- ISBN: ComicInfo `GTIN` (v2.1), ISBNs written in `Notes` or `Web`, and filename tags. Two different valid ISBNs in one file are a conflict with every candidate, including one with no ISBN.
+- Publisher: `Publisher`, and `Imprint` only when no publisher is named. A named publisher (or a lock) decides: an imprint that matches cannot hide a publisher that contradicts. Language: the primary subtag of `LanguageISO`.
 - Edition words (omnibus, deluxe, collector's, box set, special edition) and format words (digital, print) from `Format`, `Series`, `Title` and the filename. "Variant cover" is not an edition.
 - Year: ComicInfo `Year` and the filename's year tag, which is often the series' start year and is therefore weak.
 - Context: `AlternateSeries`, `SeriesGroup` and the two nearest parent directories.
 
-A field lock (`series`, `number`, `isbn`, `publisher`, `language`, `edition`, `format`) replaces every extracted value of that field. Locks live in `field_overrides`, so rescans and catalog refreshes never change them. An `edition` lock without an edition word asserts a standard edition.
+A field lock (`series`, `number`, `isbn`, `publisher`, `language`, `edition`, `format`) replaces every extracted value of that field. Locks live in `field_overrides`, so rescans and catalog refreshes never change them. An `edition` lock replaces only the edition words and a `format` lock only the format words: locking the edition keeps a file's "Digital" marker as evidence. An `edition` lock without an edition word asserts a standard edition.
 
 The scanner keeps the value of a ComicInfo `GTIN` element in `comicinfo.identifiers`. For this, MANGA-008 raised `INSPECTOR_VERSION` to 2. The next scan of each root therefore hashes and inspects every file once, as a `full` scan would; later scans are incremental again.
 
 ## Candidates
 
+Only reconciled scanner rows are matched. The scanner deletes an unreconciled row when it settles a move into an older row, so a match, lock or label on such a row could be lost. A request for one is refused with `409 file_not_reconciled` until a completed scan has reconciled it. Matching holds the file row `FOR SHARE` while it writes, so a scan cannot rewrite or delete the row underneath a decision.
+
 For each file, the service collects candidate releases:
 
-- every release carrying one of the file's ISBNs;
-- the releases of the 50 series whose title, work title or aliases share the most whole words with the file's titles;
-- the releases of series targeted by an approved mapping for one of those titles.
+- always, whatever the cap below:
+  - every release carrying one of the file's ISBNs;
+  - the file's selected release;
+  - a release a decision request names (a manual search result);
+- capped at 400 releases, best series first: the releases of the 50 series whose title, work title or aliases share the most whole words with the file's titles, with series targeted by an approved mapping for one of those titles ranked first.
 
 The catalog's excluded releases (novels, conflicting classifications) are never candidates. A release counts as **authoritative** when it comes from a publisher adapter (`seven-seas`, `kodansha`, `viz-onix` and the other configured source ids) and has a source URL. Manual and fixture releases do not count.
 
@@ -55,7 +59,7 @@ The policy version is `manga-008/provisional-1`. Each signal gives an agreement 
 | ISBN | 0.32 | The file's ISBN is the candidate's | A different ISBN; two ISBNs in the file |
 | Title and aliases | 0.24 | Exact key 1.0, romanization variant 0.9, approved mapping 1.0; shared words at most 0.85 | No file title reaches 0.5; file titles disagree |
 | Number | 0.18 | Same number or range; both unnumbered (one-shot) | Different number; chapter collection against a volume; file sources disagree |
-| Publisher | 0.09 | Same publisher (word containment) | A different `Publisher` (an unknown imprint alone is not a conflict) |
+| Publisher | 0.09 | Same publisher (word containment); a matching `Imprint` when no publisher is named | A different `Publisher` or locked publisher (an imprint alone is never a conflict) |
 | Edition, format, language | 0.09 | Every stated aspect agrees; 0.5 when neither names a special edition | Language differs or is not English; format differs; an edition word the candidate lacks |
 | Context | 0.05 | A directory or embedded series field names the series | None |
 | Corroboration | 0.03 | ComicInfo year equals the release year (filename year 0.5) | None: dates are not identity |
@@ -71,8 +75,8 @@ Every gate is evaluated for the top candidate, and each is tested on its own in 
 
 | Gate | Passes when |
 |---|---|
-| `calibrated-confidence` | A demonstrated calibration is active and the candidate's calibrated confidence is at least the threshold |
-| `candidate-margin` | A demonstrated calibration is active and the runner-up's calibrated confidence is at most 1 − threshold |
+| `calibrated-confidence` | A demonstrated calibration is active and the candidate's calibrated confidence, at full precision, is at least the threshold |
+| `candidate-margin` | A demonstrated calibration is active and the strongest alternative, the highest calibrated confidence among all other candidates (not the runner-up by raw score), is at most 1 − threshold |
 | `no-isbn-conflict` | No ISBN conflict |
 | `no-title-conflict` | No title conflict |
 | `no-number-conflict` | No number conflict |
@@ -95,34 +99,36 @@ The import engine (MANGA-009) does not exist yet, so `import-plan-validated` fai
 - `AUTO_APPROVED` by the **exact-ISBN** rule, only when the owner has enabled it. Every one of these must hold:
   - the file carries exactly one valid ISBN and no invalid one;
   - it is the ISBN of an authoritative release that no other release shares;
+  - the file states the same edition types as the candidate (none for a standard edition): an ISBN alone does not confirm an omnibus or special edition;
   - the candidate has no conflict of any kind;
   - every gate other than calibration and margin passes, including the agreeing volume number and the import plan.
 - `NEEDS_REVIEW` otherwise, with every failed gate and the rule's refusal reason listed.
 
 ## Calibration
 
-Labels (`match_labels`) come from review decisions:
+Labels (`match_labels`) come from review decisions. Each file has one label record per scoring-policy version, holding:
 
-- selecting a release labels it approved;
-- a different proposed top candidate is labeled rejected (`not-chosen`);
-- an explicit rejection labels that candidate rejected.
+- the selected release, if any. A corrected selection replaces the earlier one, so a file never has two approved releases, and selecting a release removes it from the rejections;
+- the explicitly rejected releases;
+- every scored candidate of the decision, in raw-score order, with the features the scorer produced;
+- whether the identity gates (the seven conflict gates, `volume-identifiable` and `authoritative-identity`) passed for the top candidate;
+- reporting groups: `omnibus`, `ambiguous` (a margin below 0.1), `no-isbn` and `one-shot`.
 
-Each label stores the features the scorer produced at the time, its reporting groups (`omnibus`, `ambiguous` for a margin below 0.1, `no-isbn`, `one-shot`) and the scoring-policy version. Only labels of the current policy version are used.
+Only records of the current policy version are used. A file with a selection gives one training example per candidate: the selected release is right and every other candidate wrong. A file without one gives a wrong example for each rejected candidate only.
 
 Fitting and evaluation:
 
 - **Model**: logistic regression with L2 regularization, fitted by Newton's method. Its features are the raw score, the margin over the best other candidate, the missing-field rate, the number of conflicts and source quality. Features from correlated sources are not treated as independent evidence: the model learns their joint weight from labels.
-- **Split**: deterministic, by hashing each file id with a per-run seed. Labels of one file never straddle training and held-out data. 30% is held out.
-- **Evaluation** on held-out data only:
-  - ten reliability bins (mean predicted against observed rate);
-  - Brier score and expected calibration error;
-  - at the threshold: acceptances, false acceptances, false-acceptance rate with an exact two-sided 95% Clopper-Pearson interval, and false rejections;
+- **Split**: deterministic, by hashing each file id with a seed, which is the scoring-policy version. A file therefore stays on the same side across runs, so rerunning cannot shop for a favorable held-out set, and the examples of one file never straddle training and held-out data. 30% of files are held out.
+- **Evaluation** on held-out files only:
+  - over candidate examples: ten reliability bins (mean predicted against observed rate), Brier score and expected calibration error;
+  - over files: the decision the runtime would make, once per file whose top candidate's correctness is known (it was selected, or another release was selected, or it was rejected). The file is accepted when its identity gates passed, the top candidate's confidence is at least the threshold, and the strongest alternative's is at most 1 − threshold. Reported: files, acceptances, false acceptances, false-acceptance rate with an exact two-sided 95% Clopper-Pearson interval, and false rejections;
   - per-group rates and intervals;
-  - the list of false acceptances, for error analysis.
+  - the list of false acceptances (file, release, confidence, groups), for error analysis.
 - **Demonstrated** requires all of the following. These limits are fixed in code and no setting lowers them:
-  - training data of at least 200 labels, with at least 50 approvals and 50 rejections;
-  - held-out data of at least 100 labels, with at least 25 of each;
-  - at least 60 held-out acceptances at the threshold;
+  - training data of at least 200 candidate examples, with at least 50 right and 50 wrong;
+  - at least 100 held-out files with a known outcome, with at least 25 whose top candidate is right and 25 whose top candidate is wrong;
+  - at least 60 held-out files accepted at the threshold;
   - the interval's upper bound no higher than 1 − threshold;
   - every group's observed false-acceptance rate within that bound;
   - expected calibration error at most 0.05.
@@ -164,7 +170,9 @@ The match response contains:
 - the file's evidence and locks;
 - the manual selection, if any.
 
-A selection quoting a stale revision is refused with `409 stale_revision`. Repeating a request with the same idempotency key returns the stored result with `idempotent-replayed: true`. Reusing a key for a different request is refused.
+Selections and rejections must quote the revision of the match the reviewer saw. A stale revision is refused with `409 stale_revision`. The decision is also bound to the evidence: every stored match keeps a SHA-256 fingerprint of the file row (path, size, mtime, hash, archive status, inspector version, ComicInfo, path evidence, presence), its locks, and the identity fields of every candidate found from the file's own evidence and selection. A decision recomputes the fingerprint inside its transaction and is refused with `409 stale_evidence` when the file was replaced, a lock changed or a candidate was refreshed. Matching the file again shows the new evidence. After a catalog refresh, stored matches of affected files are therefore stale until they are matched again.
+
+Idempotency keys live in `match_idempotency_keys` and are never deleted or overwritten. The key is claimed first, atomically, so a concurrent request with the same key waits for the first. Repeating a request with the same key returns the file's current stored match with `idempotent-replayed: true`. A key is refused with `409 idempotency_key_reused` for any other file or release, even after the selection has changed. A refused or failed request keeps no key.
 
 A manual selection lives in `file_match_selections` and survives recomputation, catalog refreshes and rescans. Selecting a release also maps the file's title keys to the chosen series (`series_mappings`) for future similar files.
 
@@ -186,6 +194,6 @@ Migration `016_matching.sql` is additive: new tables only, plus one settings row
 To roll back:
 
 1. Revert the code.
-2. After a backup, drop `file_matches`, `file_match_selections`, `match_labels`, `series_mappings`, `field_overrides`, `matching_settings`, `calibration_runs` and `audit_events`.
+2. After a backup, drop `file_matches`, `file_match_selections`, `match_idempotency_keys`, `match_labels`, `series_mappings`, `field_overrides`, `matching_settings`, `calibration_runs` and `audit_events`.
 
 Rows written by inspector version 2 carry an extra `identifiers` key, which version 1 ignores. Version 1 re-inspects them anyway, because their version differs.

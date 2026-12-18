@@ -13,7 +13,7 @@ Phase 2 is the first major user-facing milestone. Packages below specify module 
 |2 / 007|005|Optional Comic Vine series search and manual source links|P1/M|Compare identity, test attribution, throttling, key absence and link persistence|Accepted as optional; fixture/API verified; live key pending|
 |3 / 003|Phase 2 gate|comicinfo; safe archive inspection and metadata merge|P0/L|Check supported XML and ZIP limits, verify all page bytes and order|Merged (PR #15, `3271f2f`) after independent owner review|
 |3 / 004|002,003|scanner; checkpoints, offline roots, deduplication|P0/L|Incremental scan, offline recovery, 100k synthetic paths|Merged (PR #16, `423138c`) after independent owner review|
-|3 / 008|004,006|matching; ranked evidence, held-out calibration, review|P0/L|Confidence intervals and hard-gate fixtures in spec section 7|Implemented on `feature/manga-008-matching`; independent review and owner merge pending. Not calibrated: automatic approval disabled|
+|3 / 008|004,006|matching; ranked evidence, held-out calibration, review|P0/L|Confidence intervals and hard-gate fixtures in spec section 7|Implemented on `feature/manga-008-matching` (PR #17); first-review corrections applied, independent re-review and owner merge pending. Not calibrated: automatic approval disabled|
 |3 / 009|003,004,008|importer; atomic staging and recovery manifests|P0/L|Kill/restart, full disk, collision tests; original retained|Gated|
 |3 / 010|004,008,009,006A|web; library, reviews, dry-run, settings|P1/L|E2E review and approve with revision + idempotency checks|Gated|
 |4 / 011|Phase 3|ops; backups, restore drill, security, benchmarks|P0/L|Restore to isolated DB, NAS dry run, measure 100k-file benchmark|Gated|

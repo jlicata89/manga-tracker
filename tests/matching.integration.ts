@@ -8,10 +8,11 @@ import { join } from "node:path";
 import pg from "pg";
 import { buildZip, comicInfo, makePng, pages } from "./support/zip-builder";
 
-// MANGA-008 acceptance on PostgreSQL through the authenticated API: every match enters review, selections need the
-// current revision and an idempotency key, manual selections and field locks survive a catalog refresh and a rescan,
-// threshold changes and the exact-ISBN rule need explicit confirmation, and calibration stays inactive until a run
-// demonstrates the threshold on held-out data. Every file is synthetic and lives in a temporary directory.
+// MANGA-008 acceptance on PostgreSQL through the authenticated API: every match enters review, only reconciled scanner
+// rows are matched, decisions need the current revision, unchanged file and catalog evidence and an idempotency key,
+// manual selections and field locks survive a catalog refresh and a rescan, threshold changes and the exact-ISBN rule
+// need explicit confirmation, and calibration stays inactive until a run demonstrates the threshold on held-out files.
+// Every file is synthetic and lives in a temporary directory.
 
 const url = new URL(process.env.DATABASE_URL!);
 const admin = new pg.Client({ connectionString: url.href });
@@ -153,6 +154,14 @@ await put("copies/Star Harbor v01 copy.cbz", tagged);
 await put("Moon Port v01.cbz", cbz(2));
 await put("Unsorted/scan 0042.cbz", cbz(3));
 await put("Star Harbor/Star Harbor v02 (Digital).cbz", cbz(4));
+// An ISBN with no title in common with its release.
+await put(
+  "Quiet Garden v01.cbz",
+  cbz(
+    6,
+    `<?xml version="1.0"?><ComicInfo><Series>Quiet Garden</Series><Number>1</Number><GTIN>${ISBN2}</GTIN></ComicInfo>`,
+  ),
+);
 const root = await addRoot({ label: "matching", path: libraryDir });
 const firstScan = await scanRoot(root.id);
 assert.equal(firstScan.status, "completed");
@@ -166,6 +175,15 @@ const fileIds = new Map<string, string>(
 );
 const fileId = (path: string) => fileIds.get(path)!;
 const V01 = "Star Harbor/Star Harbor v01.cbz";
+const DIGITAL = "Star Harbor/Star Harbor v02 (Digital).cbz";
+const labelOf = async (id: string) =>
+  (
+    await pool.query(
+      `SELECT selected_release_id, rejected_release_ids, candidates, identity_gates_passed
+       FROM match_labels WHERE file_id = $1`,
+      [id],
+    )
+  ).rows[0];
 
 test("the scanner keeps the ComicInfo GTIN as identifier evidence (inspector version 2)", async () => {
   const { rows } = await pool.query(
@@ -334,24 +352,78 @@ test("a selection needs an idempotency key and the current revision, and replays
   );
   assert.equal(reused.status, 409);
   assert.equal(reused.body.error, "idempotency_key_reused");
-  const labels = await pool.query(
-    "SELECT release_id, label, origin FROM match_labels WHERE file_id = $1",
-    [id],
+  let label = await labelOf(id);
+  assert.equal(label.selected_release_id, moon);
+  assert.deepEqual(label.rejected_release_ids, []);
+  assert.ok(
+    label.candidates.some((c: { releaseId: string }) => c.releaseId === moon),
   );
-  assert.deepEqual(labels.rows, [
-    { release_id: moon, label: "approved", origin: "selection" },
-  ]);
   const mapping = await pool.query(
     "SELECT series_id FROM series_mappings WHERE title_key = 'moon port'",
   );
   assert.equal(mapping.rowCount, 1);
-  // A selected release cannot be rejected; another candidate can.
+  // A selected release cannot be rejected.
   const selectedReject = await call(
     "POST",
     `library/files/${id}/match/rejections`,
     { releaseId: moon, revision: chosen.body.revision },
   );
   assert.equal(selectedReject.body.error, "selected_release");
+
+  // Correcting the selection replaces it: one selection and one approved label, never two.
+  const corrected = await call(
+    "POST",
+    `library/files/${id}/match/selection`,
+    { releaseId: v1, revision: chosen.body.revision },
+    { "idempotency-key": "moon-key-0002" },
+  );
+  assert.equal(corrected.status, 200, JSON.stringify(corrected.body));
+  assert.equal(corrected.body.selection.releaseId, v1);
+  label = await labelOf(id);
+  assert.equal(label.selected_release_id, v1);
+  assert.deepEqual(label.rejected_release_ids, []);
+  const selections = await pool.query(
+    "SELECT release_id FROM file_match_selections WHERE file_id = $1",
+    [id],
+  );
+  assert.deepEqual(selections.rows, [{ release_id: v1 }]);
+  // The first key still belongs to its first request after the selection changed.
+  const stillReused = await call(
+    "POST",
+    `library/files/${id}/match/selection`,
+    { releaseId: v1, revision: corrected.body.revision },
+    { "idempotency-key": "moon-key-0001" },
+  );
+  assert.equal(stillReused.status, 409);
+  assert.equal(stillReused.body.error, "idempotency_key_reused");
+  // The release no longer selected can be rejected; selecting it again takes it out of the rejections.
+  const rejected = await call("POST", `library/files/${id}/match/rejections`, {
+    releaseId: moon,
+    revision: corrected.body.revision,
+  });
+  assert.equal(rejected.status, 200, JSON.stringify(rejected.body));
+  label = await labelOf(id);
+  assert.equal(label.selected_release_id, v1);
+  assert.deepEqual(label.rejected_release_ids, [moon]);
+  const restored = await call(
+    "POST",
+    `library/files/${id}/match/selection`,
+    { releaseId: moon, revision: rejected.body.revision },
+    { "idempotency-key": "moon-key-0003" },
+  );
+  assert.equal(restored.status, 200, JSON.stringify(restored.body));
+  label = await labelOf(id);
+  assert.equal(label.selected_release_id, moon);
+  assert.deepEqual(label.rejected_release_ids, []);
+  const keys = await pool.query(
+    "SELECT idempotency_key, release_id FROM match_idempotency_keys WHERE file_id = $1 ORDER BY idempotency_key",
+    [id],
+  );
+  assert.deepEqual(keys.rows, [
+    { idempotency_key: "moon-key-0001", release_id: moon },
+    { idempotency_key: "moon-key-0002", release_id: v1 },
+    { idempotency_key: "moon-key-0003", release_id: moon },
+  ]);
 });
 
 test("field locks replace extracted evidence and are audited", async () => {
@@ -411,10 +483,89 @@ test("a release chosen by manual search stays scored after rematching", async ()
   );
   assert.ok(scored, "the selected release is among the candidates");
   assert.equal(scored.features.length, 7);
+  const row = (
+    await pool.query(
+      "SELECT release_id, raw_score::float8 AS raw_score FROM file_matches WHERE file_id = $1",
+      [id],
+    )
+  ).rows[0];
+  assert.equal(row.release_id, moon);
+  assert.ok(Math.abs(row.raw_score - scored.rawScore) < 1e-4);
   assert.equal(
     (await call("GET", `library/files/${id}/match`)).body.selection.releaseId,
     moon,
   );
+});
+
+test("a decision is refused when the catalog evidence or the file changed since the match", async () => {
+  const id = fileId(DIGITAL);
+  const first = (await call("POST", `library/files/${id}/match`)).body;
+  assert.equal(first.candidates[0].releaseId, v2);
+  // The publisher re-delivers the candidate with a new date: the reviewer has not seen this evidence.
+  await ingest(
+    "seven-seas",
+    "1",
+    volume({
+      productId: "star-harbor-2",
+      title: "Star Harbor Vol. 2",
+      number: "2",
+      isbn: ISBN2,
+      date: "2025-06-01",
+      sourceUrl: "https://publisher.example/star-harbor-2",
+    }) as never,
+    "2026-12-05T00:00:00.000Z",
+  );
+  const catalogChanged = await call(
+    "POST",
+    `library/files/${id}/match/selection`,
+    { releaseId: v2, revision: first.revision },
+    { "idempotency-key": "stale-evidence-0001" },
+  );
+  assert.equal(catalogChanged.status, 409);
+  assert.equal(catalogChanged.body.error, "stale_evidence");
+  // Nothing was written, and the refused key was not kept.
+  assert.equal(
+    (await call("GET", `library/files/${id}/match`)).body.revision,
+    first.revision,
+  );
+  assert.equal(
+    (
+      await pool.query(
+        "SELECT count(*)::int AS n FROM match_idempotency_keys WHERE idempotency_key = 'stale-evidence-0001'",
+      )
+    ).rows[0].n,
+    0,
+  );
+
+  // The file is replaced on disk and rescanned under the same row.
+  const second = (await call("POST", `library/files/${id}/match`)).body;
+  await put(DIGITAL, cbz(5));
+  assert.equal((await scanRoot(root.id)).status, "completed");
+  const after = await pool.query(
+    "SELECT id FROM library_files WHERE root_id = $1 AND relative_path = $2",
+    [root.id, DIGITAL],
+  );
+  assert.equal(after.rows[0].id, id);
+  const fileChanged = await call(
+    "POST",
+    `library/files/${id}/match/rejections`,
+    { releaseId: v2, revision: second.revision },
+  );
+  assert.equal(fileChanged.status, 409);
+  assert.equal(fileChanged.body.error, "stale_evidence");
+  assert.equal(await labelOf(id), undefined);
+});
+
+test("an ISBN finds its release even when no title matches", async () => {
+  const m = (
+    await call("POST", `library/files/${fileId("Quiet Garden v01.cbz")}/match`)
+  ).body;
+  assert.equal(m.candidates[0].releaseId, v2);
+  assert.equal(
+    m.gates.find((g: { id: string }) => g.id === "no-title-conflict").passed,
+    false,
+  );
+  assert.equal(m.decision, "NEEDS_REVIEW");
 });
 
 test("manual selections and field locks persist across a catalog refresh and a rescan", async () => {
@@ -429,14 +580,14 @@ test("manual selections and field locks persist across a catalog refresh and a r
     { "idempotency-key": "omnibus-key-0001" },
   );
   assert.equal(chosen.status, 200);
-  const labels = await pool.query(
-    "SELECT release_id, label, origin FROM match_labels WHERE file_id = $1 ORDER BY label",
-    [id],
+  // One label record: the omnibus selected, every other scored candidate implicitly wrong.
+  const label = await labelOf(id);
+  assert.equal(label.selected_release_id, omnibus);
+  assert.deepEqual(label.rejected_release_ids, []);
+  const labelled = label.candidates.map(
+    (c: { releaseId: string }) => c.releaseId,
   );
-  assert.deepEqual(labels.rows, [
-    { release_id: omnibus, label: "approved", origin: "selection" },
-    { release_id: v1, label: "rejected", origin: "not-chosen" },
-  ]);
+  assert.ok(labelled.includes(omnibus) && labelled.includes(v1));
 
   // Catalog refresh: the publisher re-delivers both releases with a new title and date.
   const later = "2026-12-10T00:00:00.000Z";
@@ -566,7 +717,8 @@ test("calibration on too few labels is recorded, not demonstrated, and cannot be
 });
 
 test("a demonstrated calibration can be activated, gives calibrated confidence, and a threshold change retires it", async () => {
-  // Synthetic labels for 1,600 synthetic file rows, two candidates each, drawn from a known logistic process.
+  // Synthetic labels for 4,000 synthetic file rows, one candidate each, drawn from a known logistic process: the
+  // candidate is selected when right and rejected when wrong.
   const scanId = (
     await pool.query(
       "SELECT id FROM scan_jobs WHERE root_id = $1 ORDER BY started_at LIMIT 1",
@@ -576,35 +728,39 @@ test("a demonstrated calibration can be activated, gives calibrated confidence, 
   await pool.query(
     `INSERT INTO library_files(root_id, relative_path, size_bytes, mtime_ns, archive_status, inspector_version,
                                first_seen_scan_id, last_seen_scan_id)
-     SELECT $1, 'synthetic/label-' || n || '.cbz', 1, 0, 'valid', 2, $2, $2 FROM generate_series(1, 1600) n`,
+     SELECT $1, 'synthetic/label-' || n || '.cbz', 1, 0, 'valid', 2, $2, $2 FROM generate_series(1, 4000) n`,
     [root.id, scanId],
   );
   let seed = 4242;
   const rand = () =>
     (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;
   const labels: Record<string, unknown>[] = [];
-  for (let n = 1; n <= 1600; n++)
-    for (const release of [v1, v2]) {
-      const raw = rand();
-      const p = 1 / (1 + Math.exp(-(-10 + 20 * raw)));
-      labels.push({
-        path: `synthetic/label-${n}.cbz`,
-        release,
-        label: rand() < p ? "approved" : "rejected",
-        raw,
-        features: {
-          rawScore: raw,
-          margin: 0,
-          missingRate: 0,
-          conflicts: 0,
-          sourceQuality: 1,
+  for (let n = 1; n <= 4000; n++) {
+    const raw = rand();
+    const right = rand() < 1 / (1 + Math.exp(-(-10 + 20 * raw)));
+    labels.push({
+      path: `synthetic/label-${n}.cbz`,
+      selected: right ? v1 : null,
+      rejected: right ? [] : [v1],
+      candidates: [
+        {
+          releaseId: v1,
+          features: {
+            rawScore: raw,
+            margin: 0,
+            missingRate: 0,
+            conflicts: 0,
+            sourceQuality: 1,
+          },
         },
-      });
-    }
+      ],
+    });
+  }
   await pool.query(
-    `INSERT INTO match_labels(file_id, release_id, label, origin, policy_version, raw_score, features, created_by)
-     SELECT f.id, x.release, x.label, 'selection', $2, x.raw, x.features, 'test'
-     FROM jsonb_to_recordset($1) x(path text, release uuid, label text, raw float8, features jsonb)
+    `INSERT INTO match_labels(file_id, policy_version, selected_release_id, rejected_release_ids, candidates,
+                              identity_gates_passed, updated_by)
+     SELECT f.id, $2, x.selected, x.rejected, x.candidates, true, 'test'
+     FROM jsonb_to_recordset($1) x(path text, selected uuid, rejected uuid[], candidates jsonb)
      JOIN library_files f ON f.relative_path = x.path AND f.root_id = $3`,
     [JSON.stringify(labels), SCORING_POLICY.version, root.id],
   );
@@ -613,6 +769,11 @@ test("a demonstrated calibration can be activated, gives calibrated confidence, 
   assert.equal(run.body.demonstrated, true, run.body.reasons.join("; "));
   const ev = run.body.evaluation;
   assert.equal(ev.reliability.length, 10);
+  // The false-acceptance rate counts one decision per held-out file, on a split stable across reruns.
+  assert.equal(ev.files, run.body.split.heldOutFiles);
+  assert.equal(run.body.split.seed, SCORING_POLICY.version);
+  const rerun = await call("POST", "matching/calibrations");
+  assert.deepEqual(rerun.body.split, run.body.split);
   assert.ok(ev.interval.upper <= 0.05);
   assert.equal(ev.interval.method, "clopper-pearson");
   const activated = await call(
@@ -660,6 +821,38 @@ test("a demonstrated calibration can be activated, gives calibrated confidence, 
   });
   assert.equal(back.status, 200);
   assert.equal(back.body.threshold, 0.95);
+});
+
+test("a scanner row not yet reconciled is never matched or locked", async () => {
+  const scanId = (
+    await pool.query(
+      "SELECT id FROM scan_jobs WHERE root_id = $1 ORDER BY started_at LIMIT 1",
+      [root.id],
+    )
+  ).rows[0].id;
+  const pending = (
+    await pool.query(
+      `INSERT INTO library_files(root_id, relative_path, size_bytes, mtime_ns, archive_status, inspector_version,
+                                 first_seen_scan_id, last_seen_scan_id, reconciled)
+       VALUES ($1, 'pending/Star Harbor v01.cbz', 1, 0, 'valid', 2, $2, $2, false) RETURNING id`,
+      [root.id, scanId],
+    )
+  ).rows[0].id;
+  const match = await call("POST", `library/files/${pending}/match`);
+  assert.equal(match.status, 409);
+  assert.equal(match.body.error, "file_not_reconciled");
+  const lock = await call("PUT", `library/files/${pending}/locks`, {
+    field: "number",
+    value: "1",
+  });
+  assert.equal(lock.status, 409);
+  assert.equal(lock.body.error, "file_not_reconciled");
+  const rows = await pool.query(
+    "SELECT (SELECT count(*)::int FROM file_matches WHERE file_id = $1) + (SELECT count(*)::int FROM field_overrides WHERE entity_id = $1) AS n",
+    [pending],
+  );
+  assert.equal(rows.rows[0].n, 0);
+  await pool.query("DELETE FROM library_files WHERE id = $1", [pending]);
 });
 
 test("no file was approved automatically, and manual ownership is untouched", async () => {

@@ -28,11 +28,13 @@ import {
 import {
   calibrate,
   clopperPearson,
+  decisionOf,
   evaluate,
+  examplesOf,
   fitLogistic,
   splitHeldOut,
   type CalibrationModel,
-  type LabeledExample,
+  type LabeledFile,
 } from "../packages/matching/calibration.ts";
 
 // MANGA-008 fixture cases (spec section 7) on synthetic catalog records and file evidence. No file or network access.
@@ -944,78 +946,212 @@ test("Clopper-Pearson intervals match reference values", () => {
   assert.deepEqual(clopperPearson(0, 0), { lower: 0, upper: 1 });
 });
 
-/** Synthetic labels drawn from a known logistic process, with a deterministic generator. */
-function synthetic(n: number, seed: number): LabeledExample[] {
+/** A deterministic generator for synthetic data. */
+function generator(seed: number) {
   let s = seed;
-  const rand = () => (s = (s * 1103515245 + 12345) % 2147483648) / 2147483648;
+  return () => (s = (s * 1103515245 + 12345) % 2147483648) / 2147483648;
+}
+
+const features = (rawScore: number, sourceQuality = 1) => ({
+  rawScore,
+  margin: 0,
+  missingRate: 0,
+  conflicts: 0,
+  sourceQuality,
+});
+
+/**
+ * Synthetic labeled files from a known logistic process: one candidate per file, right with probability
+ * sigmoid(-10 + 20 * raw). A right candidate is selected; a wrong one is rejected.
+ */
+function syntheticFiles(n: number, seed: number): LabeledFile[] {
+  const rand = generator(seed);
   return Array.from({ length: n }, (_, i) => {
     const raw = rand();
-    const margin = (rand() - 0.3) * raw;
-    const p = 1 / (1 + Math.exp(-(-9 + 14 * raw + 6 * margin)));
-    const label = rand() < p ? 1 : 0;
+    const right = rand() < 1 / (1 + Math.exp(-(-10 + 20 * raw)));
     return {
-      id: `ex-${i}`,
-      splitKey: `file-${Math.floor(i / 2)}`,
-      label: label as 0 | 1,
-      features: {
-        rawScore: raw,
-        margin,
-        missingRate: 0.2,
-        conflicts: 0,
-        sourceQuality: 1,
-      },
+      fileId: `file-${i}`,
+      candidates: [{ releaseId: "r1", features: features(raw) }],
+      selectedReleaseId: right ? "r1" : null,
+      rejectedReleaseIds: right ? [] : ["r1"],
+      identityGatesPassed: true,
       groups: i % 5 === 0 ? ["omnibus"] : [],
     };
   });
 }
 
-test("the held-out split is deterministic and keeps one file's labels together", () => {
-  const ex = synthetic(400, 7);
-  const a = splitHeldOut(ex, { fraction: 0.3, seed: "s" });
-  const b = splitHeldOut(ex, { fraction: 0.3, seed: "s" });
+const constantModel = (p: number): CalibrationModel => ({
+  kind: "logistic",
+  policyVersion: SCORING_POLICY.version,
+  featureNames: [
+    "rawScore",
+    "margin",
+    "missingRate",
+    "conflicts",
+    "sourceQuality",
+  ],
+  weights: [0, 0, 0, 0, 0],
+  bias: Math.log(p / (1 - p)),
+});
+
+test("candidate-level examples: a selection labels every candidate, a rejection only itself", () => {
+  const base = {
+    candidates: [
+      { releaseId: "a", features: features(0.9) },
+      { releaseId: "b", features: features(0.5) },
+      { releaseId: "c", features: features(0.2) },
+    ],
+    identityGatesPassed: true,
+    groups: [],
+  };
+  const selected = examplesOf({
+    ...base,
+    fileId: "f1",
+    selectedReleaseId: "b",
+    rejectedReleaseIds: [],
+  });
   assert.deepEqual(
-    a.heldOut.map((e) => e.id),
-    b.heldOut.map((e) => e.id),
+    selected.map((e) => [e.id, e.label]),
+    [
+      ["f1:a", 0],
+      ["f1:b", 1],
+      ["f1:c", 0],
+    ],
   );
-  const heldKeys = new Set(a.heldOut.map((e) => e.splitKey));
-  assert.ok(a.train.every((e) => !heldKeys.has(e.splitKey)));
-  assert.ok(
-    a.heldOut.length > 80 && a.heldOut.length < 160,
-    String(a.heldOut.length),
+  assert.equal(selected.filter((e) => e.label === 1).length, 1);
+  const rejectedOnly = examplesOf({
+    ...base,
+    fileId: "f2",
+    selectedReleaseId: null,
+    rejectedReleaseIds: ["a"],
+  });
+  assert.deepEqual(
+    rejectedOnly.map((e) => [e.id, e.label]),
+    [["f2:a", 0]],
   );
 });
 
-test("calibration with too little evidence stays undemonstrated and auto-approval stays off", () => {
-  const run = calibrate(synthetic(40, 3), {
+test("the held-out split is by file and stable across reruns with the default seed", () => {
+  const files = syntheticFiles(600, 7);
+  const a = splitHeldOut(files, {
+    fraction: 0.3,
+    seed: SCORING_POLICY.version,
+  });
+  const b = splitHeldOut([...files].reverse(), {
+    fraction: 0.3,
+    seed: SCORING_POLICY.version,
+  });
+  assert.deepEqual(
+    a.heldOut.map((f) => f.fileId).sort(),
+    b.heldOut.map((f) => f.fileId).sort(),
+  );
+  assert.ok(
+    a.heldOut.length > 120 && a.heldOut.length < 240,
+    String(a.heldOut.length),
+  );
+  const first = calibrate(files, {
     policyVersion: SCORING_POLICY.version,
     threshold: 0.95,
-    seed: "x",
+  });
+  const second = calibrate(files, {
+    policyVersion: SCORING_POLICY.version,
+    threshold: 0.95,
+  });
+  assert.equal(first.split.seed, SCORING_POLICY.version);
+  assert.deepEqual(first.split, second.split);
+  assert.deepEqual(first.evaluation, second.evaluation);
+});
+
+test("evaluation counts one runtime decision per held-out file", () => {
+  const model: CalibrationModel = {
+    ...constantModel(0.5),
+    // Confidence follows source quality: 0.999 for an authoritative candidate, 0.001 otherwise.
+    weights: [0, 0, 0, 0, 2 * Math.log(999)],
+    bias: -Math.log(999),
+  };
+  const file = (fileId: string, over: Partial<LabeledFile>): LabeledFile => ({
+    fileId,
+    candidates: [{ releaseId: "a", features: features(0.9) }],
+    selectedReleaseId: "a",
+    rejectedReleaseIds: [],
+    identityGatesPassed: true,
+    groups: [],
+    ...over,
+  });
+  const ev = evaluate(
+    model,
+    [
+      // Accepted and right.
+      file("one", {}),
+      // Two confident candidates: the strongest alternative blocks it, though both pass the threshold.
+      file("two", {
+        candidates: [
+          { releaseId: "a", features: features(0.9) },
+          { releaseId: "b", features: features(0.8) },
+        ],
+      }),
+      // The alternative that blocks is the third by raw score, not the second.
+      file("three", {
+        candidates: [
+          { releaseId: "a", features: features(0.9) },
+          { releaseId: "b", features: features(0.8, 0) },
+          { releaseId: "c", features: features(0.7) },
+        ],
+      }),
+      // Identity gates failed at labeling time: never accepted.
+      file("gated", { identityGatesPassed: false }),
+      // Accepted and wrong: the user selected another release.
+      file("wrong", {
+        candidates: [
+          { releaseId: "a", features: features(0.9) },
+          { releaseId: "b", features: features(0.1, 0) },
+        ],
+        selectedReleaseId: "b",
+      }),
+      // Top candidate neither selected nor rejected: no known outcome, not counted.
+      file("unknown", { selectedReleaseId: null, rejectedReleaseIds: ["z"] }),
+    ],
+    0.95,
+  );
+  assert.equal(ev.files, 5);
+  assert.equal(ev.accepted, 2);
+  assert.equal(ev.falseAcceptances, 1);
+  assert.deepEqual(
+    ev.errors.map((e) => e.fileId),
+    ["wrong"],
+  );
+  assert.equal(ev.falseRejections, 3);
+  assert.equal(decisionOf(model, file("x", {}), 0.95).accepted, true);
+});
+
+test("calibration with too little evidence stays undemonstrated and auto-approval stays off", () => {
+  const run = calibrate(syntheticFiles(40, 3), {
+    policyVersion: SCORING_POLICY.version,
+    threshold: 0.95,
   });
   assert.equal(run.demonstrated, false);
   assert.ok(run.reasons.some((r) => /training split/.test(r)));
+  assert.ok(run.reasons.some((r) => /held-out split/.test(r)));
   const none = calibrate([], {
     policyVersion: SCORING_POLICY.version,
     threshold: 0.95,
-    seed: "x",
   });
   assert.equal(none.model, null);
   assert.equal(none.demonstrated, false);
 });
 
-test("calibration on plentiful well-separated labels reports reliability, FAR and an interval", () => {
-  const run = calibrate(synthetic(6000, 11), {
+test("calibration reports reliability, a per-file false-acceptance rate with an interval, and groups", () => {
+  const run = calibrate(syntheticFiles(4000, 11), {
     policyVersion: SCORING_POLICY.version,
     threshold: 0.95,
-    seed: "y",
   });
-  assert.ok(run.model);
   const ev = run.evaluation!;
   assert.equal(ev.reliability.length, 10);
   assert.equal(
     ev.reliability.reduce((s, b) => s + b.count, 0),
     ev.examples,
   );
-  assert.ok(ev.ece! < 0.05, String(ev.ece));
+  assert.equal(ev.examples, ev.files); // one candidate per file here
   assert.ok(ev.accepted >= 60, String(ev.accepted));
   assert.ok(
     ev.interval &&
@@ -1023,58 +1159,154 @@ test("calibration on plentiful well-separated labels reports reliability, FAR an
       ev.rate! <= ev.interval.upper,
   );
   assert.ok(ev.groups.some((g) => g.group === "omnibus"));
-  assert.equal(
-    run.demonstrated,
-    ev.interval!.upper <= 0.05 && run.reasons.length === 0,
-  );
-  if (!run.demonstrated) assert.ok(run.reasons.length > 0);
-});
-
-test("an overconfident model fails evaluation", () => {
-  const ex = synthetic(3000, 5);
-  const fitted = fitLogistic(ex, SCORING_POLICY.version);
-  const overconfident: CalibrationModel = { ...fitted, bias: fitted.bias + 4 };
-  const ev = evaluate(overconfident, ex, 0.95);
-  assert.ok(ev.ece! > 0.05);
-  assert.ok(ev.rate! > 0.05);
-  assert.ok(ev.errors.length === ev.falseAcceptances && ev.errors.length > 0);
-});
-
-test("a demonstrated calibration requires the interval's upper bound within 1 - threshold", () => {
-  // A logistic process with a clear high-confidence region: the requirement can be met with enough data.
-  let seed = 99;
-  const rand = () =>
-    (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;
-  const ex: LabeledExample[] = Array.from({ length: 4000 }, (_, i) => {
-    const raw = rand();
-    const p = 1 / (1 + Math.exp(-(-10 + 20 * raw)));
-    return {
-      id: `d-${i}`,
-      splitKey: `d-${i}`,
-      label: (rand() < p ? 1 : 0) as 0 | 1,
-      features: {
-        rawScore: raw,
-        margin: 0,
-        missingRate: 0,
-        conflicts: 0,
-        sourceQuality: 1,
-      },
-      groups: [],
-    };
-  });
-  const run = calibrate(ex, {
-    policyVersion: SCORING_POLICY.version,
-    threshold: 0.95,
-    seed: "z",
-  });
   assert.equal(run.demonstrated, true, run.reasons.join("; "));
-  assert.ok(run.evaluation!.interval!.upper <= 0.05);
-  // The same evidence at 0.999 needs a far tighter bound than this many examples can show.
-  const strict = calibrate(ex, {
+  // The same evidence at 0.999 needs a far tighter bound than this many files can show.
+  const strict = calibrate(syntheticFiles(4000, 11), {
     policyVersion: SCORING_POLICY.version,
     threshold: 0.999,
-    seed: "z",
   });
   assert.equal(strict.demonstrated, false);
   assert.ok(strict.reasons.length > 0);
+});
+
+test("an overconfident model fails evaluation", () => {
+  const files = syntheticFiles(3000, 5);
+  const fitted = fitLogistic(files.flatMap(examplesOf), SCORING_POLICY.version);
+  const ev = evaluate({ ...fitted, bias: fitted.bias + 4 }, files, 0.95);
+  assert.ok(ev.ece! > 0.05);
+  assert.ok(ev.rate! > 0.05);
+  assert.equal(ev.errors.length, ev.falseAcceptances);
+});
+
+// ---- Review regressions (PR #17) ----
+
+test("gates compare full-precision confidence: 0.94996 does not reach 0.95", () => {
+  const e = file(
+    "Star Harbor/Star Harbor v01.cbz",
+    { Series: "Star Harbor", Number: "1" },
+    { gtin: ISBN.a1 },
+  );
+  const r = matchFile(
+    e,
+    [release({ isbn13: ISBN.a1 })],
+    ctx({
+      calibration: constantModel(0.94996),
+      importPlan: { validated: true, note: "plan" },
+    }),
+  );
+  assert.ok(Math.abs(r.candidates[0].calibratedConfidence! - 0.94996) < 1e-9);
+  assert.equal(gate(r, "calibrated-confidence").passed, false);
+  assert.equal(r.decision, "NEEDS_REVIEW");
+});
+
+test("the margin gate checks the strongest alternative, not the second by raw score", () => {
+  const model: CalibrationModel = {
+    ...constantModel(0.5),
+    weights: [0, 0, 0, 0, 2 * Math.log(399)],
+    bias: -Math.log(399),
+  };
+  const e = file(
+    "Star Harbor/Star Harbor v01.cbz",
+    { Series: "Star Harbor", Number: "1" },
+    { gtin: ISBN.a1 },
+  );
+  const r = matchFile(
+    e,
+    [
+      release({ isbn13: ISBN.a1 }),
+      release({ numberLabel: "2", authoritative: false, source: "manual" }),
+      release({
+        seriesTitle: "Moon Port",
+        workTitle: "Moon Port",
+        numberLabel: "5",
+      }),
+    ],
+    ctx({ calibration: model, importPlan: { validated: true, note: "plan" } }),
+  );
+  assert.equal(r.candidates[1].candidate.authoritative, false);
+  assert.ok(r.candidates[1].calibratedConfidence! < 0.05);
+  assert.ok(r.candidates[2].calibratedConfidence! > 0.95);
+  assert.equal(gate(r, "candidate-margin").passed, false);
+  assert.equal(r.decision, "NEEDS_REVIEW");
+});
+
+test("the exact-ISBN rule needs the file to state a special edition", () => {
+  const omnibus = release({
+    editionLabel: "omnibus",
+    title: "Star Harbor Omnibus, Vol. 1",
+    isbn13: ISBN.omni,
+  });
+  const silent = matchFile(
+    file(
+      "Star Harbor v01.cbz",
+      { Series: "Star Harbor", Number: "1" },
+      { gtin: ISBN.omni },
+    ),
+    [omnibus],
+    ruleCtx(),
+  );
+  assert.equal(silent.decision, "NEEDS_REVIEW");
+  assert.ok(
+    silent.reasons.some((x) =>
+      /does not state the candidate's edition/.test(x),
+    ),
+    silent.reasons.join(" | "),
+  );
+  const stated = matchFile(
+    file(
+      "Star Harbor Omnibus v01.cbz",
+      { Series: "Star Harbor", Number: "1" },
+      { gtin: ISBN.omni },
+    ),
+    [omnibus],
+    ruleCtx(),
+  );
+  assert.equal(stated.decision, "AUTO_APPROVED");
+});
+
+test("an edition lock keeps format words: a locked standard digital file still conflicts with print", () => {
+  const e = file("Star Harbor v01 (Digital).cbz", null, {
+    locks: { edition: "standard" },
+  });
+  assert.deepEqual(
+    e.formats.map((f) => f.value),
+    ["digital"],
+  );
+  const r = matchFile(e, [release({ format: "print" })], ruleCtx());
+  assert.equal(gate(r, "no-edition-conflict").passed, false);
+});
+
+test("two ISBNs in a file conflict even when the candidate has no ISBN", () => {
+  const e = file("Star Harbor v01.cbz", {
+    Series: "Star Harbor",
+    Number: "1",
+    Notes: `${ISBN.a1} ${ISBN.other}`,
+  });
+  const r = matchFile(e, [release({ isbn13: null })], ruleCtx());
+  assert.equal(gate(r, "no-isbn-conflict").passed, false);
+});
+
+test("a matching imprint does not mask a contradicting publisher", () => {
+  const e = file("Star Harbor v01.cbz", {
+    Series: "Star Harbor",
+    Number: "1",
+    Publisher: "Seven Seas",
+    Imprint: "Kodansha",
+  });
+  const r = matchFile(e, [release({ publisher: "Kodansha USA" })], ruleCtx());
+  assert.equal(gate(r, "no-publisher-conflict").passed, false);
+  const imprintOnly = matchFile(
+    file("Star Harbor v01.cbz", {
+      Series: "Star Harbor",
+      Number: "1",
+      Imprint: "Kodansha",
+    }),
+    [release({ publisher: "Kodansha USA" })],
+    ruleCtx(),
+  );
+  assert.equal(
+    imprintOnly.candidates[0].features.find((f) => f.signal === "publisher")!
+      .outcome,
+    "match",
+  );
 });

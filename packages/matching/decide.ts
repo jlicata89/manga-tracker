@@ -8,6 +8,7 @@ import {
 } from "./calibration.ts";
 import type { FileEvidence } from "./evidence.ts";
 import {
+  candidateEditionTypes,
   rankCandidates,
   SCORING_POLICY,
   type CatalogCandidate,
@@ -115,20 +116,24 @@ export function evaluateGates(
       `calibrated confidence ${top.calibratedConfidence.toFixed(4)} against threshold ${ctx.threshold}`,
     );
 
-  const runnerUp = ranked.find((_, i) => i !== index);
+  // The strongest alternative, by calibrated confidence: not merely the second candidate by raw score.
+  const alternatives = ranked
+    .filter((_, i) => i !== index)
+    .map((r) => r.calibratedConfidence ?? 1);
   if (top.calibratedConfidence === null)
     gate(
       "candidate-margin",
       false,
       "the ambiguity margin needs a demonstrated calibration",
     );
-  else if (!runnerUp) gate("candidate-margin", true, "no other candidate");
+  else if (!alternatives.length)
+    gate("candidate-margin", true, "no other candidate");
   else {
-    const other = runnerUp.calibratedConfidence ?? 1;
+    const strongest = Math.max(...alternatives);
     gate(
       "candidate-margin",
-      other <= 1 - ctx.threshold,
-      `runner-up calibrated confidence ${other.toFixed(4)} must be at most ${(1 - ctx.threshold).toFixed(4)}`,
+      strongest <= 1 - ctx.threshold,
+      `strongest alternative's calibrated confidence ${strongest.toFixed(4)} must be at most ${(1 - ctx.threshold).toFixed(4)}`,
     );
   }
 
@@ -199,10 +204,33 @@ export function evaluateGates(
   return gates;
 }
 
+/** The gates about identity. Calibration evaluation applies these, with the threshold and margin, per held-out file. */
+export const IDENTITY_GATES: readonly GateId[] = [
+  "no-isbn-conflict",
+  "no-title-conflict",
+  "no-number-conflict",
+  "no-publisher-conflict",
+  "no-language-conflict",
+  "no-edition-conflict",
+  "no-source-conflict",
+  "volume-identifiable",
+  "authoritative-identity",
+];
+
+/**
+ * Positive edition evidence: the file states exactly the candidate's edition types. A special edition (omnibus,
+ * deluxe...) must be named by the file; a standard edition must not be contradicted by any edition word.
+ */
+export function editionConfirmed(e: FileEvidence, c: CatalogCandidate) {
+  const want = new Set(candidateEditionTypes(c));
+  const have = new Set(e.editionTypes.map((t) => t.value));
+  return want.size === have.size && [...want].every((t) => have.has(t));
+}
+
 /**
  * The narrow deterministic rule: exactly one valid ISBN in the file, equal to the ISBN of an authoritative
- * publisher release no other catalog release shares, with an agreeing volume number and no conflict of any kind,
- * and every gate other than calibration and margin passing. It applies only when the owner has enabled it.
+ * publisher release no other catalog release shares, with an agreeing volume number, the file stating the
+ * candidate's edition, no conflict of any kind, and every gate other than calibration and margin passing. It applies only when the owner has enabled it.
  */
 export function exactIsbnRuleHolds(
   e: FileEvidence,
@@ -226,6 +254,10 @@ export function exactIsbnRuleHolds(
     [c.isbnSharedWith === 0, "another catalog release has the same ISBN"],
     [c.authoritative, "the candidate's ISBN is not from a publisher source"],
     [top.conflicts.length === 0, "the candidate has conflicts"],
+    [
+      editionConfirmed(e, c),
+      "the file does not state the candidate's edition (an ISBN alone does not confirm an omnibus or special edition)",
+    ],
   ];
   for (const g of gates)
     if (g.id !== "calibrated-confidence" && g.id !== "candidate-margin")
@@ -256,9 +288,9 @@ export function matchFile(
   const ranked: RankedCandidate[] = scored.map((s, i) => ({
     ...s,
     rank: i + 1,
+    // Full precision: gates compare the exact probability; only display text is rounded.
     calibratedConfidence: model
-      ? Math.round(predict(model, calibrationFeatures(scored, i)) * 10000) /
-        10000
+      ? predict(model, calibrationFeatures(scored, i))
       : null,
   }));
   const shownCandidates = ranked.slice(0, MAX_CANDIDATES);

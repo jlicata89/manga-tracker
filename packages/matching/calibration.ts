@@ -38,12 +38,26 @@ export function calibrationFeatures(
   };
 }
 
+/** One candidate-level training example: was this candidate the file's right release? */
 export interface LabeledExample {
   id: string;
-  /** Examples sharing a key (labels of one file) always land on the same side of the split. */
-  splitKey: string;
   label: 0 | 1;
   features: CalibrationFeatures;
+}
+
+/**
+ * The review outcome of one file, with the full raw-ranked candidate list the scorer produced at the time. It holds at
+ * most one approved release, so correcting a selection replaces the earlier approval instead of adding a second one.
+ */
+export interface LabeledFile {
+  fileId: string;
+  /** Candidates in raw-score order, as the runtime decision sees them. */
+  candidates: { releaseId: string; features: CalibrationFeatures }[];
+  /** The release the user selected, or null when the user only rejected candidates. */
+  selectedReleaseId: string | null;
+  rejectedReleaseIds: string[];
+  /** Whether the top candidate passed every identity gate (decide.ts IDENTITY_GATES) when the file was labeled. */
+  identityGatesPassed: boolean;
   /** Reporting groups such as "omnibus", "ambiguous" or "no-isbn"; each gets its own false-acceptance rate. */
   groups: string[];
 }
@@ -66,20 +80,65 @@ export function predict(model: CalibrationModel, f: CalibrationFeatures) {
   );
 }
 
-/** Deterministic split by hashing each example's split key with the seed. */
+/**
+ * Candidate-level examples of a file. With a selection, every candidate is labeled (exactly one release is right);
+ * without one, only the rejected candidates are known, and they are negatives.
+ */
+export function examplesOf(file: LabeledFile): LabeledExample[] {
+  return file.candidates.flatMap((c) => {
+    const label: 0 | 1 | null =
+      file.selectedReleaseId !== null
+        ? c.releaseId === file.selectedReleaseId
+          ? 1
+          : 0
+        : file.rejectedReleaseIds.includes(c.releaseId)
+          ? 0
+          : null;
+    return label === null
+      ? []
+      : [{ id: `${file.fileId}:${c.releaseId}`, label, features: c.features }];
+  });
+}
+
+/**
+ * Deterministic split by file. The seed defaults to the scoring-policy version, so a file stays on the same side of
+ * the split across reruns and a held-out file is never later used for training.
+ */
 export function splitHeldOut(
-  examples: LabeledExample[],
+  files: LabeledFile[],
   options: { fraction: number; seed: string },
 ) {
-  const train: LabeledExample[] = [];
-  const heldOut: LabeledExample[] = [];
-  for (const e of examples) {
+  const train: LabeledFile[] = [];
+  const heldOut: LabeledFile[] = [];
+  for (const f of files) {
     const h = createHash("sha256")
-      .update(`${options.seed}:${e.splitKey}`)
+      .update(`${options.seed}:${f.fileId}`)
       .digest();
-    (h.readUInt32BE(0) / 2 ** 32 < options.fraction ? heldOut : train).push(e);
+    (h.readUInt32BE(0) / 2 ** 32 < options.fraction ? heldOut : train).push(f);
   }
   return { train, heldOut };
+}
+
+/**
+ * The runtime decision for one file under a model (decide.ts): the top raw-ranked candidate is accepted when its
+ * identity gates pass, its confidence reaches the threshold and the strongest alternative is at most 1 - threshold.
+ */
+export function decisionOf(
+  model: CalibrationModel,
+  file: LabeledFile,
+  threshold: number,
+) {
+  const p = file.candidates.map((c) => predict(model, c.features));
+  if (!p.length) return { accepted: false, top: null, confidence: null };
+  const strongest = p.length > 1 ? Math.max(...p.slice(1)) : 0;
+  return {
+    accepted:
+      file.identityGatesPassed &&
+      p[0] >= threshold &&
+      strongest <= 1 - threshold,
+    top: file.candidates[0].releaseId,
+    confidence: p[0],
+  };
 }
 
 function solve(a: number[][], b: number[]): number[] {
@@ -186,7 +245,9 @@ export interface ReliabilityBin {
 }
 
 export interface RateWithInterval {
+  /** Held-out files the runtime decision would approve automatically. */
   accepted: number;
+  /** Of those, files whose top candidate was not the right release. */
   falseAcceptances: number;
   rate: number | null;
   interval: {
@@ -199,6 +260,9 @@ export interface RateWithInterval {
 
 export interface Evaluation extends RateWithInterval {
   threshold: number;
+  /** Held-out files whose top candidate's correctness is known (a selection, or the top candidate rejected). */
+  files: number;
+  /** Candidate-level held-out examples behind the reliability data. */
   examples: number;
   positives: number;
   negatives: number;
@@ -206,10 +270,16 @@ export interface Evaluation extends RateWithInterval {
   /** Expected calibration error over the ten bins. */
   ece: number | null;
   reliability: ReliabilityBin[];
+  /** Held-out files whose top candidate was right but which the decision would send to review. */
   falseRejections: number;
   groups: ({ group: string } & RateWithInterval)[];
   /** Held-out false acceptances, for error analysis. */
-  errors: { id: string; predicted: number; groups: string[] }[];
+  errors: {
+    fileId: string;
+    releaseId: string;
+    confidence: number;
+    groups: string[];
+  }[];
 }
 
 function rate(accepted: number, falseAcceptances: number): RateWithInterval {
@@ -224,12 +294,26 @@ function rate(accepted: number, falseAcceptances: number): RateWithInterval {
   };
 }
 
+/** Whether the top candidate of a labeled file is known right (true), known wrong (false) or unknown (null). */
+function topCorrect(file: LabeledFile): boolean | null {
+  const top = file.candidates[0]?.releaseId;
+  if (top === undefined) return null;
+  if (file.selectedReleaseId !== null) return top === file.selectedReleaseId;
+  return file.rejectedReleaseIds.includes(top) ? false : null;
+}
+
+/**
+ * Evaluates a model on held-out files. Reliability, Brier score and ECE describe the candidate-level probabilities.
+ * The false-acceptance rate and its interval count one runtime decision per file, so the trials are files and labels
+ * of one file never count as independent trials.
+ */
 export function evaluate(
   model: CalibrationModel,
-  heldOut: LabeledExample[],
+  heldOut: LabeledFile[],
   threshold: number,
 ): Evaluation {
-  const scored = heldOut.map((e) => ({ e, p: predict(model, e.features) }));
+  const examples = heldOut.flatMap(examplesOf);
+  const scored = examples.map((e) => ({ e, p: predict(model, e.features) }));
   const bins: ReliabilityBin[] = Array.from({ length: 10 }, (_, i) => ({
     lower: i / 10,
     upper: (i + 1) / 10,
@@ -252,14 +336,22 @@ export function evaluate(
     ece +=
       (b.count / scored.length) * Math.abs(b.meanPredicted - b.observedRate);
   });
-  const accepted = scored.filter((s) => s.p >= threshold);
-  const errors = accepted.filter((s) => s.e.label === 0);
-  const groupNames = [...new Set(heldOut.flatMap((e) => e.groups))].sort();
+
+  const decided = heldOut.flatMap((file) => {
+    const correct = topCorrect(file);
+    return correct === null
+      ? []
+      : [{ file, correct, decision: decisionOf(model, file, threshold) }];
+  });
+  const accepted = decided.filter((d) => d.decision.accepted);
+  const errors = accepted.filter((d) => !d.correct);
+  const groupNames = [...new Set(decided.flatMap((d) => d.file.groups))].sort();
   return {
     threshold,
+    files: decided.length,
     examples: scored.length,
-    positives: heldOut.filter((e) => e.label === 1).length,
-    negatives: heldOut.filter((e) => e.label === 0).length,
+    positives: examples.filter((e) => e.label === 1).length,
+    negatives: examples.filter((e) => e.label === 0).length,
     brier: scored.length
       ? scored.reduce((s, { e, p }) => s + (p - e.label) ** 2, 0) /
         scored.length
@@ -267,19 +359,20 @@ export function evaluate(
     ece: scored.length ? ece : null,
     reliability: bins,
     ...rate(accepted.length, errors.length),
-    falseRejections: scored.filter((s) => s.p < threshold && s.e.label === 1)
+    falseRejections: decided.filter((d) => d.correct && !d.decision.accepted)
       .length,
     groups: groupNames.map((group) => {
-      const inGroup = accepted.filter((s) => s.e.groups.includes(group));
+      const inGroup = accepted.filter((d) => d.file.groups.includes(group));
       return {
         group,
-        ...rate(inGroup.length, inGroup.filter((s) => s.e.label === 0).length),
+        ...rate(inGroup.length, inGroup.filter((d) => !d.correct).length),
       };
     }),
-    errors: errors.map((s) => ({
-      id: s.e.id,
-      predicted: s.p,
-      groups: s.e.groups,
+    errors: errors.map((d) => ({
+      fileId: d.file.fileId,
+      releaseId: d.decision.top!,
+      confidence: d.decision.confidence!,
+      groups: d.file.groups,
     })),
   };
 }
@@ -288,8 +381,10 @@ export function evaluate(
 export const CALIBRATION_REQUIREMENTS = {
   minTraining: 200,
   minTrainingPerLabel: 50,
-  minHeldOut: 100,
-  minHeldOutPerLabel: 25,
+  /** Held-out files whose top candidate's correctness is known. */
+  minHeldOutFiles: 100,
+  minHeldOutPerOutcome: 25,
+  /** Held-out files the runtime decision accepts. */
   minAccepted: 60,
   maxEce: 0.05,
 } as const;
@@ -297,7 +392,13 @@ export const CALIBRATION_REQUIREMENTS = {
 export interface CalibrationRun {
   policyVersion: string;
   threshold: number;
-  split: { seed: string; fraction: number; train: number; heldOut: number };
+  split: {
+    seed: string;
+    fraction: number;
+    trainFiles: number;
+    heldOutFiles: number;
+    trainExamples: number;
+  };
   model: CalibrationModel | null;
   evaluation: Evaluation | null;
   demonstrated: boolean;
@@ -305,72 +406,78 @@ export interface CalibrationRun {
 }
 
 /**
- * Fits on the training split and evaluates on the held-out split. `demonstrated` requires enough data on both
- * sides, the upper bound of the 95% interval of the false-acceptance rate at the threshold no higher than
- * 1 − threshold, every reported group's observed rate within that bound, and a small calibration error.
+ * Fits on the training files and evaluates on the held-out files. `demonstrated` requires enough data on both sides,
+ * at least `minAccepted` held-out files accepted by the runtime decision, the upper bound of the 95% interval of their
+ * false-acceptance rate no higher than 1 - threshold, every reported group's observed rate within that bound, and a
+ * small calibration error.
  */
 export function calibrate(
-  examples: LabeledExample[],
+  files: LabeledFile[],
   options: {
     policyVersion: string;
     threshold: number;
-    seed: string;
+    seed?: string;
     fraction?: number;
   },
 ): CalibrationRun {
   const fraction = options.fraction ?? 0.3;
+  const seed = options.seed ?? options.policyVersion;
   const req = CALIBRATION_REQUIREMENTS;
-  const { train, heldOut } = splitHeldOut(examples, {
-    fraction,
-    seed: options.seed,
-  });
+  const { train, heldOut } = splitHeldOut(files, { fraction, seed });
+  const trainExamples = train.flatMap(examplesOf);
   const run: CalibrationRun = {
     policyVersion: options.policyVersion,
     threshold: options.threshold,
     split: {
-      seed: options.seed,
+      seed,
       fraction,
-      train: train.length,
-      heldOut: heldOut.length,
+      trainFiles: train.length,
+      heldOutFiles: heldOut.length,
+      trainExamples: trainExamples.length,
     },
     model: null,
     evaluation: null,
     demonstrated: false,
     reasons: [],
   };
-  const count = (list: LabeledExample[], label: 0 | 1) =>
-    list.filter((e) => e.label === label).length;
+  const count = (label: 0 | 1) =>
+    trainExamples.filter((e) => e.label === label).length;
   if (
-    train.length < req.minTraining ||
-    count(train, 1) < req.minTrainingPerLabel ||
-    count(train, 0) < req.minTrainingPerLabel
+    trainExamples.length < req.minTraining ||
+    count(1) < req.minTrainingPerLabel ||
+    count(0) < req.minTrainingPerLabel
   )
     run.reasons.push(
-      `training split has ${train.length} examples (${count(train, 1)} approvals, ${count(train, 0)} rejections); needs ${req.minTraining} with ${req.minTrainingPerLabel} of each`,
+      `training split has ${trainExamples.length} labeled candidates (${count(1)} right, ${count(0)} wrong); needs ${req.minTraining} with ${req.minTrainingPerLabel} of each`,
     );
+  const outcomes = heldOut
+    .map(topCorrect)
+    .filter((c): c is boolean => c !== null);
+  const right = outcomes.filter(Boolean).length;
+  const wrong = outcomes.length - right;
   if (
-    heldOut.length < req.minHeldOut ||
-    count(heldOut, 1) < req.minHeldOutPerLabel ||
-    count(heldOut, 0) < req.minHeldOutPerLabel
+    outcomes.length < req.minHeldOutFiles ||
+    right < req.minHeldOutPerOutcome ||
+    wrong < req.minHeldOutPerOutcome
   )
     run.reasons.push(
-      `held-out split has ${heldOut.length} examples (${count(heldOut, 1)} approvals, ${count(heldOut, 0)} rejections); needs ${req.minHeldOut} with ${req.minHeldOutPerLabel} of each`,
+      `held-out split has ${outcomes.length} files with a known outcome (${right} top candidates right, ${wrong} wrong); needs ${req.minHeldOutFiles} with ${req.minHeldOutPerOutcome} of each`,
     );
-  if (!count(train, 1) || !count(train, 0)) {
+  if (!count(1) || !count(0)) {
     run.reasons.push("both approvals and rejections are needed to fit a model");
     return run;
   }
-  run.model = fitLogistic(train, options.policyVersion);
+  run.model = fitLogistic(trainExamples, options.policyVersion);
   const ev = evaluate(run.model, heldOut, options.threshold);
   run.evaluation = ev;
   const allowed = 1 - options.threshold;
   if (ev.accepted < req.minAccepted)
     run.reasons.push(
-      `${ev.accepted} held-out examples reach the threshold; needs ${req.minAccepted}`,
+      `${ev.accepted} held-out files would be approved automatically; needs ${req.minAccepted}`,
     );
   if (ev.interval && ev.interval.upper > allowed + 1e-12)
     run.reasons.push(
-      `false-acceptance rate ${ev.falseAcceptances}/${ev.accepted}, 95% upper bound ${ev.interval.upper.toFixed(4)} exceeds ${allowed.toFixed(4)}`,
+      `false-acceptance rate ${ev.falseAcceptances}/${ev.accepted} files, 95% upper bound ${ev.interval.upper.toFixed(4)} exceeds ${allowed.toFixed(4)}`,
     );
   if (ev.ece === null || ev.ece > req.maxEce)
     run.reasons.push(

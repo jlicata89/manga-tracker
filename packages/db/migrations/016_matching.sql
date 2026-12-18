@@ -43,7 +43,9 @@ CREATE TABLE matching_settings (
 INSERT INTO matching_settings DEFAULT VALUES;
 
 -- The latest matching result of each file: candidates, scores, evidence, gates and explanation. `revision` is the
--- token a selection must quote, so a decision made on a stale result is refused.
+-- token a selection must quote, and `evidence_fingerprint` hashes the file's bytes and metadata, its locks and the
+-- catalog evidence of its candidates: a decision is refused when either no longer matches what was reviewed.
+-- Only reconciled scanner rows are matched (the scanner deletes unreconciled rows when it settles a move).
 CREATE TABLE file_matches (
   file_id uuid PRIMARY KEY REFERENCES library_files,
   status text NOT NULL CHECK (status IN ('needs-review', 'auto-approved', 'approved')),
@@ -55,6 +57,7 @@ CREATE TABLE file_matches (
   policy_version text NOT NULL,
   calibration_id uuid REFERENCES calibration_runs,
   result jsonb NOT NULL,
+  evidence_fingerprint text NOT NULL CHECK (evidence_fingerprint ~ '^[0-9a-f]{64}$'),
   revision integer NOT NULL DEFAULT 1,
   matched_at timestamptz NOT NULL DEFAULT now(),
   CHECK (decision <> 'AUTO_APPROVED' OR (rule IS NOT NULL AND release_id IS NOT NULL))
@@ -62,16 +65,24 @@ CREATE TABLE file_matches (
 CREATE INDEX file_matches_review ON file_matches (status, matched_at);
 
 -- A user's choice of release for a file. It persists across catalog refreshes and rescans and is never replaced by
--- a recomputed match. The idempotency key makes a repeated request return the same selection.
+-- a recomputed match.
 CREATE TABLE file_match_selections (
   file_id uuid PRIMARY KEY REFERENCES library_files,
   release_id uuid NOT NULL REFERENCES releases,
   selected_by text NOT NULL,
   selected_at timestamptz NOT NULL DEFAULT now(),
-  match_revision integer NOT NULL,
-  idempotency_key text NOT NULL UNIQUE CHECK (length(idempotency_key) BETWEEN 8 AND 200)
+  match_revision integer NOT NULL
 );
 CREATE INDEX file_match_selections_release ON file_match_selections (release_id);
+
+-- Every idempotency key ever used for a selection, kept after the selection changes: a retry with the same key
+-- replays, and a key is never accepted for a different request.
+CREATE TABLE match_idempotency_keys (
+  idempotency_key text PRIMARY KEY CHECK (length(idempotency_key) BETWEEN 8 AND 200),
+  file_id uuid NOT NULL REFERENCES library_files,
+  release_id uuid NOT NULL REFERENCES releases,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
 
 -- User field locks (spec section 11 field_overrides). For a library file a locked value replaces what the file's
 -- ComicInfo, name and directories say; rescans and catalog refreshes never change it.
@@ -96,18 +107,19 @@ CREATE TABLE series_mappings (
   created_at timestamptz NOT NULL DEFAULT now()
 );
 
--- Labeled approvals and rejections for calibration, with the features the scorer produced at the time.
+-- Labeled review outcomes for calibration, one per file and scoring policy: the selected release (at most one, so a
+-- corrected selection replaces the earlier approval), rejected releases, the raw-ranked candidates with the features
+-- the scorer produced when the file was last decided, and whether the top candidate passed the identity gates.
 CREATE TABLE match_labels (
-  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   file_id uuid NOT NULL REFERENCES library_files,
-  release_id uuid NOT NULL REFERENCES releases,
-  label text NOT NULL CHECK (label IN ('approved', 'rejected')),
-  origin text NOT NULL CHECK (origin IN ('selection', 'rejection', 'not-chosen')),
   policy_version text NOT NULL,
-  raw_score numeric NOT NULL,
-  features jsonb NOT NULL,
+  selected_release_id uuid REFERENCES releases,
+  rejected_release_ids uuid[] NOT NULL DEFAULT '{}',
+  candidates jsonb NOT NULL CHECK (jsonb_typeof(candidates) = 'array'),
+  identity_gates_passed boolean NOT NULL,
   groups text[] NOT NULL DEFAULT '{}',
-  created_by text NOT NULL,
-  created_at timestamptz NOT NULL DEFAULT now(),
-  UNIQUE (file_id, release_id, policy_version)
+  updated_by text NOT NULL,
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (file_id, policy_version),
+  CHECK (selected_release_id IS NULL OR NOT (selected_release_id = ANY (rejected_release_ids)))
 );

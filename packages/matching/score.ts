@@ -191,13 +191,6 @@ export function scoreCandidate(
           "the file's ISBN is the candidate's",
         ),
       );
-      if (e.isbns.length > 1)
-        conflict(
-          "isbn",
-          `the file carries ${e.isbns.length} different ISBNs`,
-          file,
-          c.isbn13,
-        );
     } else {
       features.push(
         feature(
@@ -216,6 +209,14 @@ export function scoreCandidate(
         c.isbn13,
       );
     }
+    // Two different valid ISBNs in one file are ambiguous whatever the candidate carries.
+    if (e.isbns.length > 1)
+      conflict(
+        "isbn",
+        `the file carries ${e.isbns.length} different ISBNs`,
+        file,
+        c.isbn13,
+      );
     if (c.isbn13 && c.isbnSharedWith > 0)
       conflict(
         "source",
@@ -403,9 +404,12 @@ export function scoreCandidate(
       conflict("number", ic.note, shown(ic.values), c.numberLabel);
   }
 
-  // Publisher or imprint.
+  // Publisher or imprint. An explicit Publisher (or a lock) decides; an imprint counts only when no publisher is
+  // named, so a matching imprint never masks a contradicting publisher.
   {
     const file = shown(e.publishers);
+    const explicit = e.publishers.filter((p) => p.from !== "Imprint");
+    const imprints = e.publishers.filter((p) => p.from === "Imprint");
     if (!e.publishers.length)
       features.push(
         feature(
@@ -417,28 +421,41 @@ export function scoreCandidate(
           "the file names no publisher",
         ),
       );
-    else if (e.publishers.some((p) => publisherAgrees(p.value, c.publisher)))
-      features.push(
-        feature("publisher", "match", 1, file, c.publisher, "same publisher"),
-      );
-    else if (e.publishers.some((p) => p.from !== "Imprint")) {
+    else if (explicit.length) {
+      if (explicit.some((p) => publisherAgrees(p.value, c.publisher)))
+        features.push(
+          feature("publisher", "match", 1, file, c.publisher, "same publisher"),
+        );
+      else {
+        features.push(
+          feature(
+            "publisher",
+            "mismatch",
+            0,
+            file,
+            c.publisher,
+            "different publisher",
+          ),
+        );
+        conflict(
+          "publisher",
+          "the file names a different publisher",
+          file,
+          c.publisher,
+        );
+      }
+    } else if (imprints.some((p) => publisherAgrees(p.value, c.publisher)))
       features.push(
         feature(
           "publisher",
-          "mismatch",
-          0,
+          "match",
+          1,
           file,
           c.publisher,
-          "different publisher",
+          "the imprint names the candidate's publisher",
         ),
       );
-      conflict(
-        "publisher",
-        "the file names a different publisher",
-        file,
-        c.publisher,
-      );
-    } else
+    else
       features.push(
         feature(
           "publisher",

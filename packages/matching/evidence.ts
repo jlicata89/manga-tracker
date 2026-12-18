@@ -264,19 +264,22 @@ export function fileEvidence(
       from: locks.language ? "language" : "LanguageISO",
     };
 
-  // Edition type and format words.
-  const addEdition = (
-    text: string | undefined,
-    source: EvidenceSource,
-    from: string,
-  ) => {
+  // Edition type and format words. Format words are always extracted; an edition lock replaces only edition types,
+  // and a format lock replaces only formats.
+  const extracted: [string | undefined, EvidenceSource, string][] = [
+    [str(fields.Format), "comicinfo", "Format"],
+    [str(fields.Series), "comicinfo", "Series"],
+    [str(fields.Title), "comicinfo", "Title"],
+    [path.fileName, "filename", "name"],
+  ];
+  for (const [text, source, from] of extracted)
     for (const w of editionWords(text)) {
       if (w === "digital" || w === "print")
         pushUnique(e.formats, { value: w, source, from });
-      else pushUnique(e.editionTypes, { value: w, source, from });
+      else if (locks.edition === undefined)
+        pushUnique(e.editionTypes, { value: w, source, from });
     }
-  };
-  if (locks.edition !== undefined) {
+  if (locks.edition !== undefined)
     // A lock of "standard" (or any text without an edition word) asserts a standard edition.
     for (const w of editionWords(locks.edition))
       if (w !== "digital" && w !== "print")
@@ -285,12 +288,6 @@ export function fileEvidence(
           source: "lock",
           from: "edition",
         });
-  } else {
-    addEdition(str(fields.Format), "comicinfo", "Format");
-    addEdition(str(fields.Series), "comicinfo", "Series");
-    addEdition(str(fields.Title), "comicinfo", "Title");
-    addEdition(path.fileName, "filename", "name");
-  }
   if (locks.format === "digital" || locks.format === "print")
     e.formats = [{ value: locks.format, source: "lock", from: "format" }];
 
