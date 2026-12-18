@@ -5,7 +5,9 @@ COPY package*.json ./
 COPY apps/api/package.json apps/api/package.json
 COPY apps/web/package.json apps/web/package.json
 COPY apps/worker/package.json apps/worker/package.json
+COPY packages/comicinfo/package.json packages/comicinfo/package.json
 COPY packages/db/package.json packages/db/package.json
+COPY packages/library/package.json packages/library/package.json
 COPY packages/providers/package.json packages/providers/package.json
 RUN npm ci --no-audit --no-fund
 COPY --chown=node:node . .

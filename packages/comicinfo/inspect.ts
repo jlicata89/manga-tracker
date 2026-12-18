@@ -127,6 +127,16 @@ function looksLikeImage(head: Buffer): boolean {
   );
 }
 
+/** An operating-system error (it names a system call), as opposed to bad archive data or a zlib error. */
+function isFilesystemError(error: unknown): boolean {
+  return (
+    !(error instanceof ZipStructureError) &&
+    typeof error === "object" &&
+    error !== null &&
+    "syscall" in error
+  );
+}
+
 /**
  * Inspects a CBZ without extracting it: validates the ZIP structure against `limits`, checks every local header,
  * optionally decompresses every entry to verify its CRC-32 and size, lists the pages in reading order and reads the
@@ -238,6 +248,8 @@ async function inspectOpen(
           });
         }
       } catch (error) {
+        // A failing disk or share is not a corrupt archive: filesystem errors are thrown, like a missing file.
+        if (isFilesystemError(error)) throw error;
         const code =
           error instanceof ZipStructureError ? error.code : "corrupt-data";
         result.problems.push({
@@ -339,7 +351,8 @@ async function readComicInfo(
       chunks.push(c),
     );
     if (crc32 !== entry.crc32 || size !== entry.uncompressedSize) return; // reported by content verification
-  } catch {
+  } catch (error) {
+    if (isFilesystemError(error)) throw error;
     return;
   }
   const parsed = parseComicInfo(Buffer.concat(chunks), { maxBytes });

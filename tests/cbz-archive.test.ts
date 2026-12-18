@@ -7,6 +7,7 @@ import {
   CbzWriteError,
   emptyDocument,
   inspectCbz,
+  inspectHandle,
   mergeComicInfo,
   parseComicInfo,
   validateComicInfoXml,
@@ -772,6 +773,57 @@ test("the writer requires right-to-left confirmation for a new YesAndRightToLeft
       "YesAndRightToLeft",
       "an existing value is kept without confirmation",
     );
+  } finally {
+    await ws.cleanup();
+  }
+});
+
+test("a disk read error is thrown, never reported as a corrupt archive", async () => {
+  const ws = await tempWorkspace();
+  try {
+    const path = await ws.write("fixture.cbz", buildZip(pages(3)));
+    const real = await open(path, "r");
+    try {
+      // A handle that behaves like the real one but fails its nth read, as a failing disk or share would.
+      const failingAt = (n: number) => {
+        let calls = 0;
+        return new Proxy(real, {
+          get(target, property) {
+            if (property === "read")
+              return (...args: Parameters<typeof target.read>) => {
+                if (++calls === n)
+                  throw Object.assign(new Error("EIO: i/o error, read"), {
+                    code: "EIO",
+                    errno: -5,
+                    syscall: "read",
+                  });
+                return target.read(...args);
+              };
+            const value = Reflect.get(target, property);
+            return typeof value === "function" ? value.bind(target) : value;
+          },
+        });
+      };
+      let total = 0;
+      const counting = new Proxy(real, {
+        get(target, property) {
+          if (property === "read")
+            return (...args: Parameters<typeof target.read>) => {
+              total++;
+              return target.read(...args);
+            };
+          const value = Reflect.get(target, property);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      });
+      assert.equal((await inspectHandle(counting, path)).valid, true);
+      // The last read verifies page contents, where decompression errors are caught as corrupt data.
+      await assert.rejects(inspectHandle(failingAt(total), path), {
+        code: "EIO",
+      });
+    } finally {
+      await real.close();
+    }
   } finally {
     await ws.cleanup();
   }
