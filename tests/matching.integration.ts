@@ -668,6 +668,137 @@ test("an approval holds only for the bytes it was made on", async () => {
   assert.equal(sha.bound, true);
 });
 
+test("review outcomes on old bytes never label new bytes, and a stale selection can be rejected", async () => {
+  const id = fileId(DIGITAL);
+  const labelSha = async () =>
+    (
+      await pool.query(
+        `SELECT l.file_sha256 = f.sha256 AS bound FROM match_labels l JOIN library_files f ON f.id = l.file_id
+         WHERE l.file_id = $1`,
+        [id],
+      )
+    ).rows[0].bound;
+  // The previous test selected v2 on the current bytes: that release cannot be rejected while the selection holds.
+  const before = (await call("GET", `library/files/${id}/match`)).body;
+  assert.equal(before.selection.current, true);
+  assert.equal((await labelOf(id)).selected_release_id, v2);
+  assert.equal(await labelSha(), true);
+  const held = await call("POST", `library/files/${id}/match/rejections`, {
+    releaseId: v2,
+    revision: before.revision,
+  });
+  assert.equal(held.status, 409);
+  assert.equal(held.body.error, "selected_release");
+
+  // New bytes: the old approval reopens review, and a decision on the new bytes starts a new label record.
+  await put(DIGITAL, cbz(8));
+  assert.equal((await scanRoot(root.id)).status, "completed");
+  const rematched = (await call("POST", `library/files/${id}/match`)).body;
+  assert.equal(rematched.selection.current, false);
+  const shown = rematched.candidates.map(
+    (c: { releaseId: string }) => c.releaseId,
+  );
+  assert.ok(shown.includes(v1) && shown.includes(v2));
+  const other = await call("POST", `library/files/${id}/match/rejections`, {
+    releaseId: v1,
+    revision: rematched.revision,
+  });
+  assert.equal(other.status, 200, JSON.stringify(other.body));
+  let label = await labelOf(id);
+  assert.equal(label.selected_release_id, null);
+  assert.deepEqual(label.rejected_release_ids, [v1]);
+  assert.equal(await labelSha(), true);
+  // The release of the stale selection can be rejected: it no longer approves anything.
+  const stale = await call("POST", `library/files/${id}/match/rejections`, {
+    releaseId: v2,
+    revision: other.body.revision,
+  });
+  assert.equal(stale.status, 200, JSON.stringify(stale.body));
+  assert.equal(stale.body.status, "needs-review");
+  label = await labelOf(id);
+  assert.equal(label.selected_release_id, null);
+  assert.deepEqual(label.rejected_release_ids, [v1, v2].sort());
+});
+
+test("only a candidate the reviewed match showed can be decided", async () => {
+  // Fourteen volumes of one series: the match shows the best ten, so four retrieved candidates are never displayed.
+  const lantern: string[] = [];
+  for (let n = 1; n <= 14; n++)
+    lantern.push(
+      await ingest(
+        "seven-seas",
+        "1",
+        volume({
+          seriesId: "lantern-row",
+          productId: `lantern-row-${n}`,
+          series: "Lantern Row",
+          title: `Lantern Row Vol. ${n}`,
+          number: String(n),
+          isbn: null,
+          sourceUrl: `https://publisher.example/lantern-row-${n}`,
+        }) as never,
+        fetched,
+      ),
+    );
+  const path = "Lantern Row/Lantern Row v01.cbz";
+  await put(path, cbz(9));
+  assert.equal((await scanRoot(root.id)).status, "completed");
+  const id = (
+    await pool.query(
+      "SELECT id FROM library_files WHERE root_id = $1 AND relative_path = $2",
+      [root.id, path],
+    )
+  ).rows[0].id;
+  const match = (await call("POST", `library/files/${id}/match`)).body;
+  const shown = match.candidates.map((c: { releaseId: string }) => c.releaseId);
+  assert.equal(shown.length, 10);
+  const hidden = lantern.filter((r) => !shown.includes(r));
+  assert.equal(hidden.length, 4);
+  const unseen = await call(
+    "POST",
+    `library/files/${id}/match/selection`,
+    { releaseId: hidden[0], revision: match.revision },
+    { "idempotency-key": "hidden-candidate-0001" },
+  );
+  assert.equal(unseen.status, 409, JSON.stringify(unseen.body));
+  assert.equal(unseen.body.error, "release_not_reviewed");
+  const unseenReject = await call(
+    "POST",
+    `library/files/${id}/match/rejections`,
+    { releaseId: hidden[1], revision: match.revision },
+  );
+  assert.equal(unseenReject.status, 409);
+  assert.equal(unseenReject.body.error, "release_not_reviewed");
+  assert.equal(await labelOf(id), undefined);
+  assert.equal(
+    (
+      await pool.query(
+        "SELECT count(*)::int AS n FROM match_idempotency_keys WHERE idempotency_key = 'hidden-candidate-0001'",
+      )
+    ).rows[0].n,
+    0,
+  );
+  // Added to the match, the candidate is shown with its evidence and can then be chosen.
+  const added = (
+    await call("POST", `library/files/${id}/match`, {
+      includeReleaseIds: [hidden[0]],
+    })
+  ).body;
+  assert.ok(
+    added.candidates.some(
+      (c: { releaseId: string }) => c.releaseId === hidden[0],
+    ),
+  );
+  const chosen = await call(
+    "POST",
+    `library/files/${id}/match/selection`,
+    { releaseId: hidden[0], revision: added.revision },
+    { "idempotency-key": "hidden-candidate-0002" },
+  );
+  assert.equal(chosen.status, 200, JSON.stringify(chosen.body));
+  assert.equal(chosen.body.status, "approved");
+});
+
 test("a manually added release that changed after review cannot be decided", async () => {
   const id = fileId("Quiet Garden v01.cbz");
   const searched = (
@@ -947,8 +1078,9 @@ test("a demonstrated calibration can be activated, gives calibrated confidence, 
   }
   await pool.query(
     `INSERT INTO match_labels(file_id, policy_version, selected_release_id, rejected_release_ids, candidates,
-                              identity_gates_passed, updated_by)
-     SELECT f.id, $2, x.selected, x.rejected, x.candidates, true, 'test'
+                              identity_gates_passed, updated_by, file_sha256)
+     SELECT f.id, $2, x.selected, x.rejected, x.candidates, true, 'test',
+            encode(sha256(convert_to(f.relative_path, 'UTF8')), 'hex')
      FROM jsonb_to_recordset($1) x(path text, selected uuid, rejected uuid[], candidates jsonb)
      JOIN library_files f ON f.relative_path = x.path AND f.root_id = $3`,
     [JSON.stringify(labels), SCORING_POLICY.version, root.id],

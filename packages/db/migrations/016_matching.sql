@@ -117,7 +117,8 @@ CREATE TABLE series_mappings (
 -- Labeled review outcomes for calibration, one per file and scoring policy: the selected release (at most one, so a
 -- corrected selection replaces the earlier approval), rejected releases, the matcher's own raw-ranked candidates
 -- (never a release the reviewer supplied) with the features the scorer produced when the file was last decided, and
--- whether the top candidate passed the identity gates.
+-- whether the top candidate passed the identity gates. `file_sha256` is the content the outcomes were reviewed on:
+-- after the file's bytes change, the next decision starts a new record, so no outcome carries over to other contents.
 CREATE TABLE match_labels (
   file_id uuid NOT NULL REFERENCES library_files,
   policy_version text NOT NULL,
@@ -126,6 +127,7 @@ CREATE TABLE match_labels (
   candidates jsonb NOT NULL CHECK (jsonb_typeof(candidates) = 'array'),
   identity_gates_passed boolean NOT NULL,
   groups text[] NOT NULL DEFAULT '{}',
+  file_sha256 text NOT NULL CHECK (file_sha256 ~ '^[0-9a-f]{64}$'),
   updated_by text NOT NULL,
   updated_at timestamptz NOT NULL DEFAULT now(),
   PRIMARY KEY (file_id, policy_version),

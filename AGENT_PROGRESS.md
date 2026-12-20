@@ -935,3 +935,45 @@ Limitations:
 Review: the corrections need independent re-review on the new head. The implementer (Claude Code) is not an independent reviewer.
 
 Outstanding: independent re-review, owner merge, owner decision after merge on the exact-ISBN rule, then MANGA-009 (issue #7).
+
+## PR #17 second re-review corrections (MANGA-008), 20 December 2026
+
+The owner posted an independent Codex re-review of `1822821` requesting changes (2 inline P1 findings; the reviewer's own `-Stage All` run passed). Both were checked against the code and confirmed. The corrections are made on top of `1822821` in the same branch.
+
+| Finding | Resolution |
+|---|---|
+| P1: a candidate the reviewer never saw could be approved (`requireReviewed` checked the full ranking, while a match displays only the best 10) | A decision may name only a release the stored revision displayed: `storedState` reads the candidate ids from the stored result, and the release must be among them and still scored. A retrieved candidate below the display cut is refused with `409 release_not_reviewed` (selections and rejections, no key kept) and is added with `includeReleaseIds`, like a manual search result |
+| P1: an old approval could become a positive label for replacement bytes, and its release could not be rejected | `match_labels.file_sha256` (NOT NULL) records the bytes the outcomes were reviewed on. A decision on other bytes starts a new record with no selection or rejections, so no outcome carries over. `409 selected_release` applies only while the selection is current; a stale selection's release can be rejected. Rejections now also need a hashed file (`409 file_not_hashed`) and their audit records the hash |
+
+Files: `packages/matching/service.ts`, `packages/db/migrations/016_matching.sql`, `tests/matching.integration.ts`, `docs/matching-calibration.md`, `ARCHITECTURE.md`.
+
+API contract changes: none in the schema. `release_not_reviewed` now also covers retrieved candidates the match did not display; rejections can return `409 file_not_hashed`; rejecting the release of a stale selection is allowed.
+
+Tests (`tests/matching.integration.ts`, 21 tests, was 19):
+- New: with 14 retrieved candidates the match shows 10; selecting or rejecting one of the 4 hidden ones is `release_not_reviewed`, writes no label and keeps no key; after it is included it can be selected.
+- New: on the current bytes the selected release cannot be rejected; after the bytes change, rejecting another candidate starts a new label record (no selection, only that rejection, bound to the new hash), and the stale selection's release can be rejected.
+- Updated: the synthetic calibration labels carry a `file_sha256`.
+
+Validation (20 December, Windows PowerShell 5.1, Docker Desktop):
+
+| Command | Result |
+|---|---|
+| `npx tsc --noEmit -p .` | Passed |
+| `npx tsx --test tests/matching.test.ts` | 46/46 passed |
+| `scripts/validate.ps1 -Stage All` | Passed (exit 0) |
+| – Static (`npm ci`, `npm run check`, `npm run build`) | Passed |
+| – Unit | 142 tests: 141 passed, 1 skipped (the existing Windows unreadable-directory test) |
+| – Guard self-test | 40 of 40 cases as expected |
+| – Integration suites (in the API container) | 83/83 passed, 264 s, including both new tests |
+| – Synthetic seed and Playwright | 9 passed |
+| – Restart persistence | Passed |
+| – Teardown of `mtval-20261220125857-7b695c` | Completed; no containers, volumes, networks or images of the project left. The live `manga-tracker` stack was not touched |
+| Benchmark (same run) | 100,000 files: first scan 193.3 s (517 files/s), incremental rescan 28.1 s, heap 13 to 14 MiB (growth 0), peak RSS 313 MiB |
+
+Database migration impact: `016_matching.sql` revised in place again before merge (unmerged, applied only to disposable validation databases): `match_labels.file_sha256 text NOT NULL`. Still additive. A database that applied an earlier version of 016 must drop the matching tables, delete the 016 row from the migration table and migrate again. Rollback unchanged.
+
+Limitations: the earlier ones remain. A label recorded on earlier bytes stays in the calibration data until the next decision on the file replaces it; it describes the evidence decided on, and is bound to that hash.
+
+Review: the corrections need independent re-review on the new head. The implementer (Claude Code) is not an independent reviewer.
+
+Outstanding: independent re-review, owner merge, owner decision after merge on the exact-ISBN rule, then MANGA-009 (issue #7).

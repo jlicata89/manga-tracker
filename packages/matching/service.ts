@@ -848,7 +848,9 @@ export async function listMatches(
 
 async function storedState(db: Db, fileId: string) {
   const { rows } = await db.query(
-    "SELECT revision, evidence_fingerprint, included_release_ids FROM file_matches WHERE file_id = $1",
+    `SELECT revision, evidence_fingerprint, included_release_ids,
+            ARRAY(SELECT c->>'releaseId' FROM jsonb_array_elements(result->'candidates') c) AS shown_release_ids
+     FROM file_matches WHERE file_id = $1`,
     [fileId],
   );
   if (!rows.length)
@@ -861,20 +863,41 @@ async function storedState(db: Db, fileId: string) {
     revision: number;
     evidence_fingerprint: string;
     included_release_ids: string[];
+    /** The candidates the stored revision displayed, in order: what the reviewer saw. */
+    shown_release_ids: string[];
   };
 }
 
-/** A decision may name only a release the reviewed match scored and showed: a retrieved or manually added one. */
+/**
+ * A decision may name only a release the reviewer was shown for this revision: one of the stored match's displayed
+ * candidates (the best MAX_CANDIDATES, the selected release, and releases added by manual search). A retrieved
+ * candidate ranked below the display cut is first added with includeReleaseIds, like a manual search result.
+ */
 function requireReviewed(
+  stored: Awaited<ReturnType<typeof storedState>>,
   computed: Awaited<ReturnType<typeof computeMatch>>,
   releaseId: string,
 ) {
-  if (!computed.result.ranked.some((c) => c.candidate.releaseId === releaseId))
+  if (
+    !stored.shown_release_ids.includes(releaseId) ||
+    !computed.result.ranked.some((c) => c.candidate.releaseId === releaseId)
+  )
     throw new MatchingError(
       409,
       "release_not_reviewed",
-      "This release is not a candidate of the match you reviewed. Match the file again with the release in includeReleaseIds, review its evidence, then decide with the new revision",
+      "This release was not shown in the match you reviewed. Match the file again with the release in includeReleaseIds, review its evidence, then decide with the new revision",
     );
+}
+
+/** Review outcomes are bound to the file's bytes, so a file without a SHA-256 cannot be decided. */
+function requireHashed(computed: Awaited<ReturnType<typeof computeMatch>>) {
+  if (!computed.file.sha256)
+    throw new MatchingError(
+      409,
+      "file_not_hashed",
+      "The file's contents have no SHA-256, so a decision cannot be bound to them; rescan it first",
+    );
+  return computed.file.sha256;
 }
 
 /**
@@ -920,6 +943,10 @@ function labelGroups(e: FileEvidence, ranked: RankedCandidate[]) {
  * Records a review outcome in the file's single label record: a selection replaces any earlier one (so a corrected
  * selection never leaves two approvals) and is removed from the rejections; a rejection is added.
  *
+ * The record is bound to the bytes reviewed (`file_sha256`). Outcomes recorded on other contents of the file never
+ * carry over: after the file's SHA-256 changes, the next decision starts a new record with no selection and no
+ * rejections, so an approval of the old bytes never becomes a positive label for the new ones.
+ *
  * The candidate snapshot is the matcher's own candidate set for the file, ranked as the runtime would rank it: no
  * selected or manually added release, and no mapping this file's own selections created. What the reviewer chose is
  * only the outcome label, so calibration never evaluates a candidate the reviewer supplied.
@@ -936,15 +963,21 @@ async function recordLabel(
     computed.ctx,
   );
   const ranked = own.ranked;
-  const prior = (
+  const sha256 = requireHashed(computed);
+  const found = (
     await db.query(
-      `SELECT selected_release_id, rejected_release_ids FROM match_labels
+      `SELECT selected_release_id, rejected_release_ids, file_sha256 FROM match_labels
        WHERE file_id = $1 AND policy_version = $2`,
       [computed.file.id, SCORING_POLICY.version],
     )
   ).rows[0] as
-    | { selected_release_id: string | null; rejected_release_ids: string[] }
+    | {
+        selected_release_id: string | null;
+        rejected_release_ids: string[];
+        file_sha256: string;
+      }
     | undefined;
+  const prior = found?.file_sha256 === sha256 ? found : undefined;
   let selected = prior?.selected_release_id ?? null;
   const rejected = new Set(prior?.rejected_release_ids ?? []);
   if ("select" in change) {
@@ -961,12 +994,12 @@ async function recordLabel(
       .every((g) => g.passed);
   await db.query(
     `INSERT INTO match_labels(file_id, policy_version, selected_release_id, rejected_release_ids, candidates,
-                              identity_gates_passed, groups, updated_by)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                              identity_gates_passed, groups, updated_by, file_sha256)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
      ON CONFLICT (file_id, policy_version) DO UPDATE SET selected_release_id = excluded.selected_release_id,
        rejected_release_ids = excluded.rejected_release_ids, candidates = excluded.candidates,
        identity_gates_passed = excluded.identity_gates_passed, groups = excluded.groups,
-       updated_by = excluded.updated_by, updated_at = now()`,
+       updated_by = excluded.updated_by, file_sha256 = excluded.file_sha256, updated_at = now()`,
     [
       computed.file.id,
       SCORING_POLICY.version,
@@ -981,6 +1014,7 @@ async function recordLabel(
       identityGatesPassed,
       labelGroups(computed.evidence, ranked),
       actor,
+      sha256,
     ],
   );
 }
@@ -1066,13 +1100,8 @@ export async function selectRelease(
       true,
     );
     requireFresh(stored, revision, computed);
-    requireReviewed(computed, releaseId);
-    if (!computed.file.sha256)
-      throw new MatchingError(
-        409,
-        "file_not_hashed",
-        "The file's contents have no SHA-256, so an approval cannot be bound to them; rescan it first",
-      );
+    requireReviewed(stored, computed, releaseId);
+    const sha256 = requireHashed(computed);
     const previous = await selectionOf(c, fileId);
     const proposed = computed.result.ranked[0]?.candidate.releaseId ?? null;
     await c.query(
@@ -1080,7 +1109,7 @@ export async function selectRelease(
        VALUES ($1, $2, $3, $4, $5)
        ON CONFLICT (file_id) DO UPDATE SET release_id = excluded.release_id, selected_by = excluded.selected_by,
          selected_at = now(), match_revision = excluded.match_revision, file_sha256 = excluded.file_sha256`,
-      [fileId, releaseId, actor, revision, computed.file.sha256],
+      [fileId, releaseId, actor, revision, sha256],
     );
     await recordLabel(c, computed, { select: releaseId }, actor);
     const series = (
@@ -1108,7 +1137,7 @@ export async function selectRelease(
       previous
         ? { releaseId: previous.release_id, fileSha256: previous.file_sha256 }
         : null,
-      { releaseId, revision, proposed, fileSha256: computed.file.sha256 },
+      { releaseId, revision, proposed, fileSha256: sha256 },
     );
     // Recompute after the selection and mapping, so the stored evidence and fingerprint describe the new state.
     return {
@@ -1123,7 +1152,8 @@ export async function selectRelease(
 
 /**
  * Records that a candidate is wrong for this file. Like a selection it needs the reviewed revision and evidence and a
- * release that match scored. The selected release cannot be rejected.
+ * release that match showed. A release selected on the file's current bytes cannot be rejected; a selection made on
+ * other bytes no longer approves the file, so its release can be.
  */
 export async function rejectRelease(
   fileId: string,
@@ -1143,8 +1173,13 @@ export async function rejectRelease(
       true,
     );
     requireFresh(stored, revision, computed);
-    requireReviewed(computed, releaseId);
-    if ((await selectionOf(c, fileId))?.release_id === releaseId)
+    requireReviewed(stored, computed, releaseId);
+    const sha256 = requireHashed(computed);
+    const selection = await selectionOf(c, fileId);
+    if (
+      selection?.release_id === releaseId &&
+      selectionCurrent(selection, sha256)
+    )
       throw new MatchingError(
         409,
         "selected_release",
@@ -1154,6 +1189,7 @@ export async function rejectRelease(
     await audit(c, actor, "matching.reject", "library_file", fileId, null, {
       releaseId,
       revision,
+      fileSha256: sha256,
     });
     return store(
       c,
