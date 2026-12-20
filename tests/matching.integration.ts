@@ -9,7 +9,8 @@ import pg from "pg";
 import { buildZip, comicInfo, makePng, pages } from "./support/zip-builder";
 
 // MANGA-008 acceptance on PostgreSQL through the authenticated API: every match enters review, only reconciled scanner
-// rows are matched, decisions need the current revision, unchanged file and catalog evidence and an idempotency key,
+// rows are matched, decisions need the current revision, unchanged file and catalog evidence, a release the reviewed
+// match scored and an idempotency key, an approval holds only for the bytes it was made on,
 // manual selections and field locks survive a catalog refresh and a rescan, threshold changes and the exact-ISBN rule
 // need explicit confirmation, and calibration stays inactive until a run demonstrates the threshold on held-out files.
 // Every file is synthetic and lives in a temporary directory.
@@ -370,18 +371,43 @@ test("a selection needs an idempotency key and the current revision, and replays
   );
   assert.equal(selectedReject.body.error, "selected_release");
 
-  // Correcting the selection replaces it: one selection and one approved label, never two.
-  const corrected = await call(
+  // v1 was never shown for this file: it is refused until manual search adds it to the match, and the refused key
+  // is not kept.
+  const unseen = await call(
     "POST",
     `library/files/${id}/match/selection`,
     { releaseId: v1, revision: chosen.body.revision },
     { "idempotency-key": "moon-key-0002" },
   );
+  assert.equal(unseen.status, 409);
+  assert.equal(unseen.body.error, "release_not_reviewed");
+  const searched = await call("POST", `library/files/${id}/match`, {
+    includeReleaseIds: [v1],
+  });
+  assert.equal(searched.status, 200, JSON.stringify(searched.body));
+  assert.deepEqual(searched.body.includedReleaseIds, [v1]);
+  assert.ok(
+    searched.body.candidates.some(
+      (c: { releaseId: string }) => c.releaseId === v1,
+    ),
+  );
+  // Correcting the selection replaces it: one selection and one approved label, never two.
+  const corrected = await call(
+    "POST",
+    `library/files/${id}/match/selection`,
+    { releaseId: v1, revision: searched.body.revision },
+    { "idempotency-key": "moon-key-0002" },
+  );
   assert.equal(corrected.status, 200, JSON.stringify(corrected.body));
   assert.equal(corrected.body.selection.releaseId, v1);
+  assert.equal(corrected.body.selection.current, true);
   label = await labelOf(id);
   assert.equal(label.selected_release_id, v1);
   assert.deepEqual(label.rejected_release_ids, []);
+  // The label evaluates the matcher's own candidates: v1, which only the reviewer supplied, is the outcome only.
+  assert.ok(
+    label.candidates.every((c: { releaseId: string }) => c.releaseId !== v1),
+  );
   const selections = await pool.query(
     "SELECT release_id FROM file_match_selections WHERE file_id = $1",
     [id],
@@ -461,7 +487,7 @@ test("field locks replace extracted evidence and are audited", async () => {
   );
 });
 
-test("a release chosen by manual search stays scored after rematching", async () => {
+test("a release chosen by manual search is reviewed first, labeled only as the outcome, and stays scored", async () => {
   const id = fileId("Unsorted/scan 0042.cbz");
   const current = (await call("POST", `library/files/${id}/match`)).body;
   assert.ok(
@@ -469,13 +495,45 @@ test("a release chosen by manual search stays scored after rematching", async ()
       (c: { releaseId: string }) => c.releaseId !== moon,
     ),
   );
+  for (const path of ["selection", "rejections"]) {
+    const unseen = await call(
+      "POST",
+      `library/files/${id}/match/${path}`,
+      { releaseId: moon, revision: current.revision },
+      { "idempotency-key": "search-key-0001" },
+    );
+    assert.equal(unseen.status, 409, path);
+    assert.equal(unseen.body.error, "release_not_reviewed", path);
+  }
+  const unknownRelease = await call("POST", `library/files/${id}/match`, {
+    includeReleaseIds: [randomUUID()],
+  });
+  assert.equal(unknownRelease.status, 404);
+  assert.equal(unknownRelease.body.error, "release_not_found");
+  const searched = (
+    await call("POST", `library/files/${id}/match`, {
+      includeReleaseIds: [moon],
+    })
+  ).body;
+  const shown = searched.candidates.find(
+    (c: { releaseId: string }) => c.releaseId === moon,
+  );
+  assert.ok(shown, "the searched release is scored and shown");
+  assert.equal(shown.features.length, 7);
   const chosen = await call(
     "POST",
     `library/files/${id}/match/selection`,
-    { releaseId: moon, revision: current.revision },
+    { releaseId: moon, revision: searched.revision },
     { "idempotency-key": "search-key-0001" },
   );
   assert.equal(chosen.status, 200, JSON.stringify(chosen.body));
+  // The label snapshot is the matcher's own candidate set: its top candidate (v2) was wrong, and moon is not in it.
+  const label = await labelOf(id);
+  assert.equal(label.selected_release_id, moon);
+  assert.equal(label.candidates[0].releaseId, v2);
+  assert.ok(
+    label.candidates.every((c: { releaseId: string }) => c.releaseId !== moon),
+  );
   const again = (await call("POST", `library/files/${id}/match`)).body;
   assert.equal(again.status, "approved");
   const scored = again.candidates.find(
@@ -554,6 +612,137 @@ test("a decision is refused when the catalog evidence or the file changed since 
   assert.equal(fileChanged.status, 409);
   assert.equal(fileChanged.body.error, "stale_evidence");
   assert.equal(await labelOf(id), undefined);
+});
+
+test("an approval holds only for the bytes it was made on", async () => {
+  const id = fileId(DIGITAL);
+  const current = (await call("POST", `library/files/${id}/match`)).body;
+  const approved = await call(
+    "POST",
+    `library/files/${id}/match/selection`,
+    { releaseId: v2, revision: current.revision },
+    { "idempotency-key": "bytes-key-0001" },
+  );
+  assert.equal(approved.status, 200, JSON.stringify(approved.body));
+  assert.equal(approved.body.status, "approved");
+  const listed = async (status: string) =>
+    (await call("GET", `library/matches?status=${status}`)).body.items.map(
+      (i: { fileId: string }) => i.fileId,
+    );
+  assert.ok((await listed("approved")).includes(id));
+
+  // The file is replaced on disk and rescanned under the same row.
+  await put(DIGITAL, cbz(7));
+  assert.equal((await scanRoot(root.id)).status, "completed");
+  // Before any rematch, the stored approval no longer reads as one.
+  const stored = (await call("GET", `library/files/${id}/match`)).body;
+  assert.equal(stored.status, "needs-review");
+  assert.equal(stored.contentChanged, true);
+  assert.equal(stored.selection.current, false);
+  assert.ok(!(await listed("approved")).includes(id));
+  assert.ok((await listed("needs-review")).includes(id));
+  // Rematching keeps the selection on record but does not approve the new bytes.
+  const rematched = (await call("POST", `library/files/${id}/match`)).body;
+  assert.equal(rematched.status, "needs-review");
+  assert.equal(rematched.contentChanged, false);
+  assert.equal(rematched.selection.releaseId, v2);
+  assert.equal(rematched.selection.current, false);
+  assert.match(rematched.reasons[0], /SHA-256 changed/);
+  // Selecting again binds the approval to the new bytes.
+  const again = await call(
+    "POST",
+    `library/files/${id}/match/selection`,
+    { releaseId: v2, revision: rematched.revision },
+    { "idempotency-key": "bytes-key-0002" },
+  );
+  assert.equal(again.status, 200, JSON.stringify(again.body));
+  assert.equal(again.body.status, "approved");
+  assert.equal(again.body.selection.current, true);
+  const sha = (
+    await pool.query(
+      `SELECT s.file_sha256 = f.sha256 AS bound FROM file_match_selections s JOIN library_files f ON f.id = s.file_id
+       WHERE s.file_id = $1`,
+      [id],
+    )
+  ).rows[0];
+  assert.equal(sha.bound, true);
+});
+
+test("a manually added release that changed after review cannot be decided", async () => {
+  const id = fileId("Quiet Garden v01.cbz");
+  const searched = (
+    await call("POST", `library/files/${id}/match`, {
+      includeReleaseIds: [moon],
+    })
+  ).body;
+  assert.ok(
+    searched.candidates.some(
+      (c: { releaseId: string }) => c.releaseId === moon,
+    ),
+  );
+  // The manual source re-delivers the searched release with a new date after the reviewer saw it.
+  assert.equal(
+    await ingest(
+      "manual",
+      "1",
+      volume({
+        seriesId: "moon-port",
+        productId: "moon-port-1",
+        series: "Moon Port",
+        publisher: "Kodansha USA",
+        title: "Moon Port Vol. 1",
+        isbn: null,
+        sourceUrl: null,
+        date: "2025-09-09",
+      }) as never,
+      "2026-12-06T00:00:00.000Z",
+    ),
+    moon,
+  );
+  const refused = await call(
+    "POST",
+    `library/files/${id}/match/selection`,
+    { releaseId: moon, revision: searched.revision },
+    { "idempotency-key": "changed-search-0001" },
+  );
+  assert.equal(refused.status, 409);
+  assert.equal(refused.body.error, "stale_evidence");
+  assert.equal(await labelOf(id), undefined);
+});
+
+test("unknown files and releases are client errors, and keep no idempotency key", async () => {
+  const known = fileId("Quiet Garden v01.cbz");
+  const revision = (await call("GET", `library/files/${known}/match`)).body
+    .revision;
+  const cases: [string, string, string][] = [
+    [randomUUID(), v2, "file_not_found"],
+    [known, randomUUID(), "release_not_found"],
+  ];
+  for (const [file, release, error] of cases) {
+    const selection = await call(
+      "POST",
+      `library/files/${file}/match/selection`,
+      { releaseId: release, revision },
+      { "idempotency-key": `unknown-${error}` },
+    );
+    assert.equal(selection.status, 404, JSON.stringify(selection.body));
+    assert.equal(selection.body.error, error);
+    const rejection = await call(
+      "POST",
+      `library/files/${file}/match/rejections`,
+      { releaseId: release, revision },
+    );
+    assert.equal(rejection.status, 404, JSON.stringify(rejection.body));
+    assert.equal(rejection.body.error, error);
+  }
+  assert.equal(
+    (
+      await pool.query(
+        "SELECT count(*)::int AS n FROM match_idempotency_keys WHERE idempotency_key LIKE 'unknown-%'",
+      )
+    ).rows[0].n,
+    0,
+  );
 });
 
 test("an ISBN finds its release even when no title matches", async () => {

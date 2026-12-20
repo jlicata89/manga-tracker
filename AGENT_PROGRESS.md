@@ -886,3 +886,52 @@ Limitations:
 Review: the corrections need independent re-review on the new head. The implementer (Claude Code) is not an independent reviewer.
 
 Outstanding: independent re-review, owner merge, owner decision after merge on the exact-ISBN rule, then MANGA-009 (issue #7).
+
+## PR #17 re-review corrections (MANGA-008), 19 December 2026
+
+The owner posted an independent Codex re-review of `7a9fe0a` requesting changes (6 findings). Each was checked against the code and confirmed. The corrections are made on top of `7a9fe0a` in the same branch.
+
+| Finding | Resolution |
+|---|---|
+| P1: an approval carried over to replacement bytes | A selection stores the SHA-256 it was made on (`file_match_selections.file_sha256`); a file without a hash cannot be selected (`409 file_not_hashed`). The stored match records the hash it was computed on (`file_matches.file_sha256`). When the file's bytes differ, `GET` and the review list report it as `needs-review` with `contentChanged: true` before any rematch. Rematching keeps the selection on record with `current: false`, explains why, and leaves the file in review until it is selected again. A stale approval does not count against other files in `not-duplicate` |
+| P1: manual search could approve a release changed after review | A decision may name only a candidate of the stored match. A manual search result is first added with `POST /library/files/:id/match {includeReleaseIds}` (at most 20), which scores and shows it and puts it under the evidence fingerprint; it is stored as `file_matches.included_release_ids`. Any other release is refused with `409 release_not_reviewed`, for selections and rejections. Decisions and locks keep the added releases |
+| P1: calibration could evaluate a candidate the reviewer supplied | The label snapshot is the matcher's own candidate set: retrieval with no selected or added release and without series mappings created by the file's own selections. The reviewer's choice is only the outcome label |
+| P1: calibration omitted accepted held-out files with unknown outcomes | Every held-out file the decision accepts is a trial. An accepted file without a verified outcome is reported as `unverified`, counted as a false acceptance in the rate and interval, and blocks demonstration. The 60-acceptance minimum counts verified acceptances only |
+| P1: calibrated matching could approve an unconfirmed omnibus | New hard gate `edition-identifiable` (identity gate, 16 gates in all): the file must state exactly the candidate's edition types, as the exact-ISBN rule already required |
+| P2: unknown file or release ids returned 500 | Both are checked before the idempotency key is claimed: `404 file_not_found` or `404 release_not_found`, with no key kept. Rejections check the same way |
+
+Files: `packages/matching/decide.ts`, `calibration.ts`, `service.ts`, `packages/db/migrations/016_matching.sql`, `apps/api/matching.ts`, `tests/matching.test.ts`, `tests/matching.integration.ts`, `docs/matching-calibration.md`, `docs/KNOWN_LIMITATIONS.md`, `ARCHITECTURE.md`.
+
+API contract changes: `POST /library/files/:id/match` accepts an optional body `{includeReleaseIds}` and can return 400, 404 and 409. The match response adds `contentChanged`, `includedReleaseIds` and `selection.current`; the review list adds `contentChanged`; gate ids add `edition-identifiable`. Selections and rejections can return `409 release_not_reviewed`, and selections `409 file_not_hashed`.
+
+Tests:
+- `tests/matching.test.ts`: 46 tests (was 44). New: calibrated approval refused for an omnibus named only by series and volume, and allowed when the file names it; calibration not demonstrated when accepted held-out files have unknown outcomes. Updated: the gate table (omnibus file against a standard release, and an omnibus release the file does not name) and per-file evaluation (the unknown-outcome file is now an unverified acceptance).
+- `tests/matching.integration.ts`: 19 tests (was 16). New: an approval holds only for the bytes it was made on (stored status before and after rematch, review list, reselection binds the new hash); a manually added release that changed after review is `stale_evidence`; unknown files and releases are 404 for selection and rejection with no key kept. Updated: manual search is refused until the release is included, its label snapshot excludes it, and an unknown included release is 404; a corrected selection to a release never shown goes through `includeReleaseIds`, and a refused key is reusable.
+
+Validation (19 December, Windows PowerShell 5.1, Node 26 on the host, Docker Desktop):
+
+| Command | Result |
+|---|---|
+| `npm run check` | Passed |
+| `npx tsx --test tests/matching.test.ts` | 46/46 passed |
+| `scripts/validate.ps1 -Stage All` | Passed (exit 0) |
+| – Static (`npm ci`, `npm run check`, `npm run build`) | Passed |
+| – Unit | 142 tests: 141 passed, 1 skipped (the existing Windows unreadable-directory test) |
+| – Guard self-test | 40 of 40 cases as expected |
+| – Integration suites (7 files, in the API container) | 81/81 passed, 344 s |
+| – Synthetic seed and Playwright | 9 passed |
+| – Restart persistence | Passed |
+| – Teardown of `mtval-20261219160912-5d889b` | Completed; no containers, volumes, networks or images of the project left. The live `manga-tracker` stack was not touched |
+| Benchmark (same run) | 100,000 files: first scan 256.5 s (390 files/s), incremental rescan 40.3 s, heap 13 to 14 MiB at every tenth (growth 0), peak RSS 318 MiB |
+
+Database migration impact: `016_matching.sql` was revised in place again before merge (unmerged, applied only to disposable validation databases): `file_matches.file_sha256` and `included_release_ids`, `file_match_selections.file_sha256 NOT NULL`. Still additive. A database that applied an earlier version of 016 must drop the matching tables, delete the 016 row from the migration table and migrate again. Rollback: unchanged (revert the code; after a backup drop the nine matching tables).
+
+Limitations:
+- Content binding is as fresh as the scanner's hash. An incremental scan treats a file with unchanged size and mtime as unchanged, so a replacement that keeps both is detected only by a `full` scan.
+- A label recorded before the file's bytes changed stays in the calibration data; it describes the evidence the reviewer decided on.
+- A plain rematch without `includeReleaseIds` drops releases added by manual search (the selected release always stays scored).
+- The earlier limitations remain: the 400-release cap is not exercised at scale, a replay returns the current stored match, and operational gates are not part of the calibration decision.
+
+Review: the corrections need independent re-review on the new head. The implementer (Claude Code) is not an independent reviewer.
+
+Outstanding: independent re-review, owner merge, owner decision after merge on the exact-ISBN rule, then MANGA-009 (issue #7).

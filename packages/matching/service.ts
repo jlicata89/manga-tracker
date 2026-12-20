@@ -16,6 +16,7 @@ import {
   DEFAULT_THRESHOLD,
   IDENTITY_GATES,
   matchFile,
+  type MatchContext,
   type MatchResult,
   type RankedCandidate,
 } from "./decide.ts";
@@ -41,6 +42,8 @@ export const AUTHORITATIVE_SOURCES: ReadonlySet<string> = new Set(
 );
 const MAX_SERIES = 50;
 const MAX_RELEASES = 400;
+/** Releases a reviewer may add to a match by manual search, per request. */
+export const MAX_INCLUDED_RELEASES = 20;
 
 export class MatchingError extends Error {
   constructor(
@@ -317,7 +320,6 @@ interface CandidateRow {
   aliases: string[];
   identity_conflicts: CatalogCandidate["identityConflicts"];
   isbn_shared_with: number;
-  retrieved: boolean;
 }
 
 function toCandidate(
@@ -351,25 +353,28 @@ function toCandidate(
 
 /**
  * Catalog releases worth scoring:
- * - reserved, never cut by the cap: every release with one of the file's ISBNs, the file's selected release and any
- *   release a request names;
+ * - reserved, never cut by the cap: every release with one of the file's ISBNs, and the pinned releases (the file's
+ *   selection and releases a reviewer added by manual search);
  * - capped at MAX_RELEASES, best series first: releases of the series whose titles, work titles or aliases share the
  *   most words with the file's titles, plus series of approved mappings.
- * Releases the catalog excludes (novels, conflicting classifications) are never candidates. `retrieved` marks
- * releases found from the file's own evidence and selection, as opposed to only a request's explicit ids.
+ * Releases the catalog excludes (novels, conflicting classifications) are never candidates.
+ *
+ * `ignoreMappingsOf` leaves out the mappings that file's own selections created. With no pinned releases, that gives
+ * the matcher's own candidate set for the file, free of anything its reviewer supplied (calibration labels use it).
  */
 export async function findCandidates(
   db: Db,
   e: FileEvidence,
-  selectedReleaseIds: string[] = [],
-  requestedReleaseIds: string[] = [],
-) {
+  pinnedReleaseIds: string[] = [],
+  ignoreMappingsOf: string | null = null,
+): Promise<CatalogCandidate[]> {
   const keys = e.titles.map((t) => titleKey(t.value)).filter(Boolean);
   const mapped = new Set<string>(
     (
       await db.query(
-        "SELECT series_id FROM series_mappings WHERE title_key = ANY($1::text[])",
-        [keys],
+        `SELECT series_id FROM series_mappings
+         WHERE title_key = ANY($1::text[]) AND ($2::uuid IS NULL OR file_id IS DISTINCT FROM $2::uuid)`,
+        [keys, ignoreMappingsOf],
       )
     ).rows.map((r) => r.series_id),
   );
@@ -388,29 +393,22 @@ export async function findCandidates(
        SELECT r.id FROM releases r JOIN editions e ON e.id = r.edition_id JOIN top_series t ON t.id = e.series_id
        WHERE NOT catalog_release_is_excluded(r, e.format)
        ORDER BY t.score DESC, r.id LIMIT ${MAX_RELEASES}
-     ), retrieved AS (
+     ), wanted AS (
        SELECT id FROM titled
        UNION SELECT id FROM releases WHERE isbn13 = ANY($2::text[])
        UNION SELECT unnest($4::uuid[])
      )
-     SELECT ${CANDIDATE_COLUMNS}, r.id IN (SELECT id FROM retrieved) AS retrieved ${CANDIDATE_FROM}
-     WHERE NOT catalog_release_is_excluded(r, e.format)
-       AND (r.id IN (SELECT id FROM retrieved) OR r.id = ANY($5::uuid[]))
+     SELECT ${CANDIDATE_COLUMNS} ${CANDIDATE_FROM}
+     WHERE NOT catalog_release_is_excluded(r, e.format) AND r.id IN (SELECT id FROM wanted)
      ORDER BY r.id`,
     [
       searchTokens(e),
       e.isbns.map((i) => i.value),
       [...mapped],
-      selectedReleaseIds,
-      requestedReleaseIds,
+      pinnedReleaseIds,
     ],
   );
-  return {
-    candidates: rows.map((r) => toCandidate(r, mapped)),
-    retrieved: new Set(
-      rows.filter((r) => r.retrieved).map((r) => r.release_id),
-    ),
-  };
+  return rows.map((r) => toCandidate(r, mapped));
 }
 
 async function claimSources(db: Db, releaseIds: string[]) {
@@ -425,18 +423,16 @@ async function claimSources(db: Db, releaseIds: string[]) {
 }
 
 /**
- * A hash of what a reviewer sees: the file's bytes and metadata, its locks, and the catalog identity evidence of the
- * candidates found from the file's own evidence and selection. Releases a request merely names are left out, so the
- * fingerprint of a decision request equals that of the stored match when nothing has changed.
+ * A hash of what a reviewer sees: the file's bytes and metadata, its locks, and the catalog identity evidence of every
+ * candidate, including releases the reviewer added by manual search. A decision recomputes the match with the stored
+ * match's added releases, so its fingerprint equals the stored one only when none of this changed.
  */
 function evidenceFingerprint(
   file: FileRow,
   locks: FieldLocks,
   candidates: CatalogCandidate[],
-  retrieved: Set<string>,
 ) {
-  const catalog = candidates
-    .filter((c) => retrieved.has(c.releaseId))
+  const catalog = [...candidates]
     .sort((a, b) => a.releaseId.localeCompare(b.releaseId))
     .map((c) => [
       c.releaseId,
@@ -481,10 +477,14 @@ function evidenceFingerprint(
     .digest("hex");
 }
 
+/**
+ * Computes the match of one file. `included` are releases the reviewer added by manual search: they are scored and
+ * shown like retrieved candidates, and become part of the evidence fingerprint.
+ */
 async function computeMatch(
   db: Db,
   fileId: string,
-  requestedReleaseIds: string[] = [],
+  included: string[] = [],
   share = false,
 ) {
   const file = await loadFile(db, fileId, share);
@@ -493,12 +493,9 @@ async function computeMatch(
   const settings = await settingsRow(db);
   // A selected release is always scored, so its evidence stays visible even when retrieval would not find it.
   const selected = (await selectionOf(db, fileId))?.release_id;
-  const { candidates, retrieved } = await findCandidates(
-    db,
-    evidence,
-    selected ? [selected] : [],
-    requestedReleaseIds,
-  );
+  const candidates = await findCandidates(db, evidence, [
+    ...new Set([...(selected ? [selected] : []), ...included]),
+  ]);
   const byteDuplicates = file.sha256
     ? (
         await db.query(
@@ -508,19 +505,23 @@ async function computeMatch(
         )
       ).rows[0].n
     : 0;
+  // Other files approved for a release: a selection or automatic approval still bound to that file's current bytes.
   const held = new Map<string, number>(
     (
       await db.query(
         `SELECT release_id, count(*)::int AS n FROM (
-           SELECT release_id, file_id FROM file_match_selections WHERE file_id <> $1
-           UNION SELECT release_id, file_id FROM file_matches WHERE status = 'auto-approved' AND file_id <> $1
+           SELECT s.release_id, s.file_id FROM file_match_selections s
+             JOIN library_files f ON f.id = s.file_id AND f.sha256 = s.file_sha256 WHERE s.file_id <> $1
+           UNION SELECT m.release_id, m.file_id FROM file_matches m
+             JOIN library_files f ON f.id = m.file_id AND f.sha256 = m.file_sha256
+             WHERE m.status = 'auto-approved' AND m.file_id <> $1
          ) x WHERE release_id = ANY($2::uuid[]) GROUP BY release_id`,
         [fileId, candidates.map((c) => c.releaseId)],
       )
     ).rows.map((r) => [r.release_id, r.n]),
   );
   const model = usableModel(settings);
-  const result = matchFile(evidence, candidates, {
+  const ctx: MatchContext = {
     threshold: settings.threshold,
     calibration: model,
     exactIsbnRuleEnabled: settings.exact_isbn_rule,
@@ -528,13 +529,16 @@ async function computeMatch(
     heldBy: (id) => held.get(id) ?? 0,
     // The import engine (MANGA-009) will supply a validated dry-run plan. Until then no file can pass this gate.
     importPlan: null,
-  });
+  };
+  const result = matchFile(evidence, candidates, ctx);
   return {
     file,
     evidence,
+    ctx,
     result,
+    included: [...new Set(included)].sort(),
     calibrationId: model ? settings.active_calibration_id : null,
-    fingerprint: evidenceFingerprint(file, locks, candidates, retrieved),
+    fingerprint: evidenceFingerprint(file, locks, candidates),
   };
 }
 
@@ -546,6 +550,11 @@ export interface MatchResponse {
   fileId: string;
   relativePath: string;
   status: "needs-review" | "auto-approved" | "approved";
+  /**
+   * True when the file's bytes changed after this match was computed. Its status is then needs-review whatever was
+   * stored, until the file is matched again.
+   */
+  contentChanged: boolean;
   revision: number;
   matchedAt: string;
   decision: MatchResult["decision"];
@@ -559,10 +568,14 @@ export interface MatchResponse {
   candidates: ReturnType<typeof candidateView>[];
   conflicts: RankedCandidate["conflicts"];
   evidence: FileEvidence;
+  /** Releases the reviewer added to this match by manual search; only these and retrieved candidates may be decided. */
+  includedReleaseIds: string[];
   selection: {
     releaseId: string;
     selectedBy: string;
     selectedAt: string;
+    /** False when the selection was made on other bytes than the file's current ones: it no longer approves the file. */
+    current: boolean;
   } | null;
 }
 
@@ -605,19 +618,35 @@ function candidateView(c: RankedCandidate, claimUrls: string[]) {
 
 async function selectionOf(db: Db, fileId: string) {
   const { rows } = await db.query(
-    "SELECT release_id, selected_by, selected_at FROM file_match_selections WHERE file_id = $1",
+    "SELECT release_id, selected_by, selected_at, file_sha256 FROM file_match_selections WHERE file_id = $1",
     [fileId],
   );
   return rows[0] as
-    { release_id: string; selected_by: string; selected_at: Date } | undefined;
+    | {
+        release_id: string;
+        selected_by: string;
+        selected_at: Date;
+        file_sha256: string;
+      }
+    | undefined;
 }
 
-const selectionView = (selection: Awaited<ReturnType<typeof selectionOf>>) =>
+/** A selection approves only the bytes it was made on. */
+const selectionCurrent = (
+  selection: Awaited<ReturnType<typeof selectionOf>>,
+  sha256: string | null,
+) => !!selection && sha256 !== null && selection.file_sha256 === sha256;
+
+const selectionView = (
+  selection: Awaited<ReturnType<typeof selectionOf>>,
+  sha256: string | null,
+) =>
   selection
     ? {
         releaseId: selection.release_id,
         selectedBy: selection.selected_by,
         selectedAt: selection.selected_at.toISOString(),
+        current: selectionCurrent(selection, sha256),
       }
     : null;
 
@@ -627,22 +656,40 @@ async function store(
 ): Promise<MatchResponse> {
   const { file, evidence, result } = computed;
   const selection = await selectionOf(db, file.id);
+  const current = selectionCurrent(selection, file.sha256);
   const top = result.candidates[0];
-  const status = selection
+  const status = current
     ? "approved"
     : result.decision === "AUTO_APPROVED"
       ? "auto-approved"
       : "needs-review";
-  // The row names the selected release when there is one, with that release's own scores.
-  const chosen = selection
-    ? result.ranked.find((c) => c.candidate.releaseId === selection.release_id)
+  const reasons = [...result.reasons];
+  let explanation = result.explanation;
+  if (selection && !current) {
+    const note =
+      "The selection was made on other file contents (the SHA-256 changed); it no longer approves this file. Review the new evidence and select again.";
+    reasons.unshift(`selection: ${note}`);
+    explanation = `${note} ${explanation}`;
+  }
+  // The row names the selected release when the selection is current, with that release's own scores.
+  const chosen = current
+    ? result.ranked.find((c) => c.candidate.releaseId === selection!.release_id)
     : top;
-  const releaseId = selection?.release_id ?? top?.candidate.releaseId ?? null;
-  // The display list is the top candidates, plus the selected release wherever it ranks.
-  const shown =
-    chosen && !result.candidates.includes(chosen)
-      ? [...result.candidates, chosen]
-      : result.candidates;
+  const releaseId = current
+    ? selection!.release_id
+    : (top?.candidate.releaseId ?? null);
+  // The display list is the top candidates, plus the selected and manually added releases wherever they rank.
+  const pinned = new Set([
+    ...(selection ? [selection.release_id] : []),
+    ...computed.included,
+  ]);
+  const shown = [
+    ...result.candidates,
+    ...result.ranked.filter(
+      (c) =>
+        pinned.has(c.candidate.releaseId) && !result.candidates.includes(c),
+    ),
+  ];
   const urls = await claimSources(
     db,
     shown.map((c) => c.candidate.releaseId),
@@ -653,24 +700,27 @@ async function store(
     policyVersion: result.policyVersion,
     threshold: result.threshold,
     calibrationId: computed.calibrationId,
-    explanation: result.explanation,
-    reasons: result.reasons,
+    explanation,
+    reasons,
     gates: result.gates,
     candidates: shown.map((c) =>
       candidateView(c, urls.get(c.candidate.releaseId) ?? []),
     ),
     conflicts: top?.conflicts ?? [],
     evidence,
+    includedReleaseIds: computed.included,
   };
   const { rows } = await db.query(
     `INSERT INTO file_matches(file_id, status, decision, rule, release_id, raw_score, calibrated_confidence,
-                              policy_version, calibration_id, result, evidence_fingerprint)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+                              policy_version, calibration_id, result, evidence_fingerprint, file_sha256,
+                              included_release_ids)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
      ON CONFLICT (file_id) DO UPDATE SET status = excluded.status, decision = excluded.decision, rule = excluded.rule,
        release_id = excluded.release_id, raw_score = excluded.raw_score,
        calibrated_confidence = excluded.calibrated_confidence, policy_version = excluded.policy_version,
        calibration_id = excluded.calibration_id, result = excluded.result,
-       evidence_fingerprint = excluded.evidence_fingerprint,
+       evidence_fingerprint = excluded.evidence_fingerprint, file_sha256 = excluded.file_sha256,
+       included_release_ids = excluded.included_release_ids,
        revision = file_matches.revision + 1, matched_at = now()
      RETURNING revision, matched_at`,
     [
@@ -685,16 +735,19 @@ async function store(
       computed.calibrationId,
       JSON.stringify(body),
       computed.fingerprint,
+      file.sha256,
+      computed.included,
     ],
   );
   return {
     fileId: file.id,
     relativePath: file.relative_path,
     status,
+    contentChanged: false,
     revision: rows[0].revision,
     matchedAt: rows[0].matched_at.toISOString(),
     ...body,
-    selection: selectionView(selection),
+    selection: selectionView(selection, file.sha256),
   };
 }
 
@@ -703,13 +756,32 @@ const lockFile = (db: Db, fileId: string) =>
     `file-match:${fileId}`,
   ]);
 
-/** Computes and stores the match of one file. A stored manual selection is kept and reported, never replaced. */
-export async function matchAndStore(fileId: string) {
+/**
+ * Computes and stores the match of one file. A stored manual selection is kept and reported, never replaced.
+ * `includeReleaseIds` adds releases found by manual search: they are scored against the file and shown with their
+ * evidence, and only then can a selection or rejection name them.
+ */
+export async function matchAndStore(
+  fileId: string,
+  includeReleaseIds: string[] = [],
+) {
+  if (includeReleaseIds.length > MAX_INCLUDED_RELEASES)
+    throw new MatchingError(
+      400,
+      "too_many_releases",
+      `Include at most ${MAX_INCLUDED_RELEASES} releases`,
+    );
   return transaction(async (c) => {
     await lockFile(c, fileId);
-    return store(c, await computeMatch(c, fileId, [], true));
+    for (const id of new Set(includeReleaseIds)) await requireRelease(c, id);
+    return store(c, await computeMatch(c, fileId, includeReleaseIds, true));
   });
 }
+
+/** Whether the file's bytes differ from those its stored match was computed on (SQL over m and f). */
+const CONTENT_CHANGED = "(m.file_sha256 IS DISTINCT FROM f.sha256)";
+/** The stored status, except that an approval of other bytes than the file's current ones is needs-review. */
+const EFFECTIVE_STATUS = `(CASE WHEN ${CONTENT_CHANGED} THEN 'needs-review' ELSE m.status END)`;
 
 /** The stored match. Inside a transaction, pass its client: the reads then never wait for a second connection. */
 export async function storedMatch(
@@ -717,7 +789,8 @@ export async function storedMatch(
   db: Db = pool,
 ): Promise<MatchResponse> {
   const { rows } = await db.query(
-    `SELECT m.status, m.revision, m.matched_at, m.result, f.relative_path
+    `SELECT ${EFFECTIVE_STATUS} AS status, ${CONTENT_CHANGED} AS content_changed, m.revision, m.matched_at, m.result,
+            f.relative_path, f.sha256
      FROM file_matches m JOIN library_files f ON f.id = m.file_id WHERE m.file_id = $1`,
     [fileId],
   );
@@ -731,10 +804,11 @@ export async function storedMatch(
     fileId,
     relativePath: rows[0].relative_path,
     status: rows[0].status,
+    contentChanged: rows[0].content_changed,
     revision: rows[0].revision,
     matchedAt: rows[0].matched_at.toISOString(),
     ...rows[0].result,
-    selection: selectionView(await selectionOf(db, fileId)),
+    selection: selectionView(await selectionOf(db, fileId), rows[0].sha256),
   };
 }
 
@@ -744,10 +818,11 @@ export async function listMatches(
   limit: number,
 ) {
   const { rows } = await pool.query(
-    `SELECT m.file_id, f.relative_path, m.status, m.decision, m.release_id, m.raw_score::float8 AS raw_score,
+    `SELECT m.file_id, f.relative_path, ${EFFECTIVE_STATUS} AS status, ${CONTENT_CHANGED} AS content_changed,
+            m.decision, m.release_id, m.raw_score::float8 AS raw_score,
             m.calibrated_confidence::float8 AS calibrated_confidence, m.revision, m.matched_at
      FROM file_matches m JOIN library_files f ON f.id = m.file_id
-     WHERE m.status = $1 ORDER BY m.matched_at, m.file_id OFFSET $2 LIMIT $3`,
+     WHERE ${EFFECTIVE_STATUS} = $1 ORDER BY m.matched_at, m.file_id OFFSET $2 LIMIT $3`,
     [status, cursor, limit + 1],
   );
   return {
@@ -755,6 +830,7 @@ export async function listMatches(
       fileId: r.file_id,
       relativePath: r.relative_path,
       status: r.status,
+      contentChanged: r.content_changed,
       decision: r.decision,
       releaseId: r.release_id,
       rawScore: r.raw_score,
@@ -772,7 +848,7 @@ export async function listMatches(
 
 async function storedState(db: Db, fileId: string) {
   const { rows } = await db.query(
-    "SELECT revision, evidence_fingerprint FROM file_matches WHERE file_id = $1",
+    "SELECT revision, evidence_fingerprint, included_release_ids FROM file_matches WHERE file_id = $1",
     [fileId],
   );
   if (!rows.length)
@@ -781,7 +857,24 @@ async function storedState(db: Db, fileId: string) {
       "not_matched",
       "Match the file before deciding on it",
     );
-  return rows[0] as { revision: number; evidence_fingerprint: string };
+  return rows[0] as {
+    revision: number;
+    evidence_fingerprint: string;
+    included_release_ids: string[];
+  };
+}
+
+/** A decision may name only a release the reviewed match scored and showed: a retrieved or manually added one. */
+function requireReviewed(
+  computed: Awaited<ReturnType<typeof computeMatch>>,
+  releaseId: string,
+) {
+  if (!computed.result.ranked.some((c) => c.candidate.releaseId === releaseId))
+    throw new MatchingError(
+      409,
+      "release_not_reviewed",
+      "This release is not a candidate of the match you reviewed. Match the file again with the release in includeReleaseIds, review its evidence, then decide with the new revision",
+    );
 }
 
 /**
@@ -825,8 +918,11 @@ function labelGroups(e: FileEvidence, ranked: RankedCandidate[]) {
 
 /**
  * Records a review outcome in the file's single label record: a selection replaces any earlier one (so a corrected
- * selection never leaves two approvals) and is removed from the rejections; a rejection is added. The candidate
- * snapshot is refreshed with the full raw-ranked list the decision was made on.
+ * selection never leaves two approvals) and is removed from the rejections; a rejection is added.
+ *
+ * The candidate snapshot is the matcher's own candidate set for the file, ranked as the runtime would rank it: no
+ * selected or manually added release, and no mapping this file's own selections created. What the reviewer chose is
+ * only the outcome label, so calibration never evaluates a candidate the reviewer supplied.
  */
 async function recordLabel(
   db: Db,
@@ -834,7 +930,12 @@ async function recordLabel(
   change: { select: string } | { reject: string },
   actor: string,
 ) {
-  const ranked = computed.result.ranked;
+  const own = matchFile(
+    computed.evidence,
+    await findCandidates(db, computed.evidence, [], computed.file.id),
+    computed.ctx,
+  );
+  const ranked = own.ranked;
   const prior = (
     await db.query(
       `SELECT selected_release_id, rejected_release_ids FROM match_labels
@@ -854,8 +955,8 @@ async function recordLabel(
     if (selected === change.reject) selected = null;
   }
   const identityGatesPassed =
-    computed.result.gates.length > 0 &&
-    computed.result.gates
+    own.gates.length > 0 &&
+    own.gates
       .filter((g) => IDENTITY_GATES.includes(g.id))
       .every((g) => g.passed);
   await db.query(
@@ -884,6 +985,23 @@ async function recordLabel(
   );
 }
 
+/** 404 for an unknown file or release, before anything is written (an idempotency key references both). */
+async function requireExists(db: Db, fileId: string, releaseId: string) {
+  const { rows } = await db.query(
+    `SELECT EXISTS (SELECT 1 FROM library_files WHERE id = $1) AS file,
+            EXISTS (SELECT 1 FROM releases WHERE id = $2) AS release`,
+    [fileId, releaseId],
+  );
+  if (!rows[0].file)
+    throw new MatchingError(
+      404,
+      "file_not_found",
+      "No library file has this id",
+    );
+  if (!rows[0].release)
+    throw new MatchingError(404, "release_not_found", "No release has this id");
+}
+
 async function requireRelease(db: Db, releaseId: string) {
   const { rows } = await db.query(
     `SELECT r.id, catalog_release_is_excluded(r, e.format) AS excluded FROM releases r JOIN editions e ON e.id = r.edition_id
@@ -902,9 +1020,11 @@ async function requireRelease(db: Db, releaseId: string) {
 
 /**
  * Records the user's choice of release for a file ("Approve", "Choose another" or a manual search). Requires the
- * revision of the match the user saw, unchanged file and catalog evidence, and an idempotency key. Every key is kept:
- * repeating a request with its key replays the stored match, and a key is never accepted for a different request.
- * Updates the file's label record and maps the file's titles to the chosen series.
+ * revision of the match the user saw, unchanged file and catalog evidence, a release that match scored (a manual
+ * search result is first added with matchAndStore's includeReleaseIds), and an idempotency key. The selection is
+ * bound to the file's SHA-256: it approves those bytes only. Every key is kept: repeating a request with its key
+ * replays the stored match, and a key is never accepted for a different request. Updates the file's label record and
+ * maps the file's titles to the chosen series.
  */
 export async function selectRelease(
   fileId: string,
@@ -915,6 +1035,7 @@ export async function selectRelease(
 ) {
   return transaction(async (c) => {
     await lockFile(c, fileId);
+    await requireExists(c, fileId, releaseId);
     // Claim the key atomically. A concurrent request with the same key waits here for the first to finish.
     const claimed = await c.query(
       `INSERT INTO match_idempotency_keys(idempotency_key, file_id, release_id) VALUES ($1, $2, $3)
@@ -938,16 +1059,28 @@ export async function selectRelease(
     }
     await requireRelease(c, releaseId);
     const stored = await storedState(c, fileId);
-    const computed = await computeMatch(c, fileId, [releaseId], true);
+    const computed = await computeMatch(
+      c,
+      fileId,
+      stored.included_release_ids,
+      true,
+    );
     requireFresh(stored, revision, computed);
+    requireReviewed(computed, releaseId);
+    if (!computed.file.sha256)
+      throw new MatchingError(
+        409,
+        "file_not_hashed",
+        "The file's contents have no SHA-256, so an approval cannot be bound to them; rescan it first",
+      );
     const previous = await selectionOf(c, fileId);
     const proposed = computed.result.ranked[0]?.candidate.releaseId ?? null;
     await c.query(
-      `INSERT INTO file_match_selections(file_id, release_id, selected_by, match_revision)
-       VALUES ($1, $2, $3, $4)
+      `INSERT INTO file_match_selections(file_id, release_id, selected_by, match_revision, file_sha256)
+       VALUES ($1, $2, $3, $4, $5)
        ON CONFLICT (file_id) DO UPDATE SET release_id = excluded.release_id, selected_by = excluded.selected_by,
-         selected_at = now(), match_revision = excluded.match_revision`,
-      [fileId, releaseId, actor, revision],
+         selected_at = now(), match_revision = excluded.match_revision, file_sha256 = excluded.file_sha256`,
+      [fileId, releaseId, actor, revision, computed.file.sha256],
     );
     await recordLabel(c, computed, { select: releaseId }, actor);
     const series = (
@@ -972,18 +1105,26 @@ export async function selectRelease(
       "matching.select",
       "library_file",
       fileId,
-      previous ? { releaseId: previous.release_id } : null,
-      { releaseId, revision, proposed },
+      previous
+        ? { releaseId: previous.release_id, fileSha256: previous.file_sha256 }
+        : null,
+      { releaseId, revision, proposed, fileSha256: computed.file.sha256 },
     );
     // Recompute after the selection and mapping, so the stored evidence and fingerprint describe the new state.
     return {
       replayed: false,
-      match: await store(c, await computeMatch(c, fileId, [], true)),
+      match: await store(
+        c,
+        await computeMatch(c, fileId, stored.included_release_ids, true),
+      ),
     };
   });
 }
 
-/** Records that a candidate is wrong for this file. The selected release cannot be rejected. */
+/**
+ * Records that a candidate is wrong for this file. Like a selection it needs the reviewed revision and evidence and a
+ * release that match scored. The selected release cannot be rejected.
+ */
 export async function rejectRelease(
   fileId: string,
   releaseId: string,
@@ -992,10 +1133,17 @@ export async function rejectRelease(
 ) {
   return transaction(async (c) => {
     await lockFile(c, fileId);
+    await requireExists(c, fileId, releaseId);
     await requireRelease(c, releaseId);
     const stored = await storedState(c, fileId);
-    const computed = await computeMatch(c, fileId, [releaseId], true);
+    const computed = await computeMatch(
+      c,
+      fileId,
+      stored.included_release_ids,
+      true,
+    );
     requireFresh(stored, revision, computed);
+    requireReviewed(computed, releaseId);
     if ((await selectionOf(c, fileId))?.release_id === releaseId)
       throw new MatchingError(
         409,
@@ -1007,7 +1155,10 @@ export async function rejectRelease(
       releaseId,
       revision,
     });
-    return store(c, await computeMatch(c, fileId, [], true));
+    return store(
+      c,
+      await computeMatch(c, fileId, stored.included_release_ids, true),
+    );
   });
 }
 
@@ -1050,7 +1201,15 @@ export async function setLock(
       { [field]: before[field] ?? null },
       { [field]: value },
     );
-    return store(c, await computeMatch(c, fileId, [], true));
+    // Releases the reviewer added by manual search stay in the match.
+    const included =
+      (
+        await c.query(
+          "SELECT included_release_ids FROM file_matches WHERE file_id = $1",
+          [fileId],
+        )
+      ).rows[0]?.included_release_ids ?? [];
+    return store(c, await computeMatch(c, fileId, included, true));
   });
 }
 

@@ -245,10 +245,16 @@ export interface ReliabilityBin {
 }
 
 export interface RateWithInterval {
-  /** Held-out files the runtime decision would approve automatically. */
+  /** Held-out files the runtime decision would approve automatically, whether or not their outcome is verified. */
   accepted: number;
-  /** Of those, files whose top candidate was not the right release. */
+  /** Of those, files whose top candidate is known not to be the right release. */
   falseAcceptances: number;
+  /**
+   * Of those, files whose top candidate's correctness is unknown (neither selected nor rejected). They are never
+   * assumed right: `rate` and `interval` count each one as a false acceptance, and any one blocks demonstration.
+   */
+  unverified: number;
+  /** (falseAcceptances + unverified) / accepted: the worst case over the unverified acceptances. */
   rate: number | null;
   interval: {
     lower: number;
@@ -282,14 +288,26 @@ export interface Evaluation extends RateWithInterval {
   }[];
 }
 
-function rate(accepted: number, falseAcceptances: number): RateWithInterval {
+function rate(
+  accepted: number,
+  falseAcceptances: number,
+  unverified: number,
+): RateWithInterval {
   if (!accepted)
-    return { accepted, falseAcceptances, rate: null, interval: null };
-  const ci = clopperPearson(falseAcceptances, accepted);
+    return {
+      accepted,
+      falseAcceptances,
+      unverified,
+      rate: null,
+      interval: null,
+    };
+  const worst = falseAcceptances + unverified;
+  const ci = clopperPearson(worst, accepted);
   return {
     accepted,
     falseAcceptances,
-    rate: falseAcceptances / accepted,
+    unverified,
+    rate: worst / accepted,
     interval: { ...ci, confidence: 0.95, method: "clopper-pearson" },
   };
 }
@@ -305,7 +323,8 @@ function topCorrect(file: LabeledFile): boolean | null {
 /**
  * Evaluates a model on held-out files. Reliability, Brier score and ECE describe the candidate-level probabilities.
  * The false-acceptance rate and its interval count one runtime decision per file, so the trials are files and labels
- * of one file never count as independent trials.
+ * of one file never count as independent trials. Every held-out file the decision accepts is a trial, including one
+ * whose outcome is unknown; such a file counts as a false acceptance, never as a right one.
  */
 export function evaluate(
   model: CalibrationModel,
@@ -337,18 +356,18 @@ export function evaluate(
       (b.count / scored.length) * Math.abs(b.meanPredicted - b.observedRate);
   });
 
-  const decided = heldOut.flatMap((file) => {
-    const correct = topCorrect(file);
-    return correct === null
-      ? []
-      : [{ file, correct, decision: decisionOf(model, file, threshold) }];
-  });
+  const decided = heldOut.map((file) => ({
+    file,
+    correct: topCorrect(file),
+    decision: decisionOf(model, file, threshold),
+  }));
   const accepted = decided.filter((d) => d.decision.accepted);
-  const errors = accepted.filter((d) => !d.correct);
+  const errors = accepted.filter((d) => d.correct === false);
+  const unverified = accepted.filter((d) => d.correct === null);
   const groupNames = [...new Set(decided.flatMap((d) => d.file.groups))].sort();
   return {
     threshold,
-    files: decided.length,
+    files: decided.filter((d) => d.correct !== null).length,
     examples: scored.length,
     positives: examples.filter((e) => e.label === 1).length,
     negatives: examples.filter((e) => e.label === 0).length,
@@ -358,14 +377,19 @@ export function evaluate(
       : null,
     ece: scored.length ? ece : null,
     reliability: bins,
-    ...rate(accepted.length, errors.length),
-    falseRejections: decided.filter((d) => d.correct && !d.decision.accepted)
-      .length,
+    ...rate(accepted.length, errors.length, unverified.length),
+    falseRejections: decided.filter(
+      (d) => d.correct === true && !d.decision.accepted,
+    ).length,
     groups: groupNames.map((group) => {
       const inGroup = accepted.filter((d) => d.file.groups.includes(group));
       return {
         group,
-        ...rate(inGroup.length, inGroup.filter((d) => !d.correct).length),
+        ...rate(
+          inGroup.length,
+          inGroup.filter((d) => d.correct === false).length,
+          inGroup.filter((d) => d.correct === null).length,
+        ),
       };
     }),
     errors: errors.map((d) => ({
@@ -384,7 +408,7 @@ export const CALIBRATION_REQUIREMENTS = {
   /** Held-out files whose top candidate's correctness is known. */
   minHeldOutFiles: 100,
   minHeldOutPerOutcome: 25,
-  /** Held-out files the runtime decision accepts. */
+  /** Held-out files the runtime decision accepts whose top candidate is verified right or wrong. */
   minAccepted: 60,
   maxEce: 0.05,
 } as const;
@@ -407,7 +431,8 @@ export interface CalibrationRun {
 
 /**
  * Fits on the training files and evaluates on the held-out files. `demonstrated` requires enough data on both sides,
- * at least `minAccepted` held-out files accepted by the runtime decision, the upper bound of the 95% interval of their
+ * at least `minAccepted` held-out files accepted by the runtime decision with a verified outcome, no accepted held-out
+ * file without one, the upper bound of the 95% interval of their
  * false-acceptance rate no higher than 1 - threshold, every reported group's observed rate within that bound, and a
  * small calibration error.
  */
@@ -471,13 +496,18 @@ export function calibrate(
   const ev = evaluate(run.model, heldOut, options.threshold);
   run.evaluation = ev;
   const allowed = 1 - options.threshold;
-  if (ev.accepted < req.minAccepted)
+  const verifiedAccepted = ev.accepted - ev.unverified;
+  if (verifiedAccepted < req.minAccepted)
     run.reasons.push(
-      `${ev.accepted} held-out files would be approved automatically; needs ${req.minAccepted}`,
+      `${verifiedAccepted} held-out files with a verified outcome would be approved automatically; needs ${req.minAccepted}`,
+    );
+  if (ev.unverified)
+    run.reasons.push(
+      `${ev.unverified} held-out files would be approved automatically without a verified outcome; select or reject their top candidates before certifying the threshold`,
     );
   if (ev.interval && ev.interval.upper > allowed + 1e-12)
     run.reasons.push(
-      `false-acceptance rate ${ev.falseAcceptances}/${ev.accepted} files, 95% upper bound ${ev.interval.upper.toFixed(4)} exceeds ${allowed.toFixed(4)}`,
+      `false-acceptance rate ${ev.falseAcceptances + ev.unverified}/${ev.accepted} files (${ev.unverified} unverified counted as false), 95% upper bound ${ev.interval.upper.toFixed(4)} exceeds ${allowed.toFixed(4)}`,
     );
   if (ev.ece === null || ev.ece > req.maxEce)
     run.reasons.push(
@@ -486,7 +516,7 @@ export function calibrate(
   for (const g of ev.groups)
     if (g.rate !== null && g.rate > allowed + 1e-12)
       run.reasons.push(
-        `group '${g.group}' false-acceptance rate ${g.falseAcceptances}/${g.accepted} exceeds ${allowed.toFixed(4)}`,
+        `group '${g.group}' false-acceptance rate ${g.falseAcceptances + g.unverified}/${g.accepted} exceeds ${allowed.toFixed(4)}`,
       );
   run.demonstrated = run.reasons.length === 0;
   return run;

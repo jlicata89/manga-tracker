@@ -11,6 +11,7 @@ import {
   listMatches,
   matchAndStore,
   MatchingError,
+  MAX_INCLUDED_RELEASES,
   rejectRelease,
   runCalibration,
   selectRelease,
@@ -20,7 +21,8 @@ import {
 } from "../../packages/matching/service";
 
 // The matching evidence API (MANGA-008). It reads and writes matching state only: no import, file write or catalog
-// change happens here. Selections require the match revision the client saw and an Idempotency-Key header.
+// change happens here. Selections require the match revision the client saw and an Idempotency-Key header, and may
+// name only a candidate of that match: a manual search result is first added with includeReleaseIds.
 
 const prefix = "/api/v1";
 const text = z.string();
@@ -86,6 +88,11 @@ export const matchResponse = z.object({
   fileId: z.uuid(),
   relativePath: text,
   status: z.enum(["needs-review", "auto-approved", "approved"]),
+  contentChanged: z
+    .boolean()
+    .describe(
+      "The file's bytes changed since this match; it reads as needs-review until matched again",
+    ),
   revision: z.int(),
   matchedAt: timestamp,
   decision: z.enum(["AUTO_APPROVED", "NEEDS_REVIEW"]),
@@ -101,10 +108,33 @@ export const matchResponse = z.object({
   candidates: z.array(candidateView),
   conflicts: z.array(conflict),
   evidence: z.record(text, z.unknown()),
+  includedReleaseIds: z
+    .array(z.uuid())
+    .describe("Releases added to this match by manual search"),
   selection: z
-    .object({ releaseId: z.uuid(), selectedBy: text, selectedAt: timestamp })
+    .object({
+      releaseId: z.uuid(),
+      selectedBy: text,
+      selectedAt: timestamp,
+      current: z
+        .boolean()
+        .describe(
+          "False when the selection was made on other file contents; it then approves nothing",
+        ),
+    })
     .nullable(),
 });
+const matchBody = z
+  .object({
+    includeReleaseIds: z
+      .array(z.uuid())
+      .max(MAX_INCLUDED_RELEASES)
+      .optional()
+      .describe(
+        "Releases found by manual search, to score against the file and show before deciding on them",
+      ),
+  })
+  .strict();
 const decisionBody = z.object({
   releaseId: z.uuid(),
   revision: z.int().min(1),
@@ -159,6 +189,7 @@ const matchItem = z.object({
   fileId: z.uuid(),
   relativePath: text,
   status: text,
+  contentChanged: z.boolean(),
   decision: text,
   releaseId: z.uuid().nullable(),
   rawScore: z.number().nullable(),
@@ -201,9 +232,18 @@ export function matchingRoutes(app: FastifyInstance) {
   );
   app.post(
     prefix + "/library/files/:id/match",
-    contract(matchResponse, { params: idParams, errors: [[404, errorBody]] }),
-    async (req, reply) =>
-      handled(reply, () => matchAndStore(idParams.parse(req.params).id)),
+    contract(matchResponse, {
+      params: idParams,
+      body: matchBody,
+      errors: [400, [404, errorBody], [409, errorBody]],
+    }),
+    async (req, reply) => {
+      const { id } = idParams.parse(req.params);
+      const body = matchBody.parse(req.body ?? {});
+      return handled(reply, () =>
+        matchAndStore(id, body.includeReleaseIds ?? []),
+      );
+    },
   );
   app.post(
     prefix + "/library/files/:id/match/selection",

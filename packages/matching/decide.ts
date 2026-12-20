@@ -30,6 +30,7 @@ export const GATE_IDS = [
   "no-edition-conflict",
   "no-source-conflict",
   "volume-identifiable",
+  "edition-identifiable",
   "archive-valid",
   "not-duplicate",
   "path-valid",
@@ -154,6 +155,20 @@ export function evaluateGates(
       ? number.note
       : `volume not identified: ${number.note}`,
   );
+  // Spec: "Volume/edition fully identifiable". An omnibus or special edition is never inferred from series and number.
+  const edition = editionConfirmed(e, c);
+  const want = candidateEditionTypes(c);
+  gate(
+    "edition-identifiable",
+    edition,
+    edition
+      ? want.length
+        ? `the file states the candidate's edition (${want.join(", ")})`
+        : "a standard edition, and the file names no special edition"
+      : want.length
+        ? `the candidate is a ${want.join(", ")} edition and the file does not state exactly that`
+        : "the file names a special edition; the candidate is a standard edition",
+  );
   gate(
     "archive-valid",
     e.archiveStatus === "valid",
@@ -214,6 +229,7 @@ export const IDENTITY_GATES: readonly GateId[] = [
   "no-edition-conflict",
   "no-source-conflict",
   "volume-identifiable",
+  "edition-identifiable",
   "authoritative-identity",
 ];
 

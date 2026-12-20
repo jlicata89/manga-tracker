@@ -45,6 +45,9 @@ INSERT INTO matching_settings DEFAULT VALUES;
 -- The latest matching result of each file: candidates, scores, evidence, gates and explanation. `revision` is the
 -- token a selection must quote, and `evidence_fingerprint` hashes the file's bytes and metadata, its locks and the
 -- catalog evidence of its candidates: a decision is refused when either no longer matches what was reviewed.
+-- `file_sha256` is the content the match was computed on: when the file's bytes change, the stored status reads as
+-- needs-review until the file is matched again. `included_release_ids` are releases the reviewer added by manual
+-- search; a decision may name only a candidate of the stored match.
 -- Only reconciled scanner rows are matched (the scanner deletes unreconciled rows when it settles a move).
 CREATE TABLE file_matches (
   file_id uuid PRIMARY KEY REFERENCES library_files,
@@ -58,6 +61,8 @@ CREATE TABLE file_matches (
   calibration_id uuid REFERENCES calibration_runs,
   result jsonb NOT NULL,
   evidence_fingerprint text NOT NULL CHECK (evidence_fingerprint ~ '^[0-9a-f]{64}$'),
+  file_sha256 text CHECK (file_sha256 ~ '^[0-9a-f]{64}$'),
+  included_release_ids uuid[] NOT NULL DEFAULT '{}',
   revision integer NOT NULL DEFAULT 1,
   matched_at timestamptz NOT NULL DEFAULT now(),
   CHECK (decision <> 'AUTO_APPROVED' OR (rule IS NOT NULL AND release_id IS NOT NULL))
@@ -65,13 +70,15 @@ CREATE TABLE file_matches (
 CREATE INDEX file_matches_review ON file_matches (status, matched_at);
 
 -- A user's choice of release for a file. It persists across catalog refreshes and rescans and is never replaced by
--- a recomputed match.
+-- a recomputed match. It approves only the bytes it was made on (`file_sha256`): after the file's contents change it
+-- is kept for the record but no longer approves the file.
 CREATE TABLE file_match_selections (
   file_id uuid PRIMARY KEY REFERENCES library_files,
   release_id uuid NOT NULL REFERENCES releases,
   selected_by text NOT NULL,
   selected_at timestamptz NOT NULL DEFAULT now(),
-  match_revision integer NOT NULL
+  match_revision integer NOT NULL,
+  file_sha256 text NOT NULL CHECK (file_sha256 ~ '^[0-9a-f]{64}$')
 );
 CREATE INDEX file_match_selections_release ON file_match_selections (release_id);
 
@@ -108,8 +115,9 @@ CREATE TABLE series_mappings (
 );
 
 -- Labeled review outcomes for calibration, one per file and scoring policy: the selected release (at most one, so a
--- corrected selection replaces the earlier approval), rejected releases, the raw-ranked candidates with the features
--- the scorer produced when the file was last decided, and whether the top candidate passed the identity gates.
+-- corrected selection replaces the earlier approval), rejected releases, the matcher's own raw-ranked candidates
+-- (never a release the reviewer supplied) with the features the scorer produced when the file was last decided, and
+-- whether the top candidate passed the identity gates.
 CREATE TABLE match_labels (
   file_id uuid NOT NULL REFERENCES library_files,
   policy_version text NOT NULL,

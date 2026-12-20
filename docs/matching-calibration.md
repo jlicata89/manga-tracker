@@ -45,7 +45,7 @@ For each file, the service collects candidate releases:
 - always, whatever the cap below:
   - every release carrying one of the file's ISBNs;
   - the file's selected release;
-  - a release a decision request names (a manual search result);
+  - releases the reviewer added by manual search (`includeReleaseIds`, at most 20 per request), kept in the stored match as `included_release_ids`;
 - capped at 400 releases, best series first: the releases of the 50 series whose title, work title or aliases share the most whole words with the file's titles, with series targeted by an approved mapping for one of those titles ranked first.
 
 The catalog's excluded releases (novels, conflicting classifications) are never candidates. A release counts as **authoritative** when it comes from a publisher adapter (`seven-seas`, `kodansha`, `viz-onix` and the other configured source ids) and has a source URL. Manual and fixture releases do not count.
@@ -85,6 +85,7 @@ Every gate is evaluated for the top candidate, and each is tested on its own in 
 | `no-edition-conflict` | No edition or format conflict |
 | `no-source-conflict` | No recorded source disagreement, and no other release with the same ISBN |
 | `volume-identifiable` | The number signal matched (an explicit agreeing number, or both unnumbered) |
+| `edition-identifiable` | The file states exactly the candidate's edition types: an omnibus or other special edition must be named by the file, and a standard edition must not be contradicted by an edition word. Series and number alone never identify a special edition (spec: "Volume/edition fully identifiable") |
 | `archive-valid` | The archive inspected as valid |
 | `not-duplicate` | No other present file has the same SHA-256, and no other file is already approved for this release |
 | `path-valid` | The file is present (not unseen or missing) at a safe relative path |
@@ -99,7 +100,7 @@ The import engine (MANGA-009) does not exist yet, so `import-plan-validated` fai
 - `AUTO_APPROVED` by the **exact-ISBN** rule, only when the owner has enabled it. Every one of these must hold:
   - the file carries exactly one valid ISBN and no invalid one;
   - it is the ISBN of an authoritative release that no other release shares;
-  - the file states the same edition types as the candidate (none for a standard edition): an ISBN alone does not confirm an omnibus or special edition;
+  - the file states the same edition types as the candidate (none for a standard edition): an ISBN alone does not confirm an omnibus or special edition. The `edition-identifiable` gate applies the same requirement to the calibrated rule;
   - the candidate has no conflict of any kind;
   - every gate other than calibration and margin passes, including the agreeing volume number and the import plan.
 - `NEEDS_REVIEW` otherwise, with every failed gate and the rule's refusal reason listed.
@@ -110,8 +111,8 @@ Labels (`match_labels`) come from review decisions. Each file has one label reco
 
 - the selected release, if any. A corrected selection replaces the earlier one, so a file never has two approved releases, and selecting a release removes it from the rejections;
 - the explicitly rejected releases;
-- every scored candidate of the decision, in raw-score order, with the features the scorer produced;
-- whether the identity gates (the seven conflict gates, `volume-identifiable` and `authoritative-identity`) passed for the top candidate;
+- the matcher's own candidates for the file, in raw-score order, with the features the scorer produced. This is the set the runtime would score without any reviewer input: it leaves out the selected release, releases added by manual search, and series mappings created by this file's own selections. The release a reviewer chose is only the outcome label, so a release the matcher never found makes the top candidate wrong (or, with no candidate at all, gives no evaluated decision); it is never evaluated as a candidate;
+- whether the identity gates (the seven conflict gates, `volume-identifiable`, `edition-identifiable` and `authoritative-identity`) passed for the top candidate of that set;
 - reporting groups: `omnibus`, `ambiguous` (a margin below 0.1), `no-isbn` and `one-shot`.
 
 Only records of the current policy version are used. A file with a selection gives one training example per candidate: the selected release is right and every other candidate wrong. A file without one gives a wrong example for each rejected candidate only.
@@ -122,13 +123,14 @@ Fitting and evaluation:
 - **Split**: deterministic, by hashing each file id with a seed, which is the scoring-policy version. A file therefore stays on the same side across runs, so rerunning cannot shop for a favorable held-out set, and the examples of one file never straddle training and held-out data. 30% of files are held out.
 - **Evaluation** on held-out files only:
   - over candidate examples: ten reliability bins (mean predicted against observed rate), Brier score and expected calibration error;
-  - over files: the decision the runtime would make, once per file whose top candidate's correctness is known (it was selected, or another release was selected, or it was rejected). The file is accepted when its identity gates passed, the top candidate's confidence is at least the threshold, and the strongest alternative's is at most 1 − threshold. Reported: files, acceptances, false acceptances, false-acceptance rate with an exact two-sided 95% Clopper-Pearson interval, and false rejections;
+  - over files: the decision the runtime would make, once per held-out file. The file is accepted when its identity gates passed, the top candidate's confidence is at least the threshold, and the strongest alternative's is at most 1 − threshold. An accepted file's outcome is verified when its top candidate was selected, another release was selected, or it was rejected. An accepted file without a verified outcome is `unverified`: it is never assumed right. The false-acceptance rate and its exact two-sided 95% Clopper-Pearson interval count every unverified acceptance as a false one. Reported: files with a known outcome, acceptances, false acceptances, unverified acceptances, the rate and interval, and false rejections;
   - per-group rates and intervals;
   - the list of false acceptances (file, release, confidence, groups), for error analysis.
 - **Demonstrated** requires all of the following. These limits are fixed in code and no setting lowers them:
   - training data of at least 200 candidate examples, with at least 50 right and 50 wrong;
   - at least 100 held-out files with a known outcome, with at least 25 whose top candidate is right and 25 whose top candidate is wrong;
-  - at least 60 held-out files accepted at the threshold;
+  - at least 60 held-out files accepted at the threshold with a verified outcome;
+  - no held-out file accepted without a verified outcome (select or reject the top candidates of such files first);
   - the interval's upper bound no higher than 1 − threshold;
   - every group's observed false-acceptance rate within that bound;
   - expected calibration error at most 0.05.
@@ -151,7 +153,7 @@ All endpoints are authenticated and restricted to the application origin, like t
 
 | Method and path | Purpose |
 |---|---|
-| `POST /library/files/:id/match` | Compute and store the file's match |
+| `POST /library/files/:id/match` | Compute and store the file's match. Optional body `{includeReleaseIds}`: releases found by manual search, scored against the file and shown with their evidence |
 | `GET /library/files/:id/match` | The stored match |
 | `GET /library/matches?status=needs-review` | The review list (also `auto-approved`, `approved`) |
 | `POST /library/files/:id/match/selection` | Approve a release or choose another. Body `{releaseId, revision}`, header `Idempotency-Key` |
@@ -168,13 +170,19 @@ The match response contains:
 - the explanation, the reasons and the gates;
 - candidates ranked by raw score, each with its calibrated confidence (or null), release identity, per-feature evidence, conflicts, missing-field rate and source URLs (release, conflict and claim citations);
 - the file's evidence and locks;
-- the manual selection, if any.
+- `includedReleaseIds`, the releases added by manual search;
+- `contentChanged`, true when the file's bytes changed after the match was computed;
+- the manual selection, if any, with `current`: whether it was made on the file's current bytes.
 
-Selections and rejections must quote the revision of the match the reviewer saw. A stale revision is refused with `409 stale_revision`. The decision is also bound to the evidence: every stored match keeps a SHA-256 fingerprint of the file row (path, size, mtime, hash, archive status, inspector version, ComicInfo, path evidence, presence), its locks, and the identity fields of every candidate found from the file's own evidence and selection. A decision recomputes the fingerprint inside its transaction and is refused with `409 stale_evidence` when the file was replaced, a lock changed or a candidate was refreshed. Matching the file again shows the new evidence. After a catalog refresh, stored matches of affected files are therefore stale until they are matched again.
+Selections and rejections must quote the revision of the match the reviewer saw. A stale revision is refused with `409 stale_revision`. The decision is also bound to the evidence: every stored match keeps a SHA-256 fingerprint of the file row (path, size, mtime, hash, archive status, inspector version, ComicInfo, path evidence, presence), its locks, and the identity fields of every candidate, including releases added by manual search. A decision recomputes the fingerprint inside its transaction and is refused with `409 stale_evidence` when the file was replaced, a lock changed or a candidate was refreshed. Matching the file again shows the new evidence. After a catalog refresh, stored matches of affected files are therefore stale until they are matched again.
+
+A decision may name only a candidate of the stored match. A release found by manual search is first added with `POST /library/files/:id/match` and `includeReleaseIds`, which scores it, shows its evidence and puts it under the fingerprint; the selection then quotes that match's revision. Any other release is refused with `409 release_not_reviewed`. Decisions and locks keep the added releases; a plain rematch without `includeReleaseIds` drops them. An unknown file or release is `404 file_not_found` or `404 release_not_found`, checked before the idempotency key is claimed.
+
+An approval is bound to the file's content. A selection stores the SHA-256 of the bytes it was made on (`file_match_selections.file_sha256`), and a file without a hash cannot be selected (`409 file_not_hashed`). When a rescan finds new bytes, the stored match reads as `needs-review` with `contentChanged: true` (also in the review list), before any rematch. Rematching keeps the selection on record with `current: false`, explains that it no longer approves the file, and leaves the status `needs-review` until the reviewer selects again on the new bytes. A selection or automatic approval of other bytes does not count against other files in the `not-duplicate` gate.
 
 Idempotency keys live in `match_idempotency_keys` and are never deleted or overwritten. The key is claimed first, atomically, so a concurrent request with the same key waits for the first. Repeating a request with the same key returns the file's current stored match with `idempotent-replayed: true`. A key is refused with `409 idempotency_key_reused` for any other file or release, even after the selection has changed. A refused or failed request keeps no key.
 
-A manual selection lives in `file_match_selections` and survives recomputation, catalog refreshes and rescans. Selecting a release also maps the file's title keys to the chosen series (`series_mappings`) for future similar files.
+A manual selection lives in `file_match_selections` and survives recomputation, catalog refreshes and rescans of unchanged bytes. Selecting a release also maps the file's title keys to the chosen series (`series_mappings`) for future similar files.
 
 ## Out of scope
 

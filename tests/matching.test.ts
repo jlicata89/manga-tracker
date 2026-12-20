@@ -393,7 +393,19 @@ test("hard gates: each gate fails on its own trigger", () => {
       ),
       release({ isbn13: ISBN.a1 }),
     ),
-    [...uncalibrated, "no-edition-conflict"],
+    [...uncalibrated, "no-edition-conflict", "edition-identifiable"],
+  );
+  // An omnibus candidate the file does not name as one: no conflict, but the edition is not identified.
+  assert.deepEqual(
+    failing(
+      good(),
+      release({
+        isbn13: ISBN.a1,
+        editionLabel: "omnibus",
+        title: "Star Harbor Omnibus, Vol. 1",
+      }),
+    ),
+    [...uncalibrated, "edition-identifiable"],
   );
   assert.deepEqual(
     failing(
@@ -1108,14 +1120,16 @@ test("evaluation counts one runtime decision per held-out file", () => {
         ],
         selectedReleaseId: "b",
       }),
-      // Top candidate neither selected nor rejected: no known outcome, not counted.
+      // Top candidate neither selected nor rejected: accepted with no verified outcome, counted as a false acceptance.
       file("unknown", { selectedReleaseId: null, rejectedReleaseIds: ["z"] }),
     ],
     0.95,
   );
   assert.equal(ev.files, 5);
-  assert.equal(ev.accepted, 2);
+  assert.equal(ev.accepted, 3);
   assert.equal(ev.falseAcceptances, 1);
+  assert.equal(ev.unverified, 1);
+  assert.equal(ev.rate, 2 / 3);
   assert.deepEqual(
     ev.errors.map((e) => e.fileId),
     ["wrong"],
@@ -1308,5 +1322,67 @@ test("a matching imprint does not mask a contradicting publisher", () => {
     imprintOnly.candidates[0].features.find((f) => f.signal === "publisher")!
       .outcome,
     "match",
+  );
+});
+
+// ---- Re-review regressions (PR #17, 7a9fe0a) ----
+
+test("calibrated approval needs the file to state an omnibus: series and volume alone are not enough", () => {
+  const omnibus = release({
+    isbn13: ISBN.omni,
+    editionLabel: "omnibus",
+    title: "Star Harbor Omnibus, Vol. 1",
+  });
+  const plan = { validated: true, note: "synthetic plan" };
+  const r = matchFile(
+    file("Star Harbor/Star Harbor v01.cbz", null),
+    [omnibus],
+    ctx({ calibration: constantModel(0.999), importPlan: plan }),
+  );
+  assert.ok(r.candidates[0].calibratedConfidence! >= 0.95);
+  assert.equal(gate(r, "no-edition-conflict").passed, true);
+  assert.equal(gate(r, "edition-identifiable").passed, false);
+  assert.equal(r.decision, "NEEDS_REVIEW");
+  // The same file naming the omnibus passes the gate.
+  const named = matchFile(
+    file("Star Harbor/Star Harbor Omnibus v01.cbz", null),
+    [omnibus],
+    ctx({ calibration: constantModel(0.999), importPlan: plan }),
+  );
+  assert.equal(gate(named, "edition-identifiable").passed, true);
+  assert.equal(named.decision, "AUTO_APPROVED");
+});
+
+test("calibration never certifies on acceptances whose outcome is unknown", () => {
+  // Known-outcome files that alone would demonstrate the threshold (as in the reliability test above).
+  const files = syntheticFiles(4000, 11);
+  const base = calibrate(files, {
+    policyVersion: SCORING_POLICY.version,
+    threshold: 0.95,
+  });
+  assert.equal(base.demonstrated, true, base.reasons.join("; "));
+  // Add confident files whose top candidate was neither selected nor rejected.
+  const unknown: LabeledFile[] = Array.from({ length: 3000 }, (_, i) => ({
+    fileId: `unknown-${i}`,
+    candidates: [
+      { releaseId: "r1", features: features(0.99) },
+      { releaseId: "r2", features: features(0, 0) },
+    ],
+    selectedReleaseId: null,
+    rejectedReleaseIds: ["r2"],
+    identityGatesPassed: true,
+    groups: [],
+  }));
+  const run = calibrate([...files, ...unknown], {
+    policyVersion: SCORING_POLICY.version,
+    threshold: 0.95,
+  });
+  const ev = run.evaluation!;
+  assert.ok(ev.unverified > 0, String(ev.unverified));
+  assert.equal(ev.rate, (ev.falseAcceptances + ev.unverified) / ev.accepted);
+  assert.equal(run.demonstrated, false);
+  assert.ok(
+    run.reasons.some((r) => /without a verified outcome/.test(r)),
+    run.reasons.join("; "),
   );
 });
