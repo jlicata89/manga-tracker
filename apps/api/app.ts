@@ -1,6 +1,7 @@
 import Fastify from "fastify";
 import { catalogRoutes } from "./routes";
 import { comicVineRoutes } from "./comicvine";
+import { matchingRoutes } from "./matching";
 import rateLimit from "@fastify/rate-limit";
 import swagger from "@fastify/swagger";
 import { z } from "zod";
@@ -122,6 +123,7 @@ export async function buildApp() {
   });
   catalogRoutes(app, queue);
   comicVineRoutes(app);
+  matchingRoutes(app);
   app.get(
     "/api/v1/dashboard",
     contract(
