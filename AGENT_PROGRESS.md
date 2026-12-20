@@ -977,3 +977,16 @@ Limitations: the earlier ones remain. A label recorded on earlier bytes stays in
 Review: the corrections need independent re-review on the new head. The implementer (Claude Code) is not an independent reviewer.
 
 Outstanding: independent re-review, owner merge, owner decision after merge on the exact-ISBN rule, then MANGA-009 (issue #7).
+
+## Phase 3 / MANGA-008 merged, 20 December 2026
+
+On 20 December the owner reported that the two findings of the independent re-review of `1822821` were resolved after review of `36a01d9`. That review was not posted on the PR; the owner's report is the record. The owner merged PR #17 (MANGA-008, issue #6) at 17:28 UTC on 20 December 2026 as `170c97c`, with head `36a01d9`. The validation of `36a01d9` is recorded in the second re-review section above.
+
+State on `main`:
+- Matching, hard gates and the calibration framework are in place. No calibration has been demonstrated or activated, and the import-plan gate fails every file until MANGA-009, so no file is approved automatically. Manual review, selections, rejections and field locks work.
+- Migration `016_matching.sql` is now merged. Further schema changes to the matching tables need a new migration, not an edit to 016.
+- Known limitations: `docs/KNOWN_LIMITATIONS.md` and the limitations in the PR #17 sections above.
+
+Next, each needing owner authorization:
+- The owner's decision on enabling the exact-ISBN rule (off by default; enabling it needs confirmation and is audited).
+- MANGA-009 (issue #7), the staged importer, is the next Phase 3 package in dependency order. It has not been started.
