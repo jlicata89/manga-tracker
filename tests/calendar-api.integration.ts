@@ -280,6 +280,48 @@ test("authenticated catalog API preserves manual editions and filters confirmed 
         [a.id],
       );
       await req("releases/" + a.id + "/tracking", "PUT", { status: "owned" });
+      await t.test(
+        "invalid dates, blank numbers and publisher collisions leave tracked identity intact",
+        async () => {
+          const submit = (changes: Record<string, unknown>) =>
+            app.inject({
+              method: "POST",
+              url: "/api/v1/releases/manual",
+              headers,
+              payload: { ...base, ...changes },
+            });
+          for (const key of ["from", "to"]) {
+            const response = await app.inject({
+              url: "/api/v1/releases?" + key + "=0000-01-01",
+              headers,
+            });
+            assert.equal(response.statusCode, 400);
+          }
+          assert.equal((await submit({ date: "0000-01-01" })).statusCode, 400);
+          for (const number of ["", "   "]) {
+            assert.equal((await submit({ number })).statusCode, 400);
+          }
+          const conflict = await submit({ number: "2" });
+          assert.equal(conflict.statusCode, 409);
+          assert.equal(conflict.json().existingReleaseId, a.id);
+          const collision = await submit({
+            publisher: "Different House",
+            productId: "new-product",
+          });
+          assert.equal(collision.statusCode, 409);
+          assert.match(collision.json().error, /different publisher/);
+          assert.equal(collision.json().existingReleaseId, undefined);
+          assert.ok(
+            !(await req("publishers")).items.includes("Different House"),
+          );
+          assert.partialDeepStrictEqual(await req("releases/" + a.id), {
+            number_label: "1",
+            tracking: "owned",
+            followed: true,
+            publisher: base.publisher,
+          });
+        },
+      );
       await req("releases/manual", "POST", { ...base, date: "2001-08-01" });
       const detail = await req("releases/" + a.id);
       assert.equal(detail.tracking, "owned");

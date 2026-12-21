@@ -4,7 +4,7 @@ import { z } from "zod";
 import { pool } from "../../packages/db";
 import { ingest, ManualIdentityConflict } from "../../packages/db/catalog";
 import { sources } from "../../packages/providers/publishers";
-import { candidate } from "../../packages/providers";
+import { candidate, isoDay } from "../../packages/providers";
 import {
   contract,
   idParams as params,
@@ -23,8 +23,8 @@ const filter = z
   .object({
     activity: z.enum(["new", "changed"]).optional(),
     scope: z.enum(["all", "calendar", "upcoming"]).optional(),
-    from: z.iso.date().optional(),
-    to: z.iso.date().optional(),
+    from: isoDay.optional(),
+    to: isoDay.optional(),
     query: z.string().max(200).default(""),
     publisher: z.string().max(150).default(""),
     format: z.enum(["print", "digital", "unknown"]).optional(),

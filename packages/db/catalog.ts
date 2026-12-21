@@ -24,9 +24,11 @@ export class AmbiguousProductError extends Error {
   readonly statusCode = 409;
 }
 export class ManualIdentityConflict extends Error {
-  constructor(readonly releaseId: string) {
+  constructor(readonly releaseId?: string) {
     super(
-      "This entry conflicts with an existing release. Check the series, edition, volume and ISBN.",
+      releaseId
+        ? "This entry conflicts with an existing release. Check the series, edition, volume and ISBN."
+        : "This series is already registered to a different publisher. Check the series and publisher.",
     );
   }
 }
@@ -73,6 +75,8 @@ async function createEdition(
       )
     ).rows[0];
   } else if (series.publisher_id !== publisher.id) {
+    // No release exists to attach evidence to. Roll back the tentative publisher as well.
+    if (source === "manual") throw new ManualIdentityConflict();
     throw Error("Publisher identity conflict");
   }
   return (
