@@ -103,12 +103,14 @@ test(
       );
       return { outcome, state: await job.getState() };
     };
-    const cli = (label: string) => {
-      const r = spawnSync(
+    const invokeCli = (...args: string[]) =>
+      spawnSync(
         process.execPath,
-        ["--import", "tsx", "packages/library/cli.ts", "scan", label],
+        ["--import", "tsx", "packages/library/cli.ts", ...args],
         { encoding: "utf8", timeout: 30_000 },
       );
+    const cli = (label: string) => {
+      const r = invokeCli("scan", label);
       return { code: r.status, status: JSON.parse(r.stdout).status as string };
     };
 
@@ -132,6 +134,40 @@ test(
 
     assert.deepEqual(cli("a-failing"), { code: 1, status: "failed" });
     assert.deepEqual(cli("b-healthy"), { code: 0, status: "completed" });
+
+    await t.test(
+      "CLI rejects malformed commands before starting any scan",
+      async () => {
+        const before = await scans(good.id);
+        for (const args of [
+          ["dry-run"],
+          ["--mod", "dry-run"],
+          ["--mode", "dry-run", "--mode", "full"],
+          ["--kind", "library"],
+          ["--hash-mib-per-second", "--allow-mass-missing"],
+          ...["oops", "0", "-1", "Infinity", "1e308"].map((value) => [
+            "--hash-mib-per-second",
+            value,
+          ]),
+        ]) {
+          const rejected = invokeCli("scan", "b-healthy", ...args);
+          assert.equal(rejected.status, 2, args.join(" "));
+          assert.equal(rejected.stdout, "");
+          assert.ok(rejected.stderr.trim());
+        }
+        assert.deepEqual(await scans(good.id), before);
+        const valid = invokeCli(
+          "scan",
+          "b-healthy",
+          "--mode",
+          "dry-run",
+          "--hash-mib-per-second",
+          "0.5",
+        );
+        assert.equal(valid.status, 0, valid.stderr);
+        assert.equal(JSON.parse(valid.stdout).mode, "dry-run");
+      },
+    );
 
     // An offline share is an expected outcome, not a failure.
     await rename(good.path, good.path + "-away");

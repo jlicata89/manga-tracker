@@ -706,17 +706,27 @@ async function scanVerifiedRoot(
       );
 
     const skipped = skippedPatterns(checkpoint);
-    // Files present before this scan (any earlier scan saw them): the baseline for the empty-root and
-    // mass-disappearance guards. Files first seen by this scan do not dilute it.
-    const baseline = Number(
-      (
-        await pool.query(
-          `SELECT count(*) FROM library_files
-           WHERE root_id = $1 AND missing_since IS NULL AND first_seen_scan_id <> $2`,
-          [rootId, id],
-        )
-      ).rows[0].count,
-    );
+    // Keep every earlier row for the empty-root and mass-disappearance checks, including files indexed
+    // by an interrupted first scan. Also protect the last reconciled population separately: a held scan
+    // indexes new paths, and counting those additions alone could lift the hold on the next rescan.
+    // On an interrupted first scan there may be no reconciled paths yet. Keep the original
+    // interrupted population distinct from additions indexed by later held scans.
+    const populationCounts = `count(*) AS total, count(*) FILTER (WHERE reconciled) AS settled,
+      count(*) FILTER (WHERE first_seen_scan_id IN (
+        SELECT id FROM scan_jobs WHERE root_id = $1 AND status = 'failed'
+      )) AS interrupted`;
+    const present = (
+      await pool.query(
+        `SELECT ${populationCounts}
+         FROM library_files
+         WHERE root_id = $1 AND missing_since IS NULL AND first_seen_scan_id <> $2`,
+        [rootId, id],
+      )
+    ).rows[0];
+    const baseline = Number(present.total);
+    const established = Number(present.settled) > 0;
+    const cohort = established ? "settled" : "interrupted";
+    const protectedBaseline = Number(present[cohort]);
     if (counters.seen === 0 && baseline > 0 && !options.allowMassMissing)
       return await finish(
         "root-unavailable",
@@ -751,16 +761,20 @@ async function scanVerifiedRoot(
 
       // Decide first, from what was absent before any reconciliation, whether this scan may change anything about
       // absent files at all: no move, unseen or missing is applied when the scan is held.
-      const absent = Number(
-        (
-          await c.query(
-            `SELECT count(*) FROM library_files
-             WHERE root_id = $1 AND last_seen_scan_id <> $2 AND missing_since IS NULL AND ${NOT_SKIPPED}`,
-            [rootId, id, skipped.exact, skipped.like],
-          )
-        ).rows[0].count,
-      );
+      const absentRows = (
+        await c.query(
+          `SELECT ${populationCounts}
+           FROM library_files
+           WHERE root_id = $1 AND last_seen_scan_id <> $2 AND missing_since IS NULL AND ${NOT_SKIPPED}`,
+          [rootId, id, skipped.exact, skipped.like],
+        )
+      ).rows[0];
+      const absent = Number(absentRows.total);
+      const protectedAbsent = Number(absentRows[cohort]);
       const fraction = options.massMissingFraction ?? 0.5;
+      const massMissing = baseline > 0 && absent / baseline > fraction;
+      const protectedMassMissing =
+        protectedBaseline > 0 && protectedAbsent / protectedBaseline > fraction;
       // Held is its own decision: an overflow holds the scan even when no previously present row is absent, since
       // already-missing rows are still move candidates and must not be reassigned on an incomplete walk.
       let held = false;
@@ -770,12 +784,14 @@ async function scanVerifiedRoot(
         message = `more than ${maxSkipped} paths could not be read; nothing was marked moved, unseen or missing`;
       } else if (
         !options.allowMassMissing &&
-        baseline > 0 &&
-        absent / baseline > fraction
+        (massMissing || protectedMassMissing)
       ) {
         held = true;
         counters.missingHeld = absent;
-        message = `${absent} of ${baseline} previously present files were not found at their paths; held as a likely mount or permission problem, and no move, unseen or missing was recorded. Rescan with allowMassMissing to accept it`;
+        const affected = massMissing
+          ? `${absent} of ${baseline} previously present files`
+          : `${protectedAbsent} of ${protectedBaseline} ${established ? "reconciled" : "previously indexed"} files`;
+        message = `${affected} were not found at their paths. The scan was held for a likely mount or permission problem. No moves, unseen or missing files were recorded. Rescan with --allow-mass-missing to accept it.`;
       }
 
       if (!held) {
