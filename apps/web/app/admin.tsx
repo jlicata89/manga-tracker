@@ -1,6 +1,6 @@
 "use client";
 import { useEffect, useState, type FormEvent } from "react";
-import { api, type Source } from "./client";
+import { api, get, type Source } from "./client";
 import { Wait, useResource } from "./components";
 export function Sources() {
   const [rev, set] = useState(0),
@@ -10,7 +10,7 @@ export function Sources() {
     return () => clearInterval(t);
   }, []);
   const { data, error } = useResource(
-    () => api<{ items: Source[] }>("providers/status"),
+    (signal) => get<{ items: Source[] }>("providers/status", signal),
     String(rev),
   );
   return (
@@ -65,20 +65,31 @@ export function Sources() {
     </>
   );
 }
+function manualDraftId() {
+  // randomUUID is secure-context only, but getRandomValues also works on a LAN.
+  return (
+    crypto.randomUUID?.() ??
+    Array.from(crypto.getRandomValues(new Uint8Array(16)), (n) =>
+      n.toString(16).padStart(2, "0"),
+    ).join("")
+  );
+}
 export function Manual() {
-  const [draftId] = useState(() => crypto.randomUUID());
+  const [draftId] = useState(manualDraftId);
   const [err, fail] = useState(""),
     [busy, set] = useState(false);
   async function save(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
     const f = new FormData(e.currentTarget),
       v = (k: string) => String(f.get(k) || "").trim();
+    const entered = v("isbn");
+    const isbn = entered ? entered.replace(/[-\s]/g, "") : null;
     set(true);
     fail("");
     try {
       const b = await api<{ id: string }>("releases/manual", "POST", {
         seriesId: JSON.stringify([v("publisher"), v("series")]),
-        productId: v("isbn") || draftId,
+        productId: isbn ?? draftId,
         series: v("series"),
         publisher: v("publisher"),
         title: v("title"),
@@ -87,7 +98,7 @@ export function Manual() {
         format: v("format"),
         edition: v("edition"),
         number: v("number") || null,
-        isbn: v("isbn") || null,
+        isbn,
         date: v("date") || null,
         precision: v("date") ? "day" : null,
         dateKind: "publication",
@@ -123,7 +134,7 @@ export function Manual() {
                 name,
               )}
               defaultValue={name === "edition" ? "Publisher edition" : ""}
-              maxLength={name === "number" ? 80 : name === "isbn" ? 13 : 150}
+              maxLength={name === "number" ? 80 : 150}
             />
           </label>
         ))}
@@ -172,8 +183,8 @@ export function Jobs() {
   const [rev, set] = useState(0);
   const [scope, setScope] = useState("all");
   const { data, error } = useResource(
-    () =>
-      api<{
+    (signal) =>
+      get<{
         items: {
           id: string;
           source: string;
@@ -182,7 +193,7 @@ export function Jobs() {
           detail: string;
           started_at: string;
         }[];
-      }>("jobs?scope=" + scope),
+      }>("jobs?scope=" + scope, signal),
     scope + rev,
   );
   return (
