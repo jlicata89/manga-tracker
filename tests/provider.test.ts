@@ -142,3 +142,144 @@ test("publisher Retry-After survives a fresh transport", async () => {
   );
   assert.equal(hits, 2);
 });
+test("a failed connection still spaces the next queued request", async (t) => {
+  const now = Date.UTC(2026, 0, 1);
+  t.mock.timers.enable({ apis: ["Date"], now });
+  const entries = new Map<string, Cached>();
+  const attempts: number[] = [];
+  const origin = "https://example.test";
+  const transport = new ProviderTransport({
+    origin,
+    cache: {
+      get: async (k) => entries.get(k),
+      put: async (k, v) => {
+        entries.set(k, v);
+      },
+    },
+    sleep: async (ms) => {
+      t.mock.timers.setTime(Date.now() + ms);
+    },
+    fetcher: async () => {
+      attempts.push(Date.now() - now);
+      if (attempts.length === 1)
+        return new Response("User-agent: *\nCrawl-delay: 5");
+      if (attempts.length === 2) throw Error("Connection failed");
+      return new Response("recovered");
+    },
+  });
+  const first = transport.read(origin + "/books", String);
+  const next = transport.read(origin + "/more", String);
+  await assert.rejects(first, /Connection failed/);
+  assert.equal((await next).data, "recovered");
+  assert.deepEqual(attempts, [0, 5000, 10000]);
+});
+
+test("invalid Retry-After values recover after fallback and HTTP dates retain their deadlines", async (t) => {
+  const start = Date.UTC(2026, 0, 1);
+  t.mock.timers.enable({ apis: ["Date"], now: start });
+  for (const [header, delay] of [
+    ["9".repeat(400), 60000],
+    ["9000000000000", 60000],
+    ["-1", 60000],
+    ["1.5", 60000],
+    [new Date(start + 120000).toUTCString(), 120000],
+  ] as const) {
+    t.mock.timers.setTime(start);
+    const origin = "https://example.test";
+    let held = 0;
+    const entries = new Map<string, Cached>();
+    const responses = [
+      new Response(""),
+      new Response("", { status: 503, headers: { "Retry-After": header } }),
+      new Response("recovered"),
+    ];
+    const transport = new ProviderTransport({
+      origin,
+      cache: {
+        get: async (k) => entries.get(k),
+        put: async (k, v) => {
+          entries.set(k, v);
+        },
+        holdUntil: async (_, until) => {
+          held = until;
+        },
+        retryAt: async () => held,
+      },
+      delay: 0,
+      fetcher: async () => responses.shift()!,
+    });
+    const read = () => transport.read(origin + "/books", String);
+    await assert.rejects(read(), /503/);
+    assert.equal(held, start + delay);
+    await assert.rejects(
+      read(),
+      (e: unknown) => e instanceof PublisherCooldown && e.retryAt === held,
+    );
+    t.mock.timers.setTime(held);
+    assert.equal((await read()).data, "recovered");
+  }
+});
+
+test("an unrepresentable crawl delay blocks the listing without poisoning future robots checks", async (t) => {
+  const start = Date.UTC(2026, 0, 1);
+  t.mock.timers.enable({ apis: ["Date"], now: start });
+  const { transport, requests } = mock([
+    new Response("User-agent: *\nCrawl-delay: 1e400"),
+    new Response("User-agent: *\nAllow: /"),
+    new Response("recovered"),
+  ]);
+  const read = () => transport.read("https://example.test/books", String);
+  await assert.rejects(read(), /crawl delay/);
+  assert.equal(requests.length, 1);
+  t.mock.timers.setTime(start + 86400000);
+  assert.equal((await read()).data, "recovered");
+});
+
+test("long publisher backoffs limit the job sleep without shortening the HTTP embargo", async (t) => {
+  const start = Date.UTC(2026, 0, 1);
+  t.mock.timers.enable({ apis: ["Date"], now: start });
+  let deadline = 0,
+    calls = 0;
+  const origin = "https://example.test";
+  const settings = {
+    origin,
+    delay: 0,
+    cache: {
+      get: async () => undefined,
+      put: async () => {},
+      holdUntil: async (_: string, until: number) => {
+        deadline = until;
+      },
+      retryAt: async () => deadline,
+    },
+    fetcher: async () => {
+      calls++;
+      return new Response("", {
+        status: 429,
+        headers: { "Retry-After": "100000000" },
+      });
+    },
+  };
+  const read = (maxCooldownMs?: number) =>
+    new ProviderTransport({ ...settings, maxCooldownMs }).read(
+      origin + "/books",
+      String,
+    );
+  await assert.rejects(read(), /Job sleep capped at 86400/);
+  assert.equal(deadline, start + 100000000000);
+  await assert.rejects(
+    read(),
+    (e: unknown) =>
+      e instanceof PublisherCooldown &&
+      e.retryAt === start + 86400000 &&
+      e.message.includes("capped"),
+  );
+  t.mock.timers.setTime(start + 86400000);
+  await assert.rejects(
+    read(3600000),
+    (e: unknown) =>
+      e instanceof PublisherCooldown &&
+      e.retryAt === start + 86400000 + 3600000,
+  );
+  assert.equal(calls, 1);
+});

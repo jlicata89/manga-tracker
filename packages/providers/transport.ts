@@ -15,11 +15,24 @@ type Settings = {
   origin: string;
   cache: Cache;
   ttl?: number;
+  /** Maximum job sleep before rechecking a persisted deadline, never an early HTTP retry. */
+  maxCooldownMs?: number;
   delay?: number;
   fetcher?: typeof fetch;
   sleep?: (ms: number) => Promise<void>;
 };
 const agent = "MangaTracker/0.1 (self-hosted English manga release calendar)";
+function retryDeadline(header: string | null, now: number) {
+  // Date.parse also accepts malformed delta values such as -1 and 1.5 as calendar dates.
+  if (header && /^\d+$/.test(header)) {
+    const deadline = now + Number(header) * 1000;
+    if (Number.isFinite(new Date(deadline).getTime())) return deadline;
+  } else if (header && /^(Mon|Tue|Wed|Thu|Fri|Sat|Sun)/i.test(header)) {
+    const deadline = Date.parse(header);
+    if (Number.isFinite(deadline)) return deadline;
+  }
+  return now + 60_000;
+}
 export class PublisherCooldown extends Error {
   constructor(
     readonly retryAt: number,
@@ -32,7 +45,12 @@ export class ProviderTransport {
   private next = 0;
   private failures = 0;
   private tail: Promise<unknown> = Promise.resolve();
-  constructor(private settings: Settings) {}
+  private readonly maxCooldownMs: number;
+  constructor(private settings: Settings) {
+    this.maxCooldownMs = settings.maxCooldownMs ?? 86_400_000;
+    if (!Number.isSafeInteger(this.maxCooldownMs) || this.maxCooldownMs < 1000)
+      throw Error("Invalid publisher cooldown interval");
+  }
   read<T>(
     url: string,
     parse: (body: string) => T,
@@ -60,7 +78,9 @@ export class ProviderTransport {
     const policy = robotsParser(robotsUrl, rules.data);
     if (policy.isAllowed(target.href, "MangaTracker") === false)
       throw Error("Publisher robots policy disallows this listing");
-    const delay = (policy.getCrawlDelay("MangaTracker") || 0) * 1000;
+    const delay = Math.ceil((policy.getCrawlDelay("MangaTracker") ?? 0) * 1000);
+    if (delay < 0 || !Number.isFinite(new Date(Date.now() + delay).getTime()))
+      throw Error("Unsupported publisher crawl delay");
     this.next = Math.max(this.next, rules.fetchedAt + delay);
     const item = await this.load(
       target.href,
@@ -97,6 +117,15 @@ export class ProviderTransport {
     const retryAt = (await cache.retryAt?.(this.settings.origin)) ?? 0;
     this.next = Math.max(this.next, retryAt);
     const ms = Math.max(0, this.next - Date.now());
+    // Limit how long the worker goes without rechecking its durable limit. A recheck must
+    // not send another request before the publisher's actual Retry-After deadline.
+    if (ms > this.maxCooldownMs)
+      throw new PublisherCooldown(
+        this.next - ms + this.maxCooldownMs,
+        "Publisher requested backoff until " +
+          new Date(this.next).toISOString() +
+          ". Job sleep capped",
+      );
     if (retryAt > Date.now() || (this.failures >= 3 && ms > 0) || ms > 30000)
       throw new PublisherCooldown(this.next);
     if (ms)
@@ -107,20 +136,31 @@ export class ProviderTransport {
     if (old?.etag) headers["If-None-Match"] = old.etag;
     if (old?.modified) headers["If-Modified-Since"] = old.modified;
     try {
+      // Even an immediate connection failure consumes this host's request slot.
+      const spacing = Math.max(delay, this.settings.delay ?? 3000);
+      this.next = Date.now() + spacing;
       const res = await (this.settings.fetcher ?? fetch)(url, {
         headers,
         redirect: "error",
         signal: AbortSignal.timeout(20000),
       });
-      this.next = Date.now() + Math.max(delay, this.settings.delay ?? 3000);
+      this.next = Date.now() + spacing;
       if (res.status === 429 || res.status === 503) {
-        const h = res.headers.get("retry-after");
-        const retry =
-          h &&
-          (/^\d+$/.test(h) ? Date.now() + Number(h) * 1000 : Date.parse(h));
-        this.next = Math.max(this.next, Number(retry) || Date.now() + 60000);
+        this.next = Math.max(
+          this.next,
+          retryDeadline(res.headers.get("retry-after"), Date.now()),
+        );
         await cache.holdUntil?.(this.settings.origin, this.next);
-        throw Error("Publisher temporarily unavailable (" + res.status + ")");
+        const notice =
+          this.next - Date.now() > this.maxCooldownMs
+            ? ". Job sleep capped at " +
+              this.maxCooldownMs / 1000 +
+              " seconds. Publisher backoff until " +
+              new Date(this.next).toISOString()
+            : "";
+        throw Error(
+          "Publisher temporarily unavailable (" + res.status + ")" + notice,
+        );
       }
       let body: string;
       if (res.status === 304 && old) body = old.body;

@@ -17,6 +17,7 @@ const envelope = (results: unknown) => ({
 function setup(responses: Response[], rules = "User-agent: *\nAllow: /") {
   const saved = new Map<string, Cached>(),
     urls: URL[] = [],
+    headers: Headers[] = [],
     waits: number[] = [];
   let backoff = 0;
   const cache: Cache = {
@@ -36,6 +37,7 @@ function setup(responses: Response[], rules = "User-agent: *\nAllow: /") {
       assert.equal(init?.redirect, "error");
       const url = new URL(String(input));
       urls.push(url);
+      headers.push(new Headers(init?.headers));
       if (url.pathname === "/robots.txt") return new Response(rules);
       const next = responses.shift();
       if (!next) throw Error("Unexpected URL " + url);
@@ -50,6 +52,7 @@ function setup(responses: Response[], rules = "User-agent: *\nAllow: /") {
     options,
     saved,
     urls,
+    headers,
     waits,
     backoff: () => backoff,
   };
@@ -123,4 +126,86 @@ test("application quota survives a provider restart and network error URLs are r
     (e: Error) =>
       e.message === "Comic Vine connection failed" && !e.message.includes(key),
   );
+});
+
+test("raw, JSON-escaped and percent-encoded key echoes never reach results or the cache", async () => {
+  const encoded = key.replace("s", "%73");
+  const named = JSON.stringify(envelope([{ ...row, name: "echo " + key }]));
+  for (const body of [
+    named,
+    named.replace(key, "\\u0073" + key.slice(1)),
+    named.replace(key, "50% " + encoded),
+    JSON.stringify(
+      envelope([
+        {
+          ...row,
+          site_detail_url: row.site_detail_url.replace("winter-shelf", encoded),
+        },
+      ]),
+    ),
+  ]) {
+    const { provider, saved } = setup([new Response(body)]);
+    await assert.rejects(provider.searchSeries("sample"), {
+      message: "Comic Vine returned an unsafe response",
+    });
+    assert.equal(saved.size, 1);
+    assert.ok(saved.has("https://comicvine.gamespot.com/robots.txt"));
+  }
+  const { provider, urls } = setup([]);
+  await assert.rejects(
+    provider.searchSeries(encoded),
+    /Invalid Comic Vine search query/,
+  );
+  assert.equal(urls.length, 0);
+});
+
+test("Comic Vine filters sensitive validators on write and on legacy cache reads", async () => {
+  const modified = "Sat, 01 Nov 2025 00:00:00 GMT";
+  const encoded = key.replace("s", "%73");
+  const { provider, saved, headers } = setup([
+    Response.json(envelope([row]), {
+      headers: { etag: key, "last-modified": encoded },
+    }),
+    Response.json(envelope([row]), {
+      headers: { etag: '"valid"', "last-modified": modified },
+    }),
+    new Response(null, { status: 304 }),
+  ]);
+  const first = await provider.searchSeries("sample");
+  const entry = [...saved.values()].find((v) => v.body.includes(row.name))!;
+  assert.equal(entry.etag, null);
+  assert.equal(entry.modified, null);
+  Object.assign(entry, { fetchedAt: 0, etag: encoded, modified: key });
+  assert.deepEqual((await provider.searchSeries("sample")).data, first.data);
+  assert.equal(headers[2].has("If-None-Match"), false);
+  assert.equal(headers[2].has("If-Modified-Since"), false);
+  const clean = [...saved.values()].find((v) => v.body.includes(row.name))!;
+  clean.fetchedAt = 0;
+  assert.deepEqual((await provider.searchSeries("sample")).data, first.data);
+  assert.equal(headers[3].get("If-None-Match"), '"valid"');
+  assert.equal(headers[3].get("If-Modified-Since"), modified);
+});
+
+test("a key echoed by robots is never cached or permitted to authorize search", async () => {
+  const { provider, saved, urls } = setup(
+    [],
+    "User-agent: *\nAllow: /\n# " + key,
+  );
+  await assert.rejects(provider.searchSeries("sample"), /unsafe response/);
+  assert.equal(saved.size, 0);
+  assert.equal(urls.length, 1);
+});
+
+test("a contaminated legacy search entry is refreshed without sending its validators", async () => {
+  const { provider, saved, headers } = setup([
+    Response.json(envelope([row])),
+    Response.json(envelope([row])),
+  ]);
+  const first = await provider.searchSeries("sample");
+  const entry = [...saved.values()].find((v) => v.body.includes(row.name))!;
+  entry.body = JSON.stringify(envelope([{ ...row, name: key }]));
+  entry.etag = '"legacy"';
+  assert.deepEqual((await provider.searchSeries("sample")).data, first.data);
+  assert.equal(headers[2].has("If-None-Match"), false);
+  assert.ok(!JSON.stringify([...saved]).includes(key));
 });

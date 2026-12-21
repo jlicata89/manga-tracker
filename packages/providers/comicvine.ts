@@ -1,6 +1,7 @@
+import { unescape as decodePercent } from "node:querystring";
 import { z } from "zod";
 import type { MetadataProvider, ProviderResult } from "./index";
-import { ProviderTransport, type Cache } from "./transport";
+import { ProviderTransport, type Cache, type Cached } from "./transport";
 
 const origin = "https://comicvine.gamespot.com";
 const resource = "/api/search/";
@@ -32,8 +33,29 @@ type Options = {
 };
 class ResourceThrottled extends Error {}
 
+// Decode even when another part of the string contains a literal or malformed percent escape.
+function containsKey(value: string, key: string) {
+  if (value.includes(key)) return true;
+  if (value.includes("%") && decodePercent(value).includes(key)) return true;
+  return (
+    key.includes(" ") && decodePercent(value.replaceAll("+", " ")).includes(key)
+  );
+}
+
+function checkPublic(value: string, key: string) {
+  if (containsKey(value, key))
+    throw Error("Comic Vine returned an unsafe response");
+}
+
+// Conditional headers can reflect credentials, including from an older cached response.
+function filterValidators(item: Cached, key: string): Cached {
+  const safe = (value: string | null) =>
+    value && containsKey(value, key) ? null : value;
+  return { ...item, etag: safe(item.etag), modified: safe(item.modified) };
+}
+
 function parseSearch(body: string, key: string) {
-  if (body.includes(key)) throw Error("Comic Vine returned an unsafe response");
+  checkPublic(body, key);
   let input: unknown;
   try {
     input = JSON.parse(body);
@@ -52,12 +74,16 @@ function parseSearch(body: string, key: string) {
   if (!rows.success) throw Error("Invalid Comic Vine search results");
   const ids = new Set<number>();
   for (const r of rows.data) {
+    // JSON escapes can hide a key from the raw-body check.
+    checkPublic(r.name, key);
+    checkPublic(r.site_detail_url, key);
     let u: URL;
     try {
       u = new URL(r.site_detail_url);
     } catch {
       throw Error("Invalid Comic Vine volume URL");
     }
+    checkPublic(u.href, key);
     if (
       u.origin !== origin ||
       u.username ||
@@ -88,15 +114,19 @@ export function createComicVine({
   if (!key) return undefined;
   let resumeAt = 0;
   const guarded: Cache = {
-    get: (url) => cache.get(url),
+    get: async (url) => {
+      const item = await cache.get(url);
+      if (!item || containsKey(item.body, key)) return undefined;
+      return filterValidators(item, key);
+    },
     put: async (url, item) => {
+      const entry = filterValidators(item, key);
       if (new URL(url).pathname === resource) {
         // Keep only validated fields. Never persist the authenticated URL or upstream diagnostics.
-        await cache.put(url, {
-          ...item,
-          body: JSON.stringify(parseSearch(item.body, key)),
-        });
-      } else await cache.put(url, item);
+        entry.body = JSON.stringify(parseSearch(item.body, key));
+      }
+      checkPublic(entry.body, key);
+      await cache.put(url, entry);
     },
     retryAt: async (host) =>
       Math.max(resumeAt, (await cache.retryAt?.(host)) ?? 0),
@@ -132,7 +162,7 @@ export function createComicVine({
     capabilities: new Set(["searchSeries"]),
     async searchSeries(input) {
       const query = input.trim();
-      if (!query || query.length > 200 || query.includes(key))
+      if (!query || query.length > 200 || containsKey(query, key))
         throw Error("Invalid Comic Vine search query");
       const url = new URL(resource, origin);
       url.search = new URLSearchParams({
@@ -164,6 +194,7 @@ export function createComicVine({
       } catch (error) {
         if (error instanceof ResourceThrottled)
           await guarded.holdUntil!(origin, Date.now() + 3_600_000);
+        if (error instanceof Error) checkPublic(error.message, key);
         throw error;
       }
     },
