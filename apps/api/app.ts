@@ -11,10 +11,27 @@ import { pool } from "../../packages/db";
 import { dashboard } from "../../packages/db/catalog";
 import { redisConnection, required } from "../../packages/config";
 import { authorized, createSession, equal, revoke } from "./auth";
-export async function buildApp() {
+// Keep the known API prefix of an unmatched path. Unknown segments may contain private identifiers.
+function unmatchedPath(url: string) {
+  const path = url.split("?", 1)[0];
+  const prefix = path.match(
+    /^\/(?:api\/v1\/(?:series|providers|jobs|releases|library|comicvine|matching)|api\/v1|health)(?=\/|$)/,
+  )?.[0];
+  return (prefix ?? "") + "/[unmatched]";
+}
+
+export async function buildApp(logStream?: { write(message: string): void }) {
   const app = Fastify({
     logger: {
       level: process.env.LOG_LEVEL || "info",
+      ...(logStream && { stream: logStream }),
+      // Log route templates only. Search terms, provider queries and URL parameters stay private.
+      serializers: {
+        req: (req) => ({
+          method: req.method,
+          route: req.routeOptions?.url ?? unmatchedPath(req.url),
+        }),
+      },
       redact: [
         "req.headers.authorization",
         "req.headers.cookie",
@@ -26,7 +43,10 @@ export async function buildApp() {
   const admin = required("ADMIN_PASSWORD");
   if (admin.length < 16)
     throw Error("Use an admin password of at least 16 characters");
-  const origin = new URL(required("APP_URL")).origin;
+  const appUrl = new URL(required("APP_URL"));
+  if (!["http:", "https:"].includes(appUrl.protocol))
+    throw Error("APP_URL requires an HTTP or HTTPS origin");
+  const origin = appUrl.origin;
   const cookieFlags =
     "; Path=/; HttpOnly; SameSite=Strict" +
     (origin.startsWith("https:") ? "; Secure" : "");
@@ -46,6 +66,14 @@ export async function buildApp() {
   await app.register(swagger, {
     openapi: { info: { title: "Manga Tracker", version: "1.0.0" } },
   });
+  // Fastify's default 404 line includes the raw query, independently of its request serializer.
+  app.setNotFoundHandler((req, reply) =>
+    reply.code(404).send({
+      statusCode: 404,
+      error: "Not Found",
+      message: `Route ${req.method}:${unmatchedPath(req.url)} not found`,
+    }),
+  );
   app.setErrorHandler((e: Error & { statusCode?: number }, req, reply) => {
     const code = e.name === "ZodError" ? 400 : e.statusCode || 500;
     if (code >= 500)
@@ -76,7 +104,7 @@ export async function buildApp() {
       !["/health/live", "/health/ready", "/api/v1/login"].includes(
         req.url.split("?")[0],
       ) &&
-      !(await authorized(req.headers.cookie))
+      !(await authorized(req.headers.cookie, admin))
     )
       return reply.code(401).send({ error: "sign_in_required" });
   });
@@ -109,7 +137,7 @@ export async function buildApp() {
       reply.header(
         "set-cookie",
         "mt_session=" +
-          (await createSession()) +
+          (await createSession(admin)) +
           cookieFlags +
           "; Max-Age=604800",
       );
@@ -117,7 +145,7 @@ export async function buildApp() {
     },
   );
   app.post("/api/v1/logout", async (req, reply) => {
-    await revoke(req.headers.cookie);
+    await revoke(req.headers.cookie, admin);
     reply.header("set-cookie", "mt_session=" + cookieFlags + "; Max-Age=0");
     return { ok: true };
   });
