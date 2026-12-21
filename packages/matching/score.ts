@@ -15,7 +15,7 @@ import {
 } from "./normalize.ts";
 
 export const SCORING_POLICY = {
-  version: "manga-008/provisional-1",
+  version: "manga-008/provisional-2",
   weights: {
     isbn: 0.32,
     title: 0.24,
@@ -52,7 +52,7 @@ export interface CatalogCandidate {
   mapped: boolean;
   /** True when the release comes from a publisher adapter with a source URL (not manual or fixture data). */
   authoritative: boolean;
-  /** Recorded disagreements between sources about this release's identity (release_identity_conflicts). */
+  /** Recorded identity conflicts and unresolved disagreements in publisher listings. */
   identityConflicts: {
     field: string;
     canonical: string;

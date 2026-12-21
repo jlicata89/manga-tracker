@@ -876,6 +876,98 @@ test("unknown files and releases are client errors, and keep no idempotency key"
   );
 });
 
+test("a disputed listing invalidates a reviewed identity until a clean newer observation", async () => {
+  const { recordListingIssue } = await import("../packages/db/snapshot");
+  const { candidate } = await import("../packages/providers");
+  const path = "library/files/" + fileId("Quiet Garden v01.cbz") + "/match";
+  const listing = "https://publisher.example/calendar";
+  const book = candidate.parse(
+    volume({
+      productId: "star-harbor-2",
+      title: "Star Harbor Vol. 2",
+      number: "2",
+      isbn: ISBN2,
+      date: "2025-06-01",
+      sourceUrl: "https://publisher.example/star-harbor-2",
+    }),
+  );
+  const match = async () => {
+    const response = await call("POST", path);
+    assert.equal(response.status, 200);
+    assert.equal(response.body.candidates[0].releaseId, v2);
+    return response.body;
+  };
+  const before = await match();
+  await recordListingIssue(
+    "seven-seas",
+    "1",
+    [book, { ...book, isbn: ISBN1 }],
+    "2026-12-06T00:00:00Z",
+    listing,
+    "contradiction",
+  );
+  const refused = await call(
+    "POST",
+    path + "/selection",
+    { releaseId: v2, revision: before.revision },
+    { "idempotency-key": "listing-conflict-001" },
+  );
+  assert.equal(refused.status, 409);
+  assert.equal(refused.body.error, "stale_evidence");
+  const disputed = await match();
+  const gate = (g: { id: string }) => g.id === "no-source-conflict";
+  assert.equal(disputed.gates.find(gate).passed, false);
+  assert.ok(
+    disputed.candidates[0].conflicts.some(
+      (c: { field: string; note: string; sourceUrl: string }) =>
+        c.field === "source" &&
+        c.note.includes(ISBN1) &&
+        c.sourceUrl === listing,
+    ),
+  );
+  const fingerprint = async () =>
+    (
+      await pool.query(
+        "SELECT evidence_fingerprint FROM file_matches WHERE file_id = $1",
+        [fileId("Quiet Garden v01.cbz")],
+      )
+    ).rows[0].evidence_fingerprint;
+  const firstFingerprint = await fingerprint();
+  await recordListingIssue(
+    "seven-seas",
+    "2",
+    [book, { ...book, isbn: ISBN1 }],
+    "2026-12-06T01:00:00Z",
+    listing,
+    "contradiction",
+  );
+  const repeated = await match();
+  assert.equal(
+    repeated.candidates[0].conflicts.filter(
+      (c: { field: string }) => c.field === "source",
+    ).length,
+    1,
+  );
+  assert.equal(await fingerprint(), firstFingerprint);
+  await ingest(
+    "seven-seas",
+    "1",
+    { ...book, isbn: null },
+    "2026-12-06T02:00:00Z",
+  );
+  assert.equal((await match()).gates.find(gate).passed, false);
+  await ingest("seven-seas", "1", book, "2026-12-07T00:00:00Z");
+  await recordListingIssue(
+    "seven-seas",
+    "1",
+    [book, { ...book, date: "2025-07-01" }],
+    "2026-12-08T00:00:00Z",
+    listing,
+    "contradiction",
+  );
+  assert.equal((await match()).gates.find(gate).passed, true);
+});
+
 test("an ISBN finds its release even when no title matches", async () => {
   const m = (
     await call("POST", `library/files/${fileId("Quiet Garden v01.cbz")}/match`)
