@@ -29,3 +29,11 @@ Seven Seas and Kodansha share a typed transport and have separate parsers. The S
 Within each listing, the worker groups observations by product and format before ingestion. It retains conflicting rows with their citation and flags the product for reconciliation. Explicit exclusions are dated so that replaying an older classification cannot undo a later correction. Scheduled HTTP jobs carry their original tick through delayed retries and revalidate each cached page at expiry.
 
 Simple component CSS and Node's built-in test runner cover this initial application without an extra CSS compiler or test runtime. PostgreSQL integration suites create private schemas. CI disables live collectors and seeds scheduled and cancelled editions for browser checks.
+
+## Maintenance decisions for the production readiness review
+
+- Session lookup uses a digest keyed by the administrator password. Rotation changes which digests the API accepts without rewriting session rows. Route templates and recognized prefixes provide request context without query strings or arbitrary identifiers.
+- Manual publisher runs use UUID job IDs and a separate per-source deduplication key. Restoring PostgreSQL with fresh Redis counters cannot reuse a prior numeric run ID. An HTTP backoff deadline remains durable. The worker can recheck a long delay daily without making an early request.
+- Manual release conflicts roll back the transaction. Matching reads unresolved identity evidence from the publisher issues table without changing the canonical release. Policy version 2 separates the changed evidence definition from earlier calibration data. The non-unique partial ISBN index supports ambiguity checks and permits shared identifiers.
+- A held scan can add paths. Check absence both against the whole prior population and against reconciled paths, falling back to paths indexed by failed scans until reconciliation. This prevents new additions from silently authorizing missing files on a repeat scan.
+- Calendar controls live in the signed-in React workspace. Each remount refreshes catalog data. Superseded reads share a cancellation signal across pages. Writes have their own lifetime.

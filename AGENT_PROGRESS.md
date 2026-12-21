@@ -990,3 +990,15 @@ State on `main`:
 Next, each needing owner authorization:
 - The owner's decision on enabling the exact-ISBN rule (off by default; enabling it needs confirmation and is audited).
 - MANGA-009 (issue #7), the staged importer, is the next Phase 3 package in dependency order. It has not been started.
+
+## 20 December 2026 | Production readiness maintenance, review pending
+
+Owner-requested branch `development/astra-production-readiness` is based on PR #18 at `0c86ff2`. Runtime and regression commits end at `c27265d`. See [the work log](DEVELOPMENT_PROGRESS.md) for individual hashes and commands, [the report](DEVELOPMENT_REPORT.md) for measurements and [the independent handoff](REVIEW_HANDOFF.md) for the review checklist. This package maintains merged Phase 1 through 3 features. No later package is authorized by this work.
+
+Changes cover the dependency lock, API password rotation and safe logs, catalog validation, UUID manual job IDs, publisher credentials and backoff, repeated scanner holds and CLI safety, matching evidence and calendar behavior. Migration 017 adds a non-unique partial ISBN index. Back up first, allow for a write lock and retain the index and volumes on rollback. Users sign in again. Reverting credentials or the API can revive unexpired sessions. Earlier labels and selections stay stored. Review the proposed provisional-2 policy boundary and rematch stale evidence. The confidence threshold and closed import gate are unchanged.
+
+`powershell -NoProfile -ExecutionPolicy Bypass -File scripts/validate.ps1 -Stage All` passed on baseline (141 unit passes, one skip, 83 integration, 9 browser). The initial candidate passed 148 unit cases with one skip and 90 integration, then failed one of 13 browser tests before restart. Claude Opus 5.5 reproduced the locator failure and required changes on the uncommitted snapshot. Fixed the combobox locator, retained both overflow assertions and passed the focused test three times. Also addressed conflict deduplication, recovery after interrupted scans, log redaction, bounded sleeps with durable publisher deadlines, upgrade and dependency documentation.
+
+Corrected run `mtval-20261221012233-f840d1` passed install, check, build, 149 unit cases (one Windows permission skip), guard 40/40, 91/91 integration, 13/13 browser, restart persistence and clean teardown. The 100,000-file benchmark took 205.600 s and 34.742 s for initial and incremental scans, peak RSS 327 MiB and heap growth 0 MiB. The PR records subsequent runs on its fixed head and CI. Seven Seas returned 720 distinct print product/format pairs in an in-memory check. Other live checks under #9 remain blocked by access. Four moderate npm entries remain.
+
+Next is independent re-review of the pushed SHA and owner acceptance. Decisions on separate session revocation, the scoring policy version, later calibration, the exact-ISBN rule and post-merge helper worktree cleanup stay with the owner. No merge, deployment, live database or library changes. Issue #7 still requires separate authorization before #8.
