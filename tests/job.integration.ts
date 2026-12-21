@@ -130,6 +130,47 @@ test(
       backoff: { type: "exponential", delay: 1000 },
       deduplication: { id: "sync-" + source },
     };
+    await t.test(
+      "manual syncs deduplicate without reusing numeric IDs from a restored history",
+      async () => {
+        const { enqueuePublisherSync } = await import("../apps/api/routes");
+        await pool.query(
+          "INSERT INTO job_runs(id,source,state) VALUES('1','old-source','completed')",
+        );
+        const manual = await enqueuePublisherSync(queue, source);
+        assert.match(manual.id!, /^sync-[0-9a-f-]{36}$/);
+        assert.equal((await enqueuePublisherSync(queue, source)).id, manual.id);
+        // Run the real worker against the fixture, then check a new enqueue can proceed.
+        const consumer = workerFor({
+          ...recovered,
+          async getCalendar() {
+            return {
+              data: [],
+              fetchedAt: "2026-12-01T00:00:00Z",
+              sourceUrl: "https://example.org/empty",
+              warnings: [],
+            };
+          },
+        });
+        const completed = manual.waitUntilFinished(events, 10000);
+        const run = consumer.run();
+        try {
+          await completed;
+        } finally {
+          await consumer.close();
+          await run;
+        }
+        const next = await enqueuePublisherSync(queue, source);
+        assert.notEqual(next.id, manual.id);
+        await next.remove();
+        const retained = await pool.query(
+          "SELECT source,state FROM job_runs WHERE id='1'",
+        );
+        assert.deepEqual(retained.rows, [
+          { source: "old-source", state: "completed" },
+        ]);
+      },
+    );
     const job = await queue.add(source, {}, options);
     const duplicate = await queue.add(source, {}, options);
     assert.equal(duplicate.id, job.id);

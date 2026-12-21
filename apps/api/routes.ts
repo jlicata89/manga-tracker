@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type { FastifyInstance } from "fastify";
 import type { Queue } from "bullmq";
 import { z } from "zod";
@@ -79,6 +80,22 @@ async function present(
   if (!r.rowCount)
     throw Object.assign(Error("Resource missing"), { statusCode: 404 });
 }
+// A restored PostgreSQL history can outlive Redis's job counter. Retries still use the same ID.
+export function enqueuePublisherSync(queue: Queue, sourceId: string) {
+  return queue.add(
+    sourceId,
+    {},
+    {
+      jobId: "sync-" + randomUUID(),
+      deduplication: { id: "sync-" + sourceId },
+      attempts: 4,
+      backoff: { type: "exponential", delay: 60000, jitter: 0.25 },
+      removeOnComplete: 100,
+      removeOnFail: 200,
+    },
+  );
+}
+
 export function catalogRoutes(app: FastifyInstance, queue: Queue) {
   app.get(prefix + "/publishers", contract(items(z.string())), async () => ({
     items: (
@@ -121,17 +138,7 @@ export function catalogRoutes(app: FastifyInstance, queue: Queue) {
       );
       if (!source?.enabled)
         return reply.code(409).send({ error: "source_unavailable" });
-      const job = await queue.add(
-        source.id,
-        {},
-        {
-          deduplication: { id: "sync-" + source.id },
-          attempts: 4,
-          backoff: { type: "exponential", delay: 60000, jitter: 0.25 },
-          removeOnComplete: 100,
-          removeOnFail: 200,
-        },
-      );
+      const job = await enqueuePublisherSync(queue, source.id);
       return reply.code(202).send({ id: job.id });
     },
   );
