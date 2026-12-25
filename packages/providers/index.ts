@@ -1,5 +1,6 @@
 import { z } from "zod";
-export const isoDay = z.iso.date();
+// PostgreSQL's calendar has no year zero.
+export const isoDay = z.iso.date().refine((date) => !date.startsWith("0000-"));
 export const isbn = z
   .string()
   .regex(/^97[89]\d{10}$/, "Expected an ISBN-13 with a 978 or 979 prefix")
@@ -19,7 +20,7 @@ export const candidate = z
     market: z.literal("US"),
     format: z.enum(["print", "digital", "unknown"]),
     edition: z.string().min(1).max(200),
-    number: z.string().max(80).nullable(),
+    number: z.string().trim().min(1).max(80).nullable(),
     isbn: isbn.nullable(),
     date: isoDay.nullable(),
     dateWithdrawn: z.literal(true).optional(),

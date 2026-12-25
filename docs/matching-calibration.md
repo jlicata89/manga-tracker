@@ -50,9 +50,13 @@ For each file, the service collects candidate releases:
 
 The catalog's excluded releases (novels, conflicting classifications) are never candidates. A release counts as **authoritative** when it comes from a publisher adapter (`seven-seas`, `kodansha`, `viz-onix` and the other configured source ids) and has a source URL. Manual and fixture releases do not count.
 
+The matcher checks contradictory listings for the same source, product and format. It compares ISBN, number, series identifier, publisher, edition and classification. Date disagreements alone do not change the identity gate. A newer clean observation supersedes the dispute for the fields it supplies. For optional ISBN and number the latest clean observation must explicitly confirm the catalog value. An omission can leave or bring the conflict back into review. Each distinct disagreement with the same citation appears once, even if multiple parser versions recorded it.
+
+On upgrade, an unresolved identity dispute can invalidate the fingerprint of a stored match. A selection or rejection then returns `409 stale_evidence`. Run matching again and inspect the cited disagreements before deciding. The stored view is refreshed on rematch. The import-plan gate stays closed.
+
 ## Scoring
 
-The policy version is `manga-008/provisional-1`. Each signal gives an agreement value in [0, 1]. Its contribution is weight × value, and the raw score is the sum of the contributions.
+The policy version is `manga-008/provisional-2`. The conflict feature now includes unresolved publisher listing disputes. The new version separates training labels and calibration runs from the previous definition. Existing selections, labels and models remain in the database. The service uses only labels and demonstrated calibrations from the current policy. Each signal gives an agreement value in [0, 1]. Its contribution is weight × value, and the raw score is the sum of the contributions.
 
 | Signal | Weight | Match | Conflict |
 |---|---:|---|---|
@@ -66,7 +70,7 @@ The policy version is `manga-008/provisional-1`. Each signal gives an agreement 
 
 The catalog holds no creator data yet, so corroboration compares years only. Each candidate also carries:
 
-- source conflicts: recorded `release_identity_conflicts`, and another release sharing its ISBN;
+- source conflicts include recorded `release_identity_conflicts`, unresolved listing disputes and another release sharing its ISBN.
 - its missing-field rate, the share of signals with no evidence.
 
 ## Hard gates
@@ -83,7 +87,7 @@ Every gate is evaluated for the top candidate, and each is tested on its own in 
 | `no-publisher-conflict` | No publisher conflict |
 | `no-language-conflict` | No language conflict |
 | `no-edition-conflict` | No edition or format conflict |
-| `no-source-conflict` | No recorded source disagreement, and no other release with the same ISBN |
+| `no-source-conflict` | No recorded identity conflict or unresolved listing dispute, and no other release with the same ISBN |
 | `volume-identifiable` | The number signal matched (an explicit agreeing number, or both unnumbered) |
 | `edition-identifiable` | The file states exactly the candidate's edition types: an omnibus or other special edition must be named by the file, and a standard edition must not be contradicted by an edition word. Series and number alone never identify a special edition (spec: "Volume/edition fully identifiable") |
 | `archive-valid` | The archive inspected as valid |
@@ -175,7 +179,7 @@ The match response contains:
 - `contentChanged`, true when the file's bytes changed after the match was computed;
 - the manual selection, if any, with `current`: whether it was made on the file's current bytes.
 
-Selections and rejections must quote the revision of the match the reviewer saw. A stale revision is refused with `409 stale_revision`. The decision is also bound to the evidence: every stored match keeps a SHA-256 fingerprint of the file row (path, size, mtime, hash, archive status, inspector version, ComicInfo, path evidence, presence), its locks, and the identity fields of every candidate, including releases added by manual search. A decision recomputes the fingerprint inside its transaction and is refused with `409 stale_evidence` when the file was replaced, a lock changed or a candidate was refreshed. Matching the file again shows the new evidence. After a catalog refresh, stored matches of affected files are therefore stale until they are matched again.
+Selections and rejections must quote the revision of the match the reviewer saw. A stale revision is refused with `409 stale_revision`. The decision is also bound to the evidence: every stored match keeps a SHA-256 fingerprint of the file row (path, size, mtime, hash, archive status, inspector version, ComicInfo, path evidence, presence), its locks, and the identity fields and cited source conflicts of every candidate, including releases added by manual search. A decision recomputes the fingerprint inside its transaction and is refused with `409 stale_evidence` when the file was replaced, a lock changed or a candidate was refreshed. Matching the file again shows the new evidence. After a catalog refresh, stored matches of affected files are therefore stale until they are matched again.
 
 A decision may name only a release the reviewer was shown for that revision: one of the stored match's displayed candidates (the best ten, the selected release and releases added by manual search). A retrieved candidate ranked below the display cut is refused like any other unshown release, and is added the same way as a manual search result. A release found by manual search is first added with `POST /library/files/:id/match` and `includeReleaseIds`, which scores it, shows its evidence and puts it under the fingerprint; the selection then quotes that match's revision. Any other release is refused with `409 release_not_reviewed`. Decisions and locks keep the added releases; a plain rematch without `includeReleaseIds` drops them. An unknown file or release is `404 file_not_found` or `404 release_not_found`, checked before the idempotency key is claimed.
 

@@ -61,7 +61,7 @@ An unavailable share is not a deletion:
 - A missing or unreadable root is recorded as `root-unavailable` before anything is read.
 - A root that lists no CBZ files although rows were present is treated as an empty mount point: `root-unavailable`, and nothing changes.
 - A root that disappears during the scan, or whose walk stops on an I/O error, leaves every row as it was.
-- If more than half of the files present before the scan (`massMissingFraction`; files added by the scan do not count) were not found, the scan completes but holds them (`missingHeld`) as a likely mount or permission problem. Rescan with `--allow-mass-missing` to accept the disappearance.
+- The scanner checks the fraction of absent paths twice, once across all previously present files and once across just the previously reconciled files. If either exceeds `massMissingFraction` (default 0.5), the scan completes but holds the changes to missing status and moves. Until any present paths have been reconciled, the second check protects paths indexed by interrupted scans instead. New paths from a held scan cannot dilute that check on the next pass. For example, if six of ten paths disappear and ten new ones appear, rescanning still holds the six until the share recovers or you explicitly accept the change with `--allow-mass-missing`.
 - If more than 1,000 paths could not be read, nothing is marked moved, unseen or missing.
 
 Restoring the share and rescanning finds the files unchanged.
@@ -95,6 +95,8 @@ npm run library -- scan manga
 npm run library -- scans manga
 npm run library -- duplicates
 ```
+
+Pass scan options as separate arguments, for example `--mode dry-run` or `--hash-mib-per-second 0.5`. The hash rate must be positive and finite. The CLI rejects unknown options, extra arguments, duplicate options (except repeated `--exclude` for `add-root`) and invalid rates before starting a scan, with exit code 2.
 
 Mount library directories read-only into the worker and API containers (for example `/mnt/user/Manga:/library:ro`). The repository's Compose file mounts no library. Roots must not contain one another, including through links. A scan reads file contents only to hash and inspect new or changed files. While a scan runs it keeps the root open, so the share cannot be unmounted normally until the scan stops. Use `--hash-mib-per-second` to throttle a full scan on a NAS or parity array.
 

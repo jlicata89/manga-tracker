@@ -77,9 +77,11 @@ export async function api<T>(
   path: string,
   method = "GET",
   body?: unknown,
+  signal?: AbortSignal,
 ): Promise<T> {
   const r = await fetch("/api/v1/" + path, {
     method,
+    signal,
     cache: "no-store",
     ...(body !== undefined
       ? {
@@ -95,6 +97,9 @@ export async function api<T>(
     throw Error(m.error || "Request failed (" + r.status + ")");
   }
   return r.json();
+}
+export function get<T>(path: string, signal: AbortSignal) {
+  return api<T>(path, "GET", undefined, signal);
 }
 export function dateLabel(date: string | null, precision: string | null) {
   if (!date || !precision) return "Date pending";
@@ -124,14 +129,21 @@ export function day(d: Date) {
 }
 export const offset = (d: Date, n: number) =>
   new Date(d.getFullYear(), d.getMonth(), d.getDate() + n);
-export async function allPages<T>(path: string, query: URLSearchParams) {
+export async function allPages<T>(
+  path: string,
+  query: URLSearchParams,
+  signal: AbortSignal,
+) {
+  const params = new URLSearchParams(query);
+  params.set("limit", "250");
   let cursor: number | null = 0;
   const result: T[] = [];
   while (cursor !== null) {
-    query.set("cursor", String(cursor));
-    query.set("limit", "250");
-    const row: { items: T[]; nextCursor: number | null } = await api(
-      path + "?" + query,
+    signal.throwIfAborted();
+    params.set("cursor", String(cursor));
+    const row: { items: T[]; nextCursor: number | null } = await get(
+      path + "?" + params,
+      signal,
     );
     result.push(...row.items);
     cursor = row.nextCursor;

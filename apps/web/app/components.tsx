@@ -3,6 +3,7 @@ import { useEffect, useState } from "react";
 import { ComicVineLink } from "./comicvine";
 import {
   api,
+  get,
   dateLabel,
   day,
   type Book,
@@ -10,25 +11,27 @@ import {
   type Series,
   allPages,
 } from "./client";
-export function useResource<T>(load: () => Promise<T>, key: string) {
+export function useResource<T>(
+  load: (signal: AbortSignal) => Promise<T>,
+  key: string,
+) {
   const [result, set] = useState<{
     key: string;
     data: T | null;
     error: string;
   }>({ key: "", data: null, error: "" });
   useEffect(() => {
-    let live = true;
-    load().then(
+    const controller = new AbortController();
+    const { signal } = controller;
+    load(signal).then(
       (data) => {
-        if (live) set({ key, data, error: "" });
+        if (!signal.aborted) set({ key, data, error: "" });
       },
       (e) => {
-        if (live) set({ key, data: null, error: e.message });
+        if (!signal.aborted) set({ key, data: null, error: e.message });
       },
     );
-    return () => {
-      live = false;
-    };
+    return () => controller.abort();
   }, [key]);
   return result.key === key ? result : { data: null, error: "" };
 }
@@ -175,7 +178,7 @@ export function Rows({ books }: { books: Book[] }) {
 export function ReleasePage({ id }: { id: string }) {
   const [rev, set] = useState(0);
   const { data: b, error } = useResource<Detail>(
-    () => api("releases/" + id),
+    (signal) => get("releases/" + id, signal),
     id + "/" + rev,
   );
   if (!b) return <Wait error={error} />;
@@ -363,10 +366,10 @@ function EditionPreference({
 export function SeriesPage({ id }: { id: string }) {
   const [rev, set] = useState(0);
   const { data, error } = useResource(
-    async () =>
+    (signal) =>
       Promise.all([
-        api<Series>("series/" + id),
-        allPages<Book>("releases", new URLSearchParams({ series: id })),
+        get<Series>("series/" + id, signal),
+        allPages<Book>("releases", new URLSearchParams({ series: id }), signal),
       ]),
     id + "/" + rev,
   );
@@ -414,8 +417,8 @@ export function SeriesIndex() {
     [only, follow] = useState(false),
     [cursor, move] = useState(0);
   const { data, error } = useResource(
-    () =>
-      api<{ items: Series[]; nextCursor: number | null }>(
+    (signal) =>
+      get<{ items: Series[]; nextCursor: number | null }>(
         "series?" +
           new URLSearchParams({
             query: q,
@@ -423,6 +426,7 @@ export function SeriesIndex() {
             cursor: String(cursor),
             limit: "50",
           }),
+        signal,
       ),
     JSON.stringify([q, only, cursor]),
   );

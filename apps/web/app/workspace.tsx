@@ -1,6 +1,6 @@
 "use client";
 import { useEffect, useState } from "react";
-import Calendar from "./calendar";
+import Calendar, { useCalendar } from "./calendar";
 import { Jobs, Manual, Sources } from "./admin";
 import {
   Rows,
@@ -10,14 +10,14 @@ import {
   Wait,
   useResource,
 } from "./components";
-import { allPages, api, day, offset, type Book } from "./client";
+import { allPages, get, day, offset, type Book } from "./client";
 function Dashboard() {
   const [windowDays, span] = useState("30"),
     [only, follow] = useState(false);
   const { data, error } = useResource(
-    () =>
+    (signal) =>
       Promise.all([
-        api<Record<string, number>>("dashboard"),
+        get<Record<string, number>>("dashboard", signal),
         allPages<Book>(
           "releases",
           new URLSearchParams({
@@ -26,6 +26,7 @@ function Dashboard() {
             to: day(offset(new Date(), Number(windowDays))),
             followed: String(only),
           }),
+          signal,
         ),
       ]),
     windowDays + only,
@@ -83,10 +84,11 @@ function Dashboard() {
 }
 function OwnedEditions() {
   const { data, error } = useResource(
-    () =>
+    (signal) =>
       allPages<Book>(
         "releases",
         new URLSearchParams({ scope: "all", tracking: "owned" }),
+        signal,
       ),
     "owned",
   );
@@ -107,6 +109,7 @@ const links = [
 ];
 export function Workspace({ logout }: { logout: () => void }) {
   const [path, set] = useState("calendar");
+  const calendar = useCalendar();
   useEffect(() => {
     const change = () => set(location.hash.replace(/^#\/?/, "") || "calendar");
     change();
@@ -131,7 +134,7 @@ export function Workspace({ logout }: { logout: () => void }) {
         </button>
       </nav>
       {route === "calendar" ? (
-        <Calendar />
+        <Calendar {...calendar} />
       ) : route === "dashboard" ? (
         <Dashboard />
       ) : route === "owned" ? (

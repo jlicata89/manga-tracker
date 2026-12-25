@@ -250,6 +250,196 @@ test("a month-only release is visible without assigning it a day in the calendar
   ).toBeVisible();
 });
 
+test("returning from a release restores calendar controls and fetches fresh results", async ({
+  page,
+}) => {
+  const book = {
+    ...manualBook,
+    release_date: "2028-02-29",
+    precision: "day",
+    tracking: "owned",
+    followed: true,
+    date_changed: true,
+  };
+  let detailRead = false;
+  await page.route("**/api/v1/publishers", (route) =>
+    route.fulfill({ json: { items: [book.publisher] } }),
+  );
+  await page.route("**/api/v1/releases/" + book.id, (route) => {
+    detailRead = true;
+    return route.fulfill({ json: book });
+  });
+  await page.route("**/api/v1/releases?**", (route) => {
+    const q = new URL(route.request().url()).searchParams;
+    const matches =
+      q.get("from") === "2028-02-27" &&
+      q.get("to") === "2028-03-04" &&
+      q.get("publisher") === book.publisher &&
+      q.get("query") === "Winter" &&
+      q.get("format") === "digital" &&
+      q.get("tracking") === "owned" &&
+      q.get("activity") === "changed" &&
+      q.get("followed") === "true";
+    const title = detailRead ? "Winter, revised title" : book.title;
+    return route.fulfill({
+      json: { items: matches ? [{ ...book, title }] : [], nextCursor: null },
+    });
+  });
+  await page.goto(root);
+  await page.getByLabel("Go to date").fill(book.release_date);
+  const week = page.getByRole("button", { name: "Week", exact: true });
+  await week.click();
+  const publisher = page.getByRole("combobox", {
+    name: "Publisher",
+    exact: true,
+  });
+  await publisher.selectOption(book.publisher);
+  await page.getByLabel("Search releases").fill("Winter");
+  await page
+    .getByRole("combobox", { name: "Format", exact: true })
+    .selectOption("digital");
+  await page.getByLabel("Tracking").selectOption("owned");
+  await page.getByLabel("Catalog updates").selectOption("changed");
+  await page.getByLabel("Followed series").check();
+  await page.getByRole("link", { name: book.title + " · digital" }).click();
+  await expect(page.getByRole("heading", { name: book.title })).toBeVisible();
+  await page.goBack();
+  await expect(
+    page.getByRole("link", { name: "Winter, revised title · digital" }),
+  ).toBeVisible();
+  await expect(week).toHaveAttribute("aria-pressed", "true");
+  await expect(page.getByLabel("Go to date")).toHaveValue(book.release_date);
+  await expect(page.getByLabel("Search releases")).toHaveValue("Winter");
+  await expect(publisher).toHaveValue(book.publisher);
+  await expect(page.getByLabel("Followed series")).toBeChecked();
+});
+
+test("long publisher names and titles fit the agenda on phones and tablets", async ({
+  page,
+}) => {
+  const title = "Winter".repeat(30);
+  const publisher = "House".repeat(29);
+  await page.route("**/api/v1/publishers", (route) =>
+    route.fulfill({ json: { items: [publisher] } }),
+  );
+  await page.route("**/api/v1/releases?**", (route) => {
+    const date = new URL(route.request().url()).searchParams.get("from");
+    return route.fulfill({
+      json: {
+        items: [
+          {
+            ...manualBook,
+            title,
+            publisher,
+            release_date: date,
+            precision: "day",
+          },
+        ],
+        nextCursor: null,
+      },
+    });
+  });
+  await page.goto(root);
+  for (const width of [390, 768]) {
+    await page.setViewportSize({ width, height: 844 });
+    await page
+      .getByRole("combobox", { name: "Publisher", exact: true })
+      .selectOption(publisher);
+    const book = page.getByRole("link", { name: title });
+    await expect(book).toBeVisible();
+    expect(
+      await book.evaluate((el) => el.getBoundingClientRect().right),
+    ).toBeLessThanOrEqual(width);
+    expect(
+      await page.locator("html").evaluate((el) => el.scrollWidth),
+    ).toBeLessThanOrEqual(width);
+  }
+});
+
+test("changing a search or leaving the calendar aborts its pending page", async ({
+  page,
+}) => {
+  // Stop on the second page until the browser signals cancellation. No
+  // network timing or Playwright routing behavior determines the outcome.
+  await page.addInitScript(() => {
+    const fetch = window.fetch.bind(window);
+    window.fetch = (input, init) => {
+      if (typeof input === "string" && input.startsWith("/api/v1/releases?")) {
+        const params = new URL(input, location.href).searchParams;
+        const query = params.get("query");
+        if (query === "obsolete" || query === "leaving") {
+          if (params.get("cursor") === "0")
+            return Promise.resolve(Response.json({ items: [], nextCursor: 1 }));
+          const state = document.documentElement.dataset;
+          state.pending = query;
+          return new Promise<Response>((_, reject) => {
+            init?.signal?.addEventListener(
+              "abort",
+              () => {
+                state.cancelled = query;
+                reject(init.signal?.reason);
+              },
+              { once: true },
+            );
+          });
+        }
+      }
+      return fetch(input, init);
+    };
+  });
+  await page.goto(root);
+  const search = page.getByLabel("Search releases");
+  const html = page.locator("html");
+  await search.fill("obsolete");
+  await expect(html).toHaveAttribute("data-pending", "obsolete");
+  await search.fill("current");
+  await expect(html).toHaveAttribute("data-cancelled", "obsolete");
+  await expect(
+    page.getByText("No releases match these filters."),
+  ).toBeVisible();
+  await search.fill("leaving");
+  await expect(html).toHaveAttribute("data-pending", "leaving");
+  await page.getByRole("link", { name: "Dashboard" }).click();
+  await expect(html).toHaveAttribute("data-cancelled", "leaving");
+});
+
+test("manual drafts can retry without randomUUID and use a compact ISBN for both identifiers", async ({
+  page,
+}) => {
+  await page.addInitScript(() => {
+    Object.defineProperty(crypto, "randomUUID", { value: undefined });
+  });
+  const drafts: ReleaseCandidate[] = [];
+  await page.route("**/api/v1/releases/manual", (route) => {
+    drafts.push(route.request().postDataJSON());
+    return route.fulfill({
+      status: 503,
+      json: { error: "retry " + drafts.length },
+    });
+  });
+  await page.goto(root + "/#/manual");
+  await page.getByLabel("Series title").fill(manualBook.series);
+  await page
+    .getByLabel("Publisher", { exact: true })
+    .fill(manualBook.publisher);
+  await page.getByLabel("Volume title").fill(manualBook.title);
+  const save = page.getByRole("button", { name: "Save release" });
+  const error = page.locator("form").getByRole("alert");
+  await save.click();
+  await expect(error).toContainText("retry 1");
+  await save.click();
+  await expect(error).toContainText("retry 2");
+  expect(drafts[0].productId).toBeTruthy();
+  expect(drafts[1].productId).toBe(drafts[0].productId);
+  await page.getByLabel("ISBN-13").fill("978-0 306-40615-7");
+  await save.click();
+  await expect(error).toContainText("retry 3");
+  expect(drafts[2]).toMatchObject({
+    productId: "9780306406157",
+    isbn: "9780306406157",
+  });
+});
+
 test("a publisher denial leaves manual catalog entry available and a retry keeps the draft identity", async ({
   page,
 }) => {

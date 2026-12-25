@@ -20,7 +20,14 @@ test("authenticated catalog API preserves manual editions and filters confirmed 
       "packages/db/migrate.ts",
     ]);
     const { buildApp } = await import("../apps/api/app");
-    const app = await buildApp();
+    process.env.APP_URL = "file:///invalid-origin";
+    try {
+      await assert.rejects(buildApp(), /HTTP or HTTPS origin/);
+    } finally {
+      process.env.APP_URL = origin;
+    }
+    const logs: string[] = [];
+    const app = await buildApp({ write: (line) => logs.push(line) });
     try {
       const anon = await app.inject("/api/v1/series");
       assert.equal(anon.statusCode, 401);
@@ -35,6 +42,57 @@ test("authenticated catalog API preserves manual editions and filters confirmed 
         cookie: String(login.headers["set-cookie"]).split(";")[0],
         origin,
       };
+      await t.test(
+        "sessions are valid only under the issuing password and logout revokes them",
+        async () => {
+          const { authorized, createSession } =
+            await import("../apps/api/auth");
+          const admin = process.env.ADMIN_PASSWORD!;
+          const rotated = randomUUID();
+          assert.equal(await authorized(headers.cookie, admin), true);
+          assert.equal(await authorized(headers.cookie, rotated), false);
+          const other = "mt_session=" + (await createSession(rotated));
+          assert.equal(await authorized(other, rotated), true);
+          assert.equal(
+            (
+              await app.inject({
+                url: "/api/v1/dashboard",
+                headers: { cookie: other },
+              })
+            ).statusCode,
+            401,
+          );
+          const cookie = "mt_session=" + (await createSession(admin));
+          const logout = await app.inject({
+            method: "POST",
+            url: "/api/v1/logout",
+            headers: { cookie, origin },
+          });
+          assert.equal(logout.statusCode, 200);
+          assert.equal(await authorized(cookie, admin), false);
+          assert.equal(await authorized(headers.cookie, admin), true);
+        },
+      );
+      await t.test(
+        "logs keep route context without search terms or unmatched identifiers",
+        async () => {
+          const known = await app.inject({
+            url: "/api/v1/series?query=private-search-value",
+            headers,
+          });
+          assert.equal(known.statusCode, 200);
+          const unknown = await app.inject({
+            url: "/api/v1/series/private-id/extra?query=private-search-value",
+            headers,
+          });
+          assert.equal(unknown.statusCode, 404);
+          const logged = logs.join("");
+          assert.ok(logged.includes("/api/v1/series/[unmatched]"));
+          assert.ok(!logged.includes("private-search-value"));
+          assert.ok(!logged.includes("private-id"));
+          assert.ok(!logged.includes(headers.cookie));
+        },
+      );
       const req = async (
         path: string,
         method: "POST" | "PUT" | "GET" = "GET",
@@ -222,6 +280,48 @@ test("authenticated catalog API preserves manual editions and filters confirmed 
         [a.id],
       );
       await req("releases/" + a.id + "/tracking", "PUT", { status: "owned" });
+      await t.test(
+        "invalid dates, blank numbers and publisher collisions leave tracked identity intact",
+        async () => {
+          const submit = (changes: Record<string, unknown>) =>
+            app.inject({
+              method: "POST",
+              url: "/api/v1/releases/manual",
+              headers,
+              payload: { ...base, ...changes },
+            });
+          for (const key of ["from", "to"]) {
+            const response = await app.inject({
+              url: "/api/v1/releases?" + key + "=0000-01-01",
+              headers,
+            });
+            assert.equal(response.statusCode, 400);
+          }
+          assert.equal((await submit({ date: "0000-01-01" })).statusCode, 400);
+          for (const number of ["", "   "]) {
+            assert.equal((await submit({ number })).statusCode, 400);
+          }
+          const conflict = await submit({ number: "2" });
+          assert.equal(conflict.statusCode, 409);
+          assert.equal(conflict.json().existingReleaseId, a.id);
+          const collision = await submit({
+            publisher: "Different House",
+            productId: "new-product",
+          });
+          assert.equal(collision.statusCode, 409);
+          assert.match(collision.json().error, /different publisher/);
+          assert.equal(collision.json().existingReleaseId, undefined);
+          assert.ok(
+            !(await req("publishers")).items.includes("Different House"),
+          );
+          assert.partialDeepStrictEqual(await req("releases/" + a.id), {
+            number_label: "1",
+            tracking: "owned",
+            followed: true,
+            publisher: base.publisher,
+          });
+        },
+      );
       await req("releases/manual", "POST", { ...base, date: "2001-08-01" });
       const detail = await req("releases/" + a.id);
       assert.equal(detail.tracking, "owned");

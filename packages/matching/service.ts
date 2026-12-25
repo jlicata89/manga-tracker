@@ -295,6 +295,23 @@ const CANDIDATE_COLUMNS = `
   COALESCE((SELECT jsonb_agg(jsonb_build_object('field', c.field, 'canonical', c.canonical_value,
                      'observed', c.observed_value, 'sourceUrl', c.source_url) ORDER BY c.observed_at, c.id)
             FROM release_identity_conflicts c WHERE c.release_id = r.id), '[]') AS identity_conflicts,
+  s.source_id AS series_key,
+  COALESCE((SELECT jsonb_agg(jsonb_build_object('url', i.source_url, 'data',
+              CASE WHEN r.classification_seen IS NULL OR i.last_seen >= r.classification_seen
+                THEN i.observation
+                ELSE (
+                  -- A later clean listing may omit a volume number or ISBN. Absence cannot
+                  -- settle that dispute. Require the accepted observation to supply the field.
+                  SELECT coalesce(jsonb_object_agg(f.name, i.observation -> f.name), '{}')
+                  FROM (VALUES ('isbn',r.isbn13), ('number',r.number_label)) f(name,canonical)
+                  WHERE NOT EXISTS (
+                    SELECT 1 FROM metadata_claims m WHERE m.release_id = r.id AND m.field = f.name
+                      AND m.fetched_at = r.classification_seen AND m.value = to_jsonb(f.canonical)
+                  )
+                ) END))
+            FROM publisher_listing_issues i
+            WHERE i.source = r.source AND i.product_id = r.source_id AND i.format = e.format
+              AND i.issue = 'contradiction'), '[]') AS disputes,
   (SELECT count(*)::int FROM releases o WHERE o.isbn13 = r.isbn13 AND o.id <> r.id) AS isbn_shared_with`;
 
 const CANDIDATE_FROM = `
@@ -319,7 +336,49 @@ interface CandidateRow {
   work_title: string;
   aliases: string[];
   identity_conflicts: CatalogCandidate["identityConflicts"];
+  series_key: string;
+  disputes: { url: string; data: Record<string, unknown> }[];
   isbn_shared_with: number;
+}
+
+// A contradictory page never updates the canonical release. Include its unresolved identity
+// evidence in scoring and the review fingerprint until a newer clean listing supersedes it.
+function listingConflicts(row: CandidateRow) {
+  const conflicts: CatalogCandidate["identityConflicts"] = [];
+  if (!row.disputes.length) return conflicts;
+  const fields = {
+    isbn: row.isbn13,
+    number: row.number_label,
+    seriesId: row.series_key,
+    publisher: row.publisher,
+    edition: row.edition_label,
+    classification: "Manga",
+  };
+  for (const [field, canonical] of Object.entries(fields)) {
+    // Stabilize both multiplicity and order across parser upgrades and repeated deliveries.
+    const distinct = new Map<string, { observed: string; url: string }>();
+    for (const { url, data } of row.disputes) {
+      const observed = data[field];
+      if (typeof observed === "string" && observed)
+        distinct.set(JSON.stringify([url, observed]), { observed, url });
+    }
+    const observations = [...distinct.keys()]
+      .sort()
+      .map((key) => distinct.get(key)!);
+    // Missing data alone does not contradict anything. Two different values do.
+    if (!canonical && new Set(observations.map((o) => o.observed)).size < 2)
+      continue;
+    for (const { observed, url } of observations) {
+      if (observed !== canonical)
+        conflicts.push({
+          field,
+          canonical: canonical ?? "unconfirmed",
+          observed,
+          sourceUrl: url,
+        });
+    }
+  }
+  return conflicts;
 }
 
 function toCandidate(
@@ -346,7 +405,7 @@ function toCandidate(
     mapped: mappedSeries.has(row.series_id),
     authoritative:
       AUTHORITATIVE_SOURCES.has(row.source) && row.source_url !== null,
-    identityConflicts: row.identity_conflicts,
+    identityConflicts: [...row.identity_conflicts, ...listingConflicts(row)],
     isbnSharedWith: row.isbn_shared_with,
   };
 }

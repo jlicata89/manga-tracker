@@ -33,6 +33,11 @@
     "tsx": "^4.0.0",
     "zod": "^4.0.0"
   },
+  "overrides": {
+    "bullmq": {
+      "semver@7.8.5": "7.8.6"
+    }
+  },
   "devDependencies": {
     "@playwright/test": "^1.56.0",
     "@types/node": "^24.0.0",

@@ -21,6 +21,21 @@ test("migrations, concurrent synchronization, edition separation, claims and man
         "tsx",
         "packages/db/migrate.ts",
       ]);
+    await t.test(
+      "migration 017 supports repeated and missing ISBNs without enforcing uniqueness",
+      async () => {
+        const { rows } =
+          await pool.query(`SELECT indisvalid, indisunique, pg_get_expr(indpred,indrelid) predicate
+        FROM pg_index WHERE indexrelid = 'releases_isbn13'::regclass`);
+        assert.deepEqual(rows, [
+          {
+            indisvalid: true,
+            indisunique: false,
+            predicate: "(isbn13 IS NOT NULL)",
+          },
+        ]);
+      },
+    );
     const { ingest } = await import("../packages/db/catalog");
     const r: ReleaseCandidate = {
       seriesId: "x",

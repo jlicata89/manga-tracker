@@ -20,7 +20,13 @@ import {
 
 class UsageError extends Error {}
 
-function options(args: string[]) {
+function options(command: string, args: string[]) {
+  const allowed =
+    command === "scan"
+      ? ["mode", "allow-mass-missing", "hash-mib-per-second"]
+      : command === "add-root"
+        ? ["kind", "grace-hours", "exclude"]
+        : [];
   const values = new Map<string, string[]>();
   const positional: string[] = [];
   for (let i = 0; i < args.length; i++) {
@@ -30,14 +36,27 @@ function options(args: string[]) {
       continue;
     }
     const flag = arg.slice(2);
+    if (!allowed.includes(flag))
+      throw new UsageError(`Unknown option ${arg} for ${command}`);
+    if (flag !== "exclude" && values.has(flag))
+      throw new UsageError(`Specify ${arg} only once`);
     if (flag === "allow-mass-missing") {
       values.set(flag, ["true"]);
       continue;
     }
     const value = args[++i];
-    if (value === undefined) throw new UsageError(`--${flag} needs a value`);
+    if (value === undefined || value.startsWith("--") || !value.trim())
+      throw new UsageError(`--${flag} needs a value`);
     values.set(flag, [...(values.get(flag) ?? []), value]);
   }
+  const expected =
+    command === "add-root"
+      ? 2
+      : ["roots", "duplicates"].includes(command)
+        ? 0
+        : 1;
+  if (positional.length > expected)
+    throw new UsageError(`Too many arguments for ${command}`);
   return { positional, values };
 }
 
@@ -52,7 +71,7 @@ async function rootOrFail(label: string | undefined) {
 
 async function main(argv: string[]) {
   const [command, ...rest] = argv;
-  const { positional, values } = options(rest);
+  const { positional, values } = options(command, rest);
   const one = (flag: string) => values.get(flag)?.at(-1);
   switch (command) {
     case "roots":
@@ -83,16 +102,24 @@ async function main(argv: string[]) {
       );
       return print(await findRoot(positional[0]));
     case "scan": {
-      const root = await rootOrFail(positional[0]);
       const mode = (one("mode") ?? "incremental") as ScanMode;
       if (!["incremental", "full", "dry-run"].includes(mode))
         throw new UsageError("--mode is incremental, full or dry-run");
       const mib = one("hash-mib-per-second");
+      const hashBytesPerSecond =
+        mib === undefined ? undefined : Number(mib) * 1024 * 1024;
+      if (
+        hashBytesPerSecond !== undefined &&
+        (!Number.isFinite(hashBytesPerSecond) || hashBytesPerSecond <= 0)
+      )
+        throw new UsageError(
+          "--hash-mib-per-second needs a positive finite rate",
+        );
+      const root = await rootOrFail(positional[0]);
       const result = await scanRoot(root.id, {
         mode,
         allowMassMissing: values.has("allow-mass-missing"),
-        hashBytesPerSecond:
-          mib === undefined ? undefined : Number(mib) * 1024 * 1024,
+        hashBytesPerSecond,
       });
       if (result.status === "failed") process.exitCode = 1;
       return print(result);

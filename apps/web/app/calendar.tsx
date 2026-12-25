@@ -1,17 +1,41 @@
 "use client";
 import { useState } from "react";
-import { api, allPages, day, offset, type Book } from "./client";
+import { get, allPages, day, offset, type Book } from "./client";
 import { Rows, useResource, Wait } from "./components";
-export default function Calendar() {
-  const [date, choose] = useState(() => day(new Date())),
-    [view, show] = useState("Agenda"),
-    [activity, activityFilter] = useState(""),
-    [publisher, publish] = useState(""),
-    [q, search] = useState(""),
-    [format, chooseFormat] = useState(""),
-    [only, follow] = useState(false),
-    [tracking, track] = useState(""),
-    [dayFocus, focus] = useState("");
+// Keep controls in the signed-in workspace. Remounting the calendar fetches
+// fresh tracking data without losing the period or writing searches to storage.
+export function useCalendar() {
+  const [state, set] = useState(() => ({
+    date: day(new Date()),
+    view: "Agenda",
+    activity: "",
+    publisher: "",
+    q: "",
+    format: "",
+    only: false,
+    tracking: "",
+    dayFocus: "",
+  }));
+  function update(changes: Partial<typeof state>) {
+    set((previous) => ({ ...previous, ...changes }));
+  }
+  return { state, update };
+}
+export default function Calendar({
+  state,
+  update,
+}: ReturnType<typeof useCalendar>) {
+  const {
+    date,
+    view,
+    activity,
+    publisher,
+    q,
+    format,
+    only,
+    tracking,
+    dayFocus,
+  } = state;
   const d = new Date(date + "T12:00:00"),
     week = view === "Week";
   const start = week
@@ -34,18 +58,15 @@ export default function Calendar() {
   if (format) query.set("format", format);
   if (tracking) query.set("tracking", tracking);
   const { data, error } = useResource(
-    () => allPages<Book>("releases", query),
+    (signal) => allPages<Book>("releases", query, signal),
     query.toString(),
   );
   const publishers = useResource(
-    () => api<{ items: string[] }>("publishers"),
+    (signal) => get<{ items: string[] }>("publishers", signal),
     "publishers",
   );
   const changeDate = (value: string) => {
-    if (value) {
-      choose(value);
-      focus("");
-    }
+    if (value) update({ date: value, dayFocus: "" });
   };
   const nav = (n: number) =>
     changeDate(
@@ -75,13 +96,16 @@ export default function Calendar() {
           Search releases
           <input
             value={q}
-            onChange={(e) => search(e.target.value)}
+            onChange={(e) => update({ q: e.target.value })}
             placeholder="Series or volume title"
           />
         </label>
         <label>
           Publisher
-          <select value={publisher} onChange={(e) => publish(e.target.value)}>
+          <select
+            value={publisher}
+            onChange={(e) => update({ publisher: e.target.value })}
+          >
             <option value="">All publishers</option>
             {publishers.data?.items.map((s) => (
               <option key={s}>{s}</option>
@@ -90,7 +114,10 @@ export default function Calendar() {
         </label>
         <label>
           Format
-          <select value={format} onChange={(e) => chooseFormat(e.target.value)}>
+          <select
+            value={format}
+            onChange={(e) => update({ format: e.target.value })}
+          >
             <option value="">All formats</option>
             <option>print</option>
             <option>digital</option>
@@ -99,7 +126,10 @@ export default function Calendar() {
         </label>
         <label>
           Tracking
-          <select value={tracking} onChange={(e) => track(e.target.value)}>
+          <select
+            value={tracking}
+            onChange={(e) => update({ tracking: e.target.value })}
+          >
             <option value="">All releases</option>
             {["owned", "wanted", "missing", "not-owned", "ignored"].map((v) => (
               <option key={v}>{v}</option>
@@ -110,7 +140,7 @@ export default function Calendar() {
           Catalog updates
           <select
             value={activity}
-            onChange={(e) => activityFilter(e.target.value)}
+            onChange={(e) => update({ activity: e.target.value })}
           >
             <option value="">All updates</option>
             <option value="new">First seen this week</option>
@@ -121,7 +151,7 @@ export default function Calendar() {
           <input
             type="checkbox"
             checked={only}
-            onChange={(e) => follow(e.target.checked)}
+            onChange={(e) => update({ only: e.target.checked })}
           />
           Followed series
         </label>
@@ -159,10 +189,7 @@ export default function Calendar() {
             <button
               key={v}
               aria-pressed={v === view}
-              onClick={() => {
-                show(v);
-                focus("");
-              }}
+              onClick={() => update({ view: v, dayFocus: "" })}
             >
               {v}
             </button>
@@ -206,7 +233,7 @@ export default function Calendar() {
                         {books.length > (week ? 6 : 2) && (
                           <button
                             className="textbutton"
-                            onClick={() => focus(key)}
+                            onClick={() => update({ dayFocus: key })}
                           >
                             All {books.length} releases
                           </button>

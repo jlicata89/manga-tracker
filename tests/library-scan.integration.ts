@@ -510,7 +510,7 @@ test("a resumed scan on a replaced root (an empty mount point) starts over and m
   assert.equal((await rows(root.id)).length, 9);
 });
 
-test("additions do not dilute the mass-disappearance guard", async () => {
+test("additions do not dilute the mass-disappearance guard on this or later scans", async () => {
   const root = await newRoot("dilute", 0);
   for (let i = 0; i < 10; i++)
     await write(root.dir, `old/${i}.cbz`, cbz(170 + i));
@@ -532,6 +532,48 @@ test("additions do not dilute the mass-disappearance guard", async () => {
     ).rows[0].n,
     10,
   );
+
+  // 6 of 20 indexed paths are absent, but that is still 6 of the 10 accepted paths.
+  for (const mode of ["incremental", "full"] as const) {
+    const held = await scanRoot(root.id, { mode });
+    assert.equal(held.status, "completed");
+    assert.equal(held.counters.missingHeld, 6, held.message);
+    assert.match(held.message ?? "", /6 of 10 reconciled/);
+    // A full scan records reinspection of each file it reads, even during a hold.
+    const kinds = (await events(held.scanId)).map((event) => event.kind);
+    assert.deepEqual(kinds, mode === "full" ? Array(14).fill("changed") : []);
+    assert.ok(
+      (await rows(root.id)).every((r) => !r.unseen_since && !r.missing_since),
+    );
+  }
+  const accepted = await scanRoot(root.id, { allowMassMissing: true });
+  assert.equal(accepted.counters.missing, 6);
+  assert.equal(accepted.counters.added, 10);
+  assert.deepEqual(await events((await scanRoot(root.id)).scanId), []);
+});
+
+test("mass disappearance still protects files from an interrupted first scan", async () => {
+  const root = await newRoot("partial-mass", 0);
+  for (let i = 0; i < 4; i++) await write(root.dir, `${i}.cbz`, cbz(220 + i));
+  await assert.rejects(
+    scanRoot(root.id, {
+      batchSize: 3,
+      onBatch: () => {
+        throw new Error("simulated crash");
+      },
+    }),
+    /simulated crash/,
+  );
+  await unlink(join(root.dir, "0.cbz"));
+  await unlink(join(root.dir, "1.cbz"));
+  const held = await scanRoot(root.id, { mode: "full", staleAfterMs: 0 });
+  assert.equal(held.counters.missingHeld, 2, held.message);
+  assert.equal(held.counters.unseen + held.counters.missing, 0);
+  assert.equal(held.counters.added, 0);
+  const repeated = await scanRoot(root.id);
+  assert.equal(repeated.counters.missingHeld, 2, repeated.message);
+  assert.equal(repeated.counters.missing, 0);
+  assert.deepEqual(await events(repeated.scanId), []);
 });
 
 test("a held mass disappearance applies no move; the accepted rescan records it once", async () => {
