@@ -52,7 +52,7 @@ The catalog's excluded releases (novels, conflicting classifications) are never 
 
 The matcher checks contradictory listings for the same source, product and format. It compares ISBN, number, series identifier, publisher, edition and classification. Date disagreements alone do not change the identity gate. A newer clean observation supersedes the dispute for the fields it supplies. For optional ISBN and number the latest clean observation must explicitly confirm the catalog value. An omission can leave or bring the conflict back into review. Each distinct disagreement with the same citation appears once, even if multiple parser versions recorded it.
 
-On upgrade, an unresolved identity dispute can invalidate the fingerprint of a stored match. A selection or rejection then returns `409 stale_evidence`. Run matching again and inspect the cited disagreements before deciding. The stored view is refreshed on rematch. The import-plan gate stays closed.
+On upgrade, an unresolved identity dispute can invalidate the fingerprint of a stored match. A selection or rejection then returns `409 stale_evidence`. Run matching again and inspect the cited disagreements before deciding. The stored view is refreshed on rematch. A standalone match cannot satisfy the import-plan gate.
 
 ## Scoring
 
@@ -96,7 +96,7 @@ Every gate is evaluated for the top candidate, and each is tested on its own in 
 | `authoritative-identity` | The release is authoritative, or a user-approved mapping links the file's title to its series |
 | `import-plan-validated` | The import engine's dry-run of the metadata rewrite and destination passed |
 
-The import engine (MANGA-009) does not exist yet, so `import-plan-validated` fails for every file. No file can be approved automatically until MANGA-009 supplies a validated plan.
+A standalone match leaves `import-plan-validated` closed. The [MANGA-009 importer](importer.md) evaluates this gate only with a validated source, metadata proposal and collision-free destination. Automatic writes also require both opt-ins and an active calibration at the current threshold of at least 0.95. The importer excludes the exact-ISBN exception even if the scoring module has that option enabled.
 
 ## Decision
 
@@ -191,22 +191,19 @@ A manual selection lives in `file_match_selections` and survives recomputation, 
 
 ## Out of scope
 
-The following are out of scope here and are left to later packages:
+Other packages handle the following work.
 
 - import execution, staging and ComicInfo writes (MANGA-009);
 - a review UI (MANGA-010);
 - automatic matching after each scan;
 - file-verified ownership.
 
-Matching runs when a client calls the API.
+Matching runs on request through the API and during stable inbox intake. An ordinary library scan remains read-only.
 
 ## Migration, operations and rollback
 
 Migration `016_matching.sql` is additive: new tables only, plus one settings row. `INSPECTOR_VERSION` 2 makes the next scan of each root read every file once. Expect it to take about as long as a first scan.
 
-To roll back:
-
-1. Revert the code.
-2. After a backup, drop `file_matches`, `file_match_selections`, `match_idempotency_keys`, `match_labels`, `series_mappings`, `field_overrides`, `matching_settings`, `calibration_runs` and `audit_events`.
+For application rollback, stop the importer and preserve the database, including all matching tables and the audit trail now shared with imports. Restore compatible application images after taking a backup. See [import recovery](importer.md) before resuming work.
 
 Rows written by inspector version 2 carry an extra `identifiers` key, which version 1 ignores. Version 1 re-inspects them anyway, because their version differs.

@@ -1022,3 +1022,70 @@ The changes to README.md, docs/provider-policies.md, IMPLEMENTATION_PLAN.md and 
 - The reviewer specified a static check and a read for this documentation-only follow-up. No new local full suite or live service restart was performed. Independent review of the documentation commit and owner acceptance are pending.
 
 The next planned Phase 3 feature is MANGA-009 (issue #7), subject to separate owner authorization. Automatic approval, the exact-ISBN switch and the import gate remain unchanged. MANGA-010 depends on MANGA-009.
+
+## 25 December 2026 | PR #20 merged and MANGA-009 authorized
+
+The owner merged [PR #20](https://github.com/jlicata89/manga-tracker/pull/20) as `1a8c5e1` and authorized [issue #7](https://github.com/jlicata89/manga-tracker/issues/7). The [Claude Opus 5.5 review of ed9aee2](https://github.com/jlicata89/manga-tracker/pull/20#pullrequestreview-6507392505) confirmed the deadline procedure and requested one optional clarification. ASTRA-REVIEW-011 is addressed in `docs/provider-policies.md`. Correcting a clock cannot establish that a publisher's requested pause has elapsed. No change to publisher scheduling or limits.
+
+### Phase 3 / MANGA-009 implementation for review
+
+The feature branch starts at the PR #20 merge. The owner has accepted the prerequisite calendar, ComicInfo, scanner and matching packages. This increment covers inbox processing only. No production deployment, real library access, external publisher fetch, calibration activation, exact-ISBN exception or change to the 0.95 floor.
+
+- `apps/worker/inbox.ts`, `main.ts` and `library.ts` connect directory notifications and periodic scans to the library queue. Incomplete and held scans cannot establish stability. Recovery of approved jobs runs independently of the watcher.
+- `packages/importer` implements the persisted state machine, plans, approval keys, retries and recovery. Migration `018_import_jobs.sql` adds `import_jobs` and `import_action_keys` with indexes for recovery, one active job per source and reserved destinations. It leaves existing data intact. Transitions and file actions use `audit_events`.
+- `packages/matching` revalidates the evidence seen at review. Only an actual importer plan can satisfy the final plan gate. An unattended import still needs a demonstrated active calibration and all gates. A manual selection alone does not stage a file. Publisher updates, follows and manual ownership remain independent.
+- `packages/comicinfo/writer.ts` supports pinned Linux file handles for the importer. The worker copies into private staging on the destination filesystem, rewrites only ComicInfo, verifies content and commits the expected SHA-256 before atomic publication. The final move uses a hard link followed by private-name cleanup after database confirmation. A plain Node rename can overwrite a late arrival. The source is always retained.
+- `apps/api/app.ts`, `contracts.ts` and `imports.ts` add authenticated inbox reconciliation, status, review, preview, approval, confirmed batch approval, cancellation, rejection, ignore and retry. See [the operator guide](docs/importer.md), README, architecture, implementation plan and the scanner, matching and ComicInfo boundaries documented there. New web workflows are reserved for MANGA-010.
+
+### Corrections and focused verification
+
+- Same-provider engineering review identified retry accounting, zero observation counts after retry, an offline inbox blocking recovery, a delayed observation overwriting a new scan and a stale candidate window. The corrections bound retries even when cleanup fails, require fresh scans, lock the selected catalog records at recheck and recover an unacknowledged output by its pinned mount and digest. These checks are separate from independent acceptance.
+- The initial combined fixture run passed 26 of 27 cases. Adding another similar series invalidated the earlier candidate list. The corrected test asserts `stale_evidence`, refreshes the match, then checks atomic batch rollback. Further runs passed 29/29, 31/31 and finally 32/32 with no skips using `node --import tsx --test tests/import-files.test.ts tests/inbox-watch.test.ts tests/import-api.integration.ts tests/import.integration.ts` in disposable non-root Linux service containers on private networks with temporary PostgreSQL and Redis storage. The two database migration passes in the integration fixture completed.
+- Added coverage for a killed copy, an unacknowledged rewrite, a killed worker after publication, an offline inbox on recovery, two approvals racing for one name, an unavailable output mount, access denial, an injected ENOSPC, stale approvals, duplicate policies, quarantine, retry exhaustion and stabilization timeout. The disk-full test injects a write error without filling a host volume.
+- `docker compose --project-name <unique-demo> --env-file <demo-env> -f docker-compose.yml -f - config --format json` verified the documented read-only mounts, internal database and Redis, loopback binding and disabled publisher sources. A first render with the repository sample environment failed the publisher-off check. The documented demo environment explicitly blanks the source list and passed. No host folders were mounted.
+- A separate Linux process smoke test ran `npm run migrate`, `npm run seed`, `npm run library -- add-root demo /tmp/inbox --kind inbox`, `node --import tsx apps/api/main.ts` and `node --import tsx apps/worker/main.ts` in the disposable service. A synthetic one-page CBZ progressed through queue reconciliation, matching, API selection and preview. The API returned `409 dry_run` on approval. Source bytes were identical and the output directory stayed empty.
+
+### Validation of implementation d66060b
+
+Ran `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/validate.ps1 -Stage All` on a clean Git archive of tree `2a9b3f9cc2be22635ddf1cd265a2c46ddd881e84`, identical to commit `d66060b2c252b0d87ba7f65a26f7b0509854d1b9`. This is the repository's current entry point for the full suite referenced by issue #7. The run used isolated Compose project `mtval-20261225181145-b0ba9b`.
+
+- `npm.cmd ci --no-audit --no-fund` installed 266 packages with deprecation and install-script warnings. No dependency or lockfile change. `npm.cmd run check` (strict TypeScript, ESLint and Prettier) and `npm.cmd run build` passed.
+- `npm.cmd test` on Windows passed 154 of 163 cases with 9 platform skips (seven Linux importer cases, one directory watch and one permission case). `docker run --rm --network none <disposable-service-image> npm test` on Linux passed 162 of 163 with one skip for the unavailable-handle fallback. Each skipped case passed on the other platform.
+- The Compose isolation guard passed all 40 cases.
+- All 110 integration tests across nine suites passed. The 100,000-file synthetic benchmark took 308.886 s for the first scan and 48.220 s for the incremental pass. Peak RSS was 324 MiB and heap growth was zero. Synthetic seed, 13/13 Playwright tests, restart persistence and project teardown passed.
+
+### Independent review and corrections in 5323750
+
+Claude Opus 5.5 reviewed the actual diff through `d66060b2c252b0d87ba7f65a26f7b0509854d1b9` in a detached worktree with the specification, issue requirements, supporting code and available validation output. This was a read-only review, with no independent test execution. The verdict was **changes requested**. The reviewer saw the Windows counts while the full suite was still underway. The two unit environments and remaining results are separated above.
+
+| Finding | Resolution or limitation |
+| --- | --- |
+| B1, commit failures stranded the reservation | Recovery distinguishes an absent name, a foreign file and a verified publication by directory identity, inode and SHA-256. A stale decision or racing file before publication returns to review without overwriting anything. Uncertain I/O retains the intent. Tested a rematch at COMMITTING, a competing file just before link, a fresh preview and subsequent successful import. |
+| B2, interrupted rewrite left an unknown subdirectory | Pinned writes use exclusive `rewrite.part` inside the existing private attempt. Cleanup recognizes only the marker and the three named parts. A real SIGKILL after the first ZIP header now recovers. Quarantine staging is also discoverable by job UUID on retry. |
+| I1, broad database locks during file transfers | Release preflight locks before the private copy and rewrite. Hash before final catalog locks and revalidate the plan under lock for publication. Classify database contention as retryable. A second connection can acquire scanner and catalog locks with NOWAIT during copy and rewrite. The job lock and root registration guard remain, and a slow mount or a batch can delay concurrent operations. |
+| I2, offline and overlapping roots | Retained conservative separation of every registered root, including disabled ones. An offline root cannot be checked for aliases. Allowing writes inside scanned library roots would change the read-only boundary. Documented this operational cost in the guide and limitations. |
+| I3, punctuation | Filename substitutions use fullwidth forms for non-portable punctuation, preserve braces in values and reject path separators with a dedicated error. XML stays unchanged by filename rendering. |
+| I4, automatic path | Store calibrated decision evidence in the manifest and update the matching revision on success without fabricating a manual choice. The new isolated `tests/import-auto.integration.ts` uses synthetic models solely in a unique disposable schema. It tests no calibration, 0.949, a raised threshold, refusal when the test setting is below the floor, both opt-ins, collision, duplicate and successful 0.96 approval at 0.95. This supplies no real calibration evidence. |
+| I5, referenced rows | Confirmed scanner move settlement deletes only unreconciled temporary rows. A rename regression preserves the reconciled file ID and historical job. Keep restrictive foreign keys. The guide records retention and the need to account for it before pruning. |
+
+The corrected Linux run passed 36/36 with the original focused command, then 38/38 with `node --import tsx --test tests/import-files.test.ts tests/inbox-watch.test.ts tests/import-auto.integration.ts tests/import-api.integration.ts tests/import.integration.ts`. `npm.cmd run check` passed. The separate network-disabled Linux unit suite again passed 162, with only the unavailable-handle case skipped.
+
+Two additional Linux integration checks used `docker run --rm -i --network <unique-private-network> <disposable-service-image> node --import tsx --input-type=module -` with ephemeral credentials, no host mounts, and only temporary PostgreSQL and Redis containers.
+
+- Applying the 17 existing migration files, running `npm run seed` and then `npm run migrate` twice preserved the fixture rows exactly (three releases, one manual tracking entry and one matching settings record). Only the first invocation applied 018. The journal started empty. The read-only demo again passed.
+- A second fixture ran the same API and worker entry points with file writes enabled inside the disposable container. The authenticated request selected, previewed and approved a synthetic CBZ. After restarting the worker with discovery disabled, a replay using the original key returned the completed import, the only output matched the manifest SHA-256 and the original was unchanged.
+
+### Validation after review corrections
+
+Repeated `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/validate.ps1 -Stage All` on the clean archive of tree `eb77edce5c8848ee2dad9055b2f90c913426659e` (commit `532375086589d331581f8199b973faea859a78e5`) in disposable Compose project `mtval-20261225182844-a37da7`. The documentation follow-up does not change the validated code, migrations, fixtures, build configuration or tests.
+
+- `npm.cmd ci --no-audit --no-fund`, `npm.cmd run check` and `npm.cmd run build` passed. `npm.cmd test` again passed 154 tests on Windows with the same nine platform skips, all covered on Linux. The isolation guard passed 40/40 cases.
+- The API container ran `node --import tsx --test` with all ten `tests/*.integration.ts` files (calendar-api, database, import-api, import-auto, import, job, library-jobs, library-scan, matching and worker-health). All 116 tests passed, none skipped. The synthetic 100,000-file benchmark recorded 269.497 s for the initial scan, 38.993 s for the incremental pass, 322 MiB peak RSS and zero measured heap growth.
+- `npm run seed` and `node.exe node_modules/@playwright/test/cli.js test` passed (13/13 existing browser workflows). `node.exe tests/restart.integration.mjs mark`, forced container recreation, `node.exe tests/restart.integration.mjs verify` and teardown all passed. No test suite was omitted. Browser coverage remains the existing calendar and administration UI. The new review workflow was exercised at the API and worker boundaries.
+- `git diff --check` passed. A local link check resolved all 31 relative Markdown references in the changed documentation.
+
+### Operational limits and next step
+
+Imports default to dry run. Originals remain in the inbox. Use private, disjoint Linux mounts and a filesystem supporting hard links. Real NAS and Komga compatibility were not tested. No production data, mounts or deployment were used. Roll back by stopping the worker, disabling discovery and writes, preserving the journal, keys, audit records, sources and outputs, then restoring compatible application images. Migration 018 can stay in place. Inspect pending approvals and any unrecognized private stage before resuming. See [inbox recovery](docs/importer.md#recovery-and-rollback).
+
+At this documentation commit, independent re-review of the final SHA and owner acceptance are outstanding. Record the exact reviewed SHA, verdict and CI results in the PR so the review itself does not change the commit. The owner decides whether to merge. MANGA-010 remains gated until acceptance, merge and separate authorization.
