@@ -41,6 +41,8 @@ export interface WriteOptions {
   /** A new file: it must not exist, and its directory must. The source is never modified. */
   destinationPath: string;
   document: ComicInfoDocument;
+  /** Linux importer: keep both path lookups in a pinned private directory, duplicating the verified source handle. */
+  pinned?: { source: FileHandle; directory: FileHandle };
   /**
    * The pinned schema cannot represent unknown elements or invalid values. By default the write is refused when the
    * document carries any; with `true` they are dropped and listed in the result. The original archive keeps them.
@@ -171,9 +173,33 @@ export async function writeCbzWithComicInfo(
   options: WriteOptions,
 ): Promise<WriteResult> {
   const limits: ZipLimits = { ...DEFAULT_ZIP_LIMITS, ...options.limits };
-  const sourcePath = await realpath(options.sourcePath);
   const destinationPath = resolve(options.destinationPath);
-  const destinationDirectory = await realpath(dirname(destinationPath));
+  const pinned = options.pinned;
+  // realpath would turn /proc/self/fd/N back into a pathname an ancestor swap could redirect.
+  const destinationDirectory = pinned
+    ? "/proc/self/fd/" + pinned.directory.fd
+    : await realpath(dirname(destinationPath));
+  if (pinned) {
+    if (
+      process.platform !== "linux" ||
+      !(await pinned.directory.stat()).isDirectory() ||
+      dirname(options.sourcePath) !== destinationDirectory ||
+      dirname(destinationPath) !== destinationDirectory ||
+      options.sourcePath === destinationPath
+    )
+      throw new CbzWriteError("invalid pinned archive paths");
+    const expected = await pinned.source.stat({ bigint: true });
+    const named = await lstat(options.sourcePath, { bigint: true });
+    if (
+      !named.isFile() ||
+      named.dev !== expected.dev ||
+      named.ino !== expected.ino
+    )
+      throw new CbzWriteError("the pinned archive changed");
+  }
+  const sourcePath = pinned
+    ? "/proc/self/fd/" + pinned.source.fd
+    : await realpath(options.sourcePath);
   if (resolve(destinationDirectory, basename(destinationPath)) === sourcePath) {
     throw new CbzWriteError(
       "the destination is the source archive; archives are never edited in place",

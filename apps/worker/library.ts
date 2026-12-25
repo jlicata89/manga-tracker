@@ -1,4 +1,5 @@
 import type { Job } from "bullmq";
+import { reconcileInboxes } from "./inbox.ts";
 import { listRoots } from "../../packages/library/roots.ts";
 import {
   ScanInProgressError,
@@ -26,6 +27,10 @@ function failIfAnyFailed(results: ScanResult[]) {
 }
 
 export async function libraryProcessor(job: Job): Promise<ScanResult[]> {
+  if (job.name === "inbox-reconcile") {
+    await reconcileInboxes();
+    return [];
+  }
   if (job.name === "scan") {
     const { rootId, mode = "incremental" } = job.data as {
       rootId?: unknown;

@@ -586,7 +586,7 @@ async function computeMatch(
     exactIsbnRuleEnabled: settings.exact_isbn_rule,
     byteDuplicates,
     heldBy: (id) => held.get(id) ?? 0,
-    // The import engine (MANGA-009) will supply a validated dry-run plan. Until then no file can pass this gate.
+    // Ordinary matching has no validated filesystem plan. Only the importer evaluates that gate.
     importPlan: null,
   };
   const result = matchFile(evidence, candidates, ctx);
@@ -597,6 +597,7 @@ async function computeMatch(
     result,
     included: [...new Set(included)].sort(),
     calibrationId: model ? settings.active_calibration_id : null,
+    locks,
     fingerprint: evidenceFingerprint(file, locks, candidates),
   };
 }
@@ -1437,4 +1438,79 @@ export async function activateCalibration(id: string, actor = ACTOR) {
     );
     return getSettings(c);
   });
+}
+
+// Reuse the review lock and the full candidate fingerprint inside the importer's
+// transaction. A caller cannot nominate a release or submit an approval score.
+export async function importMatch(
+  db: pg.PoolClient,
+  fileId: string,
+  initialize = false,
+) {
+  await lockFile(db, fileId);
+  const previous = initialize ? null : await storedState(db, fileId);
+  // A retry may refresh a review that already includes a manual search result.
+  const included =
+    previous?.included_release_ids ??
+    (
+      await db.query(
+        "SELECT included_release_ids FROM file_matches WHERE file_id=$1",
+        [fileId],
+      )
+    ).rows[0]?.included_release_ids;
+  const computed = await computeMatch(db, fileId, included, true);
+  const revision = previous?.revision ?? (await store(db, computed)).revision;
+  if (previous) requireFresh(previous, revision, computed);
+  const selection = await selectionOf(db, fileId);
+  const manual = selectionCurrent(selection, computed.file.sha256);
+  const ranked = computed.result.ranked;
+  const chosen = manual
+    ? ranked.find((x) => x.candidate.releaseId === selection!.release_id)
+    : ranked[0];
+  return {
+    revision,
+    manual,
+    chosen,
+    locks: computed.locks,
+    fingerprint: computed.fingerprint,
+    duplicate:
+      !!chosen &&
+      (computed.ctx.byteDuplicates > 0 ||
+        computed.ctx.heldBy(chosen.candidate.releaseId) > 0),
+    // Only invoked for an actual validated no-collision plan. Never use a weaker
+    // threshold, an old selection, a rejected candidate or the exact-ISBN shortcut.
+    async checkAutomaticPlan() {
+      if (
+        !chosen ||
+        selection ||
+        !computed.ctx.calibration ||
+        computed.ctx.threshold < DEFAULT_THRESHOLD
+      )
+        return false;
+      if (
+        (
+          await db.query(
+            "SELECT 1 FROM match_labels WHERE file_id=$1 AND file_sha256=$2 AND $3=ANY(rejected_release_ids)",
+            [fileId, computed.file.sha256, chosen.candidate.releaseId],
+          )
+        ).rowCount
+      )
+        return false;
+      const result = matchFile(
+        computed.evidence,
+        ranked.map((r) => r.candidate),
+        {
+          ...computed.ctx,
+          exactIsbnRuleEnabled: false,
+          importPlan: { validated: true, note: "Validated inbox preview" },
+        },
+      );
+      return (
+        result.decision === "AUTO_APPROVED" &&
+        result.rule === "calibrated" &&
+        result.ranked[0]?.candidate.releaseId === chosen.candidate.releaseId &&
+        result.gates.every((g) => g.passed)
+      );
+    },
+  };
 }
