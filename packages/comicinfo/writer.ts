@@ -42,7 +42,12 @@ export interface WriteOptions {
   destinationPath: string;
   document: ComicInfoDocument;
   /** Linux importer: keep both path lookups in a pinned private directory, duplicating the verified source handle. */
-  pinned?: { source: FileHandle; directory: FileHandle };
+  pinned?: {
+    source: FileHandle;
+    directory: FileHandle;
+    /** Fault-injection checkpoint after the first ZIP header has been written. */
+    onRewrite?: () => Promise<void>;
+  };
   /**
    * The pinned schema cannot represent unknown elements or invalid values. By default the write is refused when the
    * document carries any; with `true` they are dropped and listed in the result. The original archive keeps them.
@@ -160,14 +165,21 @@ function zip64Extra(values: number[]): Buffer {
   return record;
 }
 
+async function namesFile(path: string, file: FileHandle) {
+  const expected = await file.stat({ bigint: true });
+  const named = await lstat(path, { bigint: true });
+  return (
+    named.isFile() && named.dev === expected.dev && named.ino === expected.ino
+  );
+}
+
 /**
  * Writes a new CBZ at `destinationPath` holding every entry of `sourcePath` with its compressed bytes, names, order,
  * timestamps and attributes unchanged, plus the given ComicInfo.xml: it replaces the root ComicInfo.xml in place in the
  * entry order, or is appended when the source has none. The source must inspect as valid with its contents verified.
- * The output is written to a private staging directory next to the destination, synced, and re-read: its page entries
- * must match the source byte for byte and its ComicInfo.xml must equal the written document. Only then is it published
- * by a hard link, which fails rather than replace anything at the destination. Cleanup touches only the staging
- * directory this call created; the destination path is never deleted.
+ * The output is written in a private staging directory, synced and re-read. Its page entries must match the source
+ * byte for byte and its ComicInfo.xml must equal the written document. Only then is it published by a hard link,
+ * which fails rather than replace anything at the destination. The destination path is never deleted.
  */
 export async function writeCbzWithComicInfo(
   options: WriteOptions,
@@ -185,16 +197,12 @@ export async function writeCbzWithComicInfo(
       !(await pinned.directory.stat()).isDirectory() ||
       dirname(options.sourcePath) !== destinationDirectory ||
       dirname(destinationPath) !== destinationDirectory ||
+      basename(destinationPath) === "rewrite.part" ||
+      basename(options.sourcePath) === "rewrite.part" ||
       options.sourcePath === destinationPath
     )
       throw new CbzWriteError("invalid pinned archive paths");
-    const expected = await pinned.source.stat({ bigint: true });
-    const named = await lstat(options.sourcePath, { bigint: true });
-    if (
-      !named.isFile() ||
-      named.dev !== expected.dev ||
-      named.ino !== expected.ino
-    )
+    if (!(await namesFile(options.sourcePath, pinned.source)))
       throw new CbzWriteError("the pinned archive changed");
   }
   const sourcePath = pinned
@@ -230,8 +238,8 @@ export async function writeCbzWithComicInfo(
   // change to the opened file itself is caught by comparing its size and modification time.
   const source = await openArchive(sourcePath);
   let output: FileHandle | undefined;
-  // Partial output lives only in a staging directory this call creates (mkdtemp: a fresh, private name) next to the
-  // destination, so publishing is a same-filesystem link and cleanup never has to touch the destination path.
+  // Import attempts already have a pinned private directory. Use a known name there so
+  // restart recovery can account for an interrupted rewrite without recursive cleanup.
   let staging: string | undefined;
   let staged: string | undefined;
   const target = join(destinationDirectory, basename(destinationPath));
@@ -327,9 +335,16 @@ export async function writeCbzWithComicInfo(
     );
     if (!comicInfoEntry) planned.push(newEntry);
 
-    staging = await mkdtemp(join(destinationDirectory, ".comicinfo-staging-"));
-    staged = join(staging, "archive.cbz");
-    output = await open(staged, "wx");
+    if (!pinned)
+      staging = await mkdtemp(
+        join(destinationDirectory, ".comicinfo-staging-"),
+      );
+    const partial = staging
+      ? join(staging, "archive.cbz")
+      : join(destinationDirectory, "rewrite.part");
+    output = await open(partial, "wx");
+    // Never claim a pre-existing file for cleanup if the exclusive open failed.
+    staged = partial;
     const out = new Output(output);
     const force = options.forceZip64 === true;
     for (const entry of planned) {
@@ -360,6 +375,7 @@ export async function writeCbzWithComicInfo(
       header.writeUInt16LE(entry.rawName.length, 26);
       header.writeUInt16LE(extra.length, 28);
       await out.write(Buffer.concat([header, entry.rawName, extra]));
+      if (entry.offset === 0 && pinned?.onRewrite) await pinned.onRewrite();
       if (entry.data) await out.write(entry.data);
       else
         for await (const chunk of rawEntryData(source, entry.source!))
@@ -441,8 +457,10 @@ export async function writeCbzWithComicInfo(
     end.writeUInt16LE(directory.comment.length, 20);
     await out.write(Buffer.concat([end, directory.comment]));
     await output.sync();
-    await output.close();
-    output = undefined;
+    if (!pinned) {
+      await output.close();
+      output = undefined;
+    }
 
     const after = await source.stat({ bigint: true });
     if (after.size !== sourceStat.size || after.mtimeNs !== sourceStat.mtimeNs)
@@ -451,10 +469,12 @@ export async function writeCbzWithComicInfo(
       source,
       directory.entries,
       comicInfoEntry,
-      staged,
+      output ? "/proc/self/fd/" + output.fd : staged,
       xml,
       limits,
     );
+    if (output && !(await namesFile(staged, output)))
+      throw new CbzWriteError("the staged archive changed during the rewrite");
     try {
       await link(staged, target);
     } catch (error) {
@@ -472,14 +492,19 @@ export async function writeCbzWithComicInfo(
       copiedEntries: planned.length - 1,
       dropped,
     };
-  } catch (error) {
-    await output?.close().catch(() => {});
-    throw error;
   } finally {
+    // Keep the pinned file open through verification and compare its inode before
+    // removing the private name. A replaced name belongs to someone else.
+    if (
+      pinned &&
+      staged &&
+      output &&
+      (await namesFile(staged, output).catch(() => false))
+    )
+      await unlink(staged).catch(() => {});
+    await output?.close().catch(() => {});
     await source.close();
-    // Remove only what this call created: the staged file by its name, then the directory if it is empty. After a
-    // successful link the destination is a second name for the same file and stays.
-    if (staged) await unlink(staged).catch(() => {});
+    if (!pinned && staged) await unlink(staged).catch(() => {});
     if (staging) await rmdir(staging).catch(() => {});
   }
   return result;

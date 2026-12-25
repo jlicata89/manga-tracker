@@ -1505,12 +1505,44 @@ export async function importMatch(
           importPlan: { validated: true, note: "Validated inbox preview" },
         },
       );
-      return (
-        result.decision === "AUTO_APPROVED" &&
-        result.rule === "calibrated" &&
-        result.ranked[0]?.candidate.releaseId === chosen.candidate.releaseId &&
-        result.gates.every((g) => g.passed)
-      );
+      if (
+        result.decision !== "AUTO_APPROVED" ||
+        result.rule !== "calibrated" ||
+        result.ranked[0]?.candidate.releaseId !== chosen.candidate.releaseId ||
+        !result.gates.every((g) => g.passed)
+      )
+        return false;
+      return {
+        decision: result.decision,
+        rule: result.rule,
+        policyVersion: result.policyVersion,
+        threshold: result.threshold,
+        calibrationId: computed.calibrationId,
+        explanation: result.explanation,
+        reasons: result.reasons,
+        gates: result.gates,
+      };
     },
   };
+}
+
+// A recovered receipt can arrive after another review. Only update the
+// original, still-current match. Never manufacture a manual choice or label.
+export async function recordAutomaticImport(
+  db: pg.PoolClient,
+  fileId: string,
+  releaseId: string,
+  sourceHash: string,
+  revision: unknown,
+  decision: unknown,
+) {
+  await lockFile(db, fileId);
+  await db.query(
+    `UPDATE file_matches m SET status='auto-approved', decision='AUTO_APPROVED', rule='calibrated',
+    result=result || $5::jsonb, revision=revision+1, matched_at=now()
+    WHERE file_id=$1 AND release_id=$2 AND file_sha256=$3 AND revision=$4 AND status='needs-review'
+    AND EXISTS(SELECT 1 FROM library_files f WHERE f.id=m.file_id AND f.sha256=m.file_sha256)
+    AND NOT EXISTS(SELECT 1 FROM file_match_selections s WHERE s.file_id=m.file_id)`,
+    [fileId, releaseId, sourceHash, revision, decision],
+  );
 }

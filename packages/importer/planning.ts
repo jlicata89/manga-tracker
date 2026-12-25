@@ -87,13 +87,23 @@ export async function currentSource(c: PoolClient, j: Job) {
 export function renderName(values: Record<string, string>) {
   const template =
     process.env.IMPORT_NAME_TEMPLATE ?? "{series} - {number} [{format}].cbz";
-  const name = template.replace(/\{([^{}]+)\}/g, (_, field: string) => {
+  const token = /\{([^{}]+)\}/g;
+  if (/[{}]/.test(template.replace(token, "")))
+    throw new ImportError(409, "invalid_template");
+  const name = template.replace(token, (_, field: string) => {
     if (!Object.hasOwn(values, field))
       throw new ImportError(409, "invalid_template");
-    return values[field];
+    // Preserve the title in metadata. Render only non-portable punctuation as
+    // its Unicode fullwidth equivalent in filenames. Never accept separators.
+    return values[field].replace(/[:<>?"*|]/g, (c) =>
+      String.fromCharCode(c.charCodeAt(0) + 0xfee0),
+    );
   });
-  if (/[{}]/.test(name)) throw new ImportError(409, "invalid_template");
-  validateName(name);
+  try {
+    validateName(name);
+  } catch {
+    throw new ImportError(409, "invalid_destination_name");
+  }
   return name;
 }
 
@@ -142,6 +152,8 @@ export function problem(error: unknown): string {
   if (error instanceof FileSafetyError) return "unsafe_or_changed_file";
   const code = (error as NodeJS.ErrnoException)?.code;
   if (code === "23505") return "reservation_conflict";
+  if (code && ["57014", "55P03", "40P01", "40001"].includes(code))
+    return "database_busy";
   return code && /^E[A-Z0-9_]+$/.test(code) ? code : "import_failed";
 }
 
@@ -153,18 +165,19 @@ export async function plan(
   j: Job,
   collision: Collision,
   automatic = false,
+  checkedSource?: ComicInfoDocument,
 ) {
+  // Do the potentially long archive read before taking scanner and match locks.
+  const existing = checkedSource ?? (await inspectSource(sourceOf(j)));
   await currentSource(c, j);
   const match = await importMatch(c, j.file_id);
   if (!match.chosen || (!automatic && !match.manual))
     throw new ImportError(409, "selection_required");
   const b = match.chosen.candidate;
   const { root, identity } = await destination(c);
-  const source = sourceOf(j);
-  const existing = await inspectSource(source);
   const row = (
     await c.query(
-      "SELECT precision, publication_event(date_kind,status) AS publication FROM releases WHERE id=$1 FOR SHARE",
+      "SELECT precision, publication_event(date_kind,status) AS publication FROM releases WHERE id=$1",
       [b.releaseId],
     )
   ).rows[0];
@@ -217,14 +230,11 @@ export async function plan(
         : duplicate && collision !== "keep-both" && !skip
           ? "duplicate_review"
           : null;
-  if (
-    automatic &&
-    (blocked ||
-      duplicate ||
-      hash ||
-      !automaticEnabled() ||
-      !(await match.checkAutomaticPlan()))
-  )
+  const automaticDecision =
+    automatic && !blocked && !duplicate && !hash && automaticEnabled()
+      ? await match.checkAutomaticPlan()
+      : null;
+  if (automatic && !automaticDecision)
     throw new ImportError(409, "manual_review_required");
   const summary = {
     sourceSha256: j.source_sha256,
@@ -241,6 +251,7 @@ export async function plan(
     blocked,
     skip,
     automatic,
+    automaticDecision,
     format: b.format,
     edition: b.editionLabel,
     isbn: b.isbn13,
@@ -252,28 +263,34 @@ export async function plan(
     .digest("hex");
   return { manifest: { ...summary, signature }, document, root, identity };
 }
-export async function recheck(c: PoolClient, j: Job) {
-  // Different templates or filenames can still identify the same edition.
-  // Serialize the last duplicate check through publication and SQL commit.
-  if (j.state === "COMMITTING")
+export async function recheck(
+  c: PoolClient,
+  j: Job,
+  checkedSource?: ComicInfoDocument,
+) {
+  if (j.state === "COMMITTING") {
+    // Different templates or filenames can still identify the same edition.
+    // Serialize the last duplicate check through publication and SQL commit.
     await c.query("SELECT pg_advisory_xact_lock(hashtextextended($1,9009))", [
       "import-release/" + j.release_id,
     ]);
-  // Read the candidate under the same lock used through publication. A
-  // catalog refresh or settings change cannot slip between that read and link.
-  await c.query(
-    `SELECT r.id FROM releases r JOIN editions e ON e.id=r.edition_id
+    // Read the candidate under the same lock used through publication. A
+    // catalog refresh or settings change cannot slip between that read and link.
+    await c.query(
+      `SELECT r.id FROM releases r JOIN editions e ON e.id=r.edition_id
     JOIN publication_series s ON s.id=e.series_id JOIN publishers p ON p.id=s.publisher_id
     WHERE r.id=$1 FOR SHARE OF r,e,s,p`,
-    [j.release_id],
-  );
-  if (j.manifest_json.automatic)
-    await c.query("SELECT 1 FROM matching_settings FOR SHARE");
+      [j.release_id],
+    );
+    if (j.manifest_json.automatic)
+      await c.query("SELECT 1 FROM matching_settings FOR SHARE");
+  }
   const p = await plan(
     c,
     j,
     j.manifest_json.collision as Collision,
     j.manifest_json.automatic === true,
+    checkedSource,
   );
   if (
     p.manifest.signature !== j.manifest_json.signature ||

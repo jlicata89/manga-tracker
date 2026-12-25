@@ -1,6 +1,6 @@
 // All source and target access uses pinned Linux directory handles. Never rebuild a write path from
 // a realpath string. Only this process's private staging area may contain incomplete output.
-import { createHash, randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import { constants, type BigIntStats } from "node:fs";
 import {
   link,
@@ -359,6 +359,7 @@ export async function rewriteStage(
   stage: string,
   sourceSha: string,
   document: ComicInfoDocument,
+  onRewrite?: () => Promise<void>,
 ): Promise<string> {
   return withStage(root, identity, stage, async (_, dir) => {
     const base = fdPath(dir.handle);
@@ -377,7 +378,7 @@ export async function rewriteStage(
       const result = await writeCbzWithComicInfo({
         sourcePath: join(base, sourceName),
         destinationPath: join(base, readyName),
-        pinned: { source, directory: dir.handle },
+        pinned: { source, directory: dir.handle, onRewrite },
         document,
       });
       await syncDir(dir);
@@ -417,17 +418,51 @@ async function publish(
   part: string,
   sha: string,
   name: string,
+  beforeLink?: () => Promise<void>,
 ) {
   await regular(dir, part, async (file) => {
     await verifyHash(file, sha);
+    await beforeLink?.();
     await present(out);
     await present(dir);
     await link(join(fdPath(dir.handle), part), join(fdPath(out.handle), name));
     await syncDir(out);
     check(
-      (await hashAt(out, name)) === sha,
-      "published content does not match the manifest",
+      identityOf(
+        await lstat(join(fdPath(out.handle), name), { bigint: true }),
+      ) === identityOf(await file.stat({ bigint: true })),
+      "published file is not the verified inode",
     );
+  });
+}
+
+// Until the receipt commits, the private ready name and a published name
+// must identify the same inode. Equal bytes alone could be a racing writer.
+export async function publicationState(
+  root: string,
+  identity: string,
+  stage: string,
+  sha: string,
+  name: string,
+): Promise<"missing" | "foreign" | "published"> {
+  validateName(name);
+  return withStage(root, identity, stage, async (out, dir) => {
+    let target: BigIntStats;
+    try {
+      target = await lstat(join(fdPath(out.handle), name), { bigint: true });
+    } catch (error) {
+      if (isCode(error, "ENOENT")) return "missing";
+      throw error;
+    }
+    const ready = await lstat(join(fdPath(dir.handle), readyName), {
+      bigint: true,
+    });
+    check(ready.isFile(), "expected staged file");
+    if (!target.isFile() || identityOf(target) !== identityOf(ready))
+      return "foreign";
+    await regular(out, name, (file) => verifyHash(file, sha));
+    await syncDir(out);
+    return "published";
   });
 }
 
@@ -437,10 +472,11 @@ export async function publishStage(
   stage: string,
   sha: string,
   name: string,
+  beforeLink?: () => Promise<void>,
 ): Promise<void> {
   validateName(name);
   await withStage(root, identity, stage, (out, dir) =>
-    publish(out, dir, readyName, sha, name),
+    publish(out, dir, readyName, sha, name, beforeLink),
   );
 }
 
@@ -471,7 +507,7 @@ export async function cleanupStage(
   let expected: string | undefined;
   await withStage(root, identity, stage, async (_, dir) => {
     expected = dir.identity;
-    const owned = [readyName, sourceName, "owner"];
+    const owned = [readyName, "rewrite.part", sourceName, "owner"];
     check(
       (await readdir(fdPath(dir.handle))).every((file) => owned.includes(file)),
       "unexpected contents in staging directory",
@@ -511,12 +547,15 @@ export async function quarantineSource(
   const name = ".manga-quarantine-" + jobId + ".bin";
   const hash = () =>
     directory(root, (d) => hashAt(d, name), undefined, identity);
+  // A killed quarantine copy can be found again by the durable job ID.
+  const stage = jobId;
   const existing = await hash();
   if (existing !== null) {
     check(existing === source.sha256, "quarantine collision");
+    await cleanupStage(root, identity, stage);
     return;
   }
-  const stage = randomUUID();
+  await cleanupStage(root, identity, stage);
   try {
     await stageSource(source, root, identity, stage);
     await withStage(root, identity, stage, (out, dir) =>

@@ -1,13 +1,13 @@
 import { randomUUID } from "node:crypto";
 import type { PoolClient } from "pg";
 import { pool, transaction } from "../db/index.ts";
-import { importMatch } from "../matching/service.ts";
+import { importMatch, recordAutomaticImport } from "../matching/service.ts";
 import { observeFiles } from "./discovery.ts";
 import {
   cleanupStage,
   FileSafetyError,
   inspectSource,
-  outputHash,
+  publicationState,
   publishStage,
   quarantineSource,
   rewriteStage,
@@ -36,6 +36,9 @@ import {
 interface Hooks {
   // Only local callers can inject fault checkpoints. No paths or callbacks come from the queue.
   onChunk?: () => Promise<void>;
+  onRewrite?: () => Promise<void>;
+  beforeCommit?: () => Promise<void>;
+  beforePublish?: () => Promise<void>;
   afterPublish?: () => Promise<void>;
 }
 const intake: State[] = ["VALIDATING", "EXTRACTING", "MATCHING"];
@@ -47,6 +50,7 @@ const writing: State[] = [
   "COMMITTING",
 ];
 const transient = new Set([
+  "database_busy",
   "EACCES",
   "EPERM",
   "ENOSPC",
@@ -154,6 +158,16 @@ async function allowedTarget(c: PoolClient, j: Job) {
   return { root, identity };
 }
 
+// The stage is private. Keep the job and mount registration locks, but release
+// scanner, match and catalog locks before doing a long copy or rewrite. The
+// actual publication checks all evidence again under lock after hashing.
+async function stagingPlan(c: PoolClient, j: Job) {
+  await c.query("SAVEPOINT private_plan");
+  const p = await recheck(c, j);
+  await c.query("ROLLBACK TO SAVEPOINT private_plan");
+  return p;
+}
+
 async function writeStep(c: PoolClient, j: Job, hooks: Hooks) {
   // A completed publication is recognizable even when the inbox subsequently goes
   // offline. Bind that read to the recorded output mount. Any new write still
@@ -174,7 +188,9 @@ async function writeStep(c: PoolClient, j: Job, hooks: Hooks) {
     j.stage_id = randomUUID();
     await advance(c, j, "STAGING", "stage_reserved");
   } else if (j.state === "STAGING") {
-    const p = await recheck(c, j);
+    const p = j.manifest_json.skip
+      ? await recheck(c, j)
+      : await stagingPlan(c, j);
     if (p.manifest.skip) {
       j.output_sha256 = p.manifest.existingSha256;
       j.manifest_json.outputSha256 = j.output_sha256;
@@ -185,13 +201,14 @@ async function writeStep(c: PoolClient, j: Job, hooks: Hooks) {
     await stageSource(sourceOf(j), root, identity, stage, hooks.onChunk);
     await advance(c, j, "WRITING_METADATA", "source_copied");
   } else if (j.state === "WRITING_METADATA") {
-    const { document } = await recheck(c, j);
+    const { document } = await stagingPlan(c, j);
     j.output_sha256 = await rewriteStage(
       root,
       identity,
       stage,
       j.source_sha256!,
       document,
+      hooks.onRewrite,
     );
     await advance(c, j, "VERIFYING", "metadata_written");
   } else if (j.state === "VERIFYING") {
@@ -202,19 +219,67 @@ async function writeStep(c: PoolClient, j: Job, hooks: Hooks) {
     // identify the one allowed output even after a lost acknowledgement.
     await advance(c, j, "COMMITTING", "verified");
   } else if (j.state === "COMMITTING") {
-    const existing = await outputHash(root, identity, name);
-    if (existing === null) {
-      await recheck(c, j);
-      await publishStage(root, identity, stage, j.output_sha256!, name);
+    await hooks.beforeCommit?.();
+    const receipt = () =>
+      publicationState(root, identity, stage, j.output_sha256!, name);
+    const review = async (code: string) => {
+      delete j.manifest_json.signature;
+      await advance(
+        c,
+        j,
+        "NEEDS_REVIEW",
+        "publication_blocked",
+        "worker",
+        code,
+      );
+    };
+    const state = await receipt();
+    if (state === "foreign") return review("destination_exists");
+    if (state === "missing") {
+      let checked = false;
+      try {
+        const source = await inspectSource(sourceOf(j));
+        await publishStage(
+          root,
+          identity,
+          stage,
+          j.output_sha256!,
+          name,
+          async () => {
+            await recheck(c, j, source);
+            await hooks.beforePublish?.();
+            checked = true;
+          },
+        );
+      } catch (err) {
+        const code = problem(err);
+        if (
+          !checked &&
+          (err instanceof ImportError ||
+            err instanceof FileSafetyError ||
+            code === "stale_evidence")
+        )
+          return review(code);
+        if (code !== "EEXIST") throw err;
+        if ((await receipt()) !== "published")
+          return review("destination_exists");
+      }
       await hooks.afterPublish?.();
-    } else if (existing !== j.output_sha256) {
-      throw new ImportError(409, "destination_exists");
     }
+    if (j.manifest_json.automatic && j.manifest_json.automaticDecision)
+      await recordAutomaticImport(
+        c,
+        j.file_id,
+        j.release_id!,
+        j.source_sha256!,
+        j.manifest_json.matchRevision,
+        j.manifest_json.automaticDecision,
+      );
     await advance(
       c,
       j,
       "IMPORTED",
-      existing === null ? "published" : "recovered_publication",
+      state === "missing" ? "published" : "recovered_publication",
     );
   }
 }
@@ -375,5 +440,12 @@ export async function recoverImports() {
       ],
     )
   ).rows;
-  for (const row of rows) await processImport(row.id);
+  for (const row of rows) {
+    try {
+      await processImport(row.id);
+    } catch (err) {
+      // A contended job remains durable. Keep processing unrelated jobs.
+      if (problem(err) !== "database_busy") throw err;
+    }
+  }
 }

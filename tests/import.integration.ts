@@ -259,7 +259,7 @@ test("preview cannot be redirected or approved after the match or source changes
   enabled();
   const f = await fixture(3);
   process.env.IMPORT_NAME_TEMPLATE = "../escape.cbz";
-  await assert.rejects(preview(f.open), { code: "unsafe_or_changed_file" });
+  await assert.rejects(preview(f.open), { code: "invalid_destination_name" });
   process.env.IMPORT_NAME_TEMPLATE = "{title}.cbz";
   process.env.IMPORT_OUTPUT_ROOT = inbox;
   await assert.rejects(preview(f.open), { code: "overlapping_roots" });
@@ -544,4 +544,116 @@ test("only one competing approval reserves a destination and the loser can previ
   } finally {
     process.env.IMPORT_NAME_TEMPLATE = "{title}.cbz";
   }
+});
+
+test("a stale decision at COMMITTING can be reviewed again without publication", async () => {
+  enabled();
+  const f = await fixture(16),
+    approved = await approve(await preview(f.open));
+  await processImport(approved.id, {
+    beforeCommit: async () => {
+      await matchAndStore(f.open.fileId);
+    },
+  });
+  const stale = await getImport(approved.id);
+  assert.equal(stale.state, "NEEDS_REVIEW");
+  assert.equal(stale.errorCode, "stale_preview");
+  assert.ok(!(await readdir(output)).includes(f.name));
+  await assert.rejects(approve(stale), { code: "preview_required" });
+  await approve(await preview(stale));
+  await processImport(stale.id);
+  assert.equal((await getImport(stale.id)).state, "IMPORTED");
+  assert.deepEqual(await readFile(f.original), f.bytes);
+});
+test("a foreign file between final recheck and link is preserved and releases the reservation", async () => {
+  const f = await fixture(17),
+    approved = await approve(await preview(f.open));
+  await processImport(approved.id, {
+    beforePublish: async () => {
+      await writeFile(f.final, "racing file", { flag: "wx" });
+    },
+  });
+  const blocked = await getImport(approved.id);
+  assert.equal(blocked.state, "NEEDS_REVIEW");
+  assert.equal(blocked.errorCode, "destination_exists");
+  await approve(await preview(blocked, "keep-both"));
+  await processImport(blocked.id);
+  assert.equal((await getImport(blocked.id)).state, "IMPORTED");
+  assert.equal(await readFile(f.final, "utf8"), "racing file");
+  assert.deepEqual(await readFile(f.original), f.bytes);
+});
+test("killing the ComicInfo rewrite leaves a known private part that the worker can restage", async () => {
+  const f = await fixture(18),
+    approved = await approve(await preview(f.open));
+  const child = spawnSync(
+    process.execPath,
+    [
+      "--import",
+      "tsx",
+      "--input-type=module",
+      "-e",
+      "import {processImport} from './packages/importer/execution.ts'; await processImport('" +
+        approved.id +
+        "',{onRewrite:async()=>process.kill(process.pid,'SIGKILL')});",
+    ],
+    { encoding: "utf8", timeout: 30000 },
+  );
+  assert.equal(child.signal, "SIGKILL", child.stderr);
+  assert.equal((await getImport(approved.id)).state, "WRITING_METADATA");
+  const stage =
+    ".manga-import-" +
+    (
+      await pool.query("SELECT stage_id FROM import_jobs WHERE id=$1", [
+        approved.id,
+      ])
+    ).rows[0].stage_id;
+  assert.ok((await readFile(join(output, stage, "rewrite.part"))).length > 0);
+  assert.ok(!(await readdir(output)).includes(f.name));
+  await processImport(approved.id);
+  assert.equal((await getImport(approved.id)).state, "FAILED_RETRYABLE");
+  await processImport(approved.id);
+  assert.equal((await getImport(approved.id)).state, "IMPORTED");
+  assert.ok(!(await readdir(output)).includes(stage));
+  assert.deepEqual(await readFile(f.original), f.bytes);
+});
+
+test("catalog punctuation is rendered losslessly in filenames and path separators are refused", async () => {
+  const { renderName } = await import("../packages/importer/planning");
+  assert.equal(
+    renderName({ title: "Rain: {Part 2}?!" }),
+    "Rain\uff1a {Part 2}\uff1f!.cbz",
+  );
+  assert.throws(() => renderName({ title: "../redirect" }), {
+    code: "invalid_destination_name",
+  });
+});
+
+test("copy and rewrite release catalog and scanner locks, and later moves retain job history", async () => {
+  const f = await fixture(19),
+    j = await approve(await preview(f.open));
+  const unlocked = async () => {
+    await pool.query(
+      "SELECT 1 FROM library_files WHERE id=$1 FOR UPDATE NOWAIT",
+      [j.fileId],
+    );
+    await pool.query(
+      `SELECT 1 FROM releases r JOIN editions e ON e.id=r.edition_id
+      JOIN publication_series s ON s.id=e.series_id JOIN publishers p ON p.id=s.publisher_id
+      WHERE r.id=$1 FOR UPDATE OF r,e,s,p NOWAIT`,
+      [f.release],
+    );
+  };
+  await processImport(j.id, { onChunk: unlocked, onRewrite: unlocked });
+  const imported = await getImport(j.id);
+  assert.equal(imported.state, "IMPORTED", JSON.stringify(imported));
+  const moved = "moved archive.cbz";
+  await rename(f.original, join(inbox, moved));
+  await scan();
+  await scan();
+  const res = await pool.query(
+    "SELECT f.relative_path,j.id FROM library_files f JOIN import_jobs j ON j.file_id=f.id WHERE f.id=$1",
+    [j.fileId],
+  );
+  assert.deepEqual(res.rows, [{ relative_path: moved, id: j.id }]);
+  assert.deepEqual(await getImport(j.id), imported);
 });
