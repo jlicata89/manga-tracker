@@ -1002,3 +1002,23 @@ Changes cover the dependency lock, API password rotation and safe logs, catalog 
 Corrected run `mtval-20261221012233-f840d1` passed install, check, build, 149 unit cases (one Windows permission skip), guard 40/40, 91/91 integration, 13/13 browser, restart persistence and clean teardown. The 100,000-file benchmark took 205.600 s and 34.742 s for initial and incremental scans, peak RSS 327 MiB and heap growth 0 MiB. The PR records subsequent runs on its fixed head and CI. Seven Seas returned 720 distinct print product/format pairs in an in-memory check. Other live checks under #9 remain blocked by access. Four moderate npm entries remain.
 
 Next is independent re-review of the pushed SHA and owner acceptance. Decisions on separate session revocation, the scoring policy version, later calibration, the exact-ISBN rule and post-merge helper worktree cleanup stay with the owner. No merge, deployment, live database or library changes. Issue #7 still requires separate authorization before #8.
+
+## 25 December 2026 | PR #19 merged and publisher deadline follow-up
+
+The owner merged [PR #19](https://github.com/jlicata89/manga-tracker/pull/19) as `07f0834` on 25 December. Its tree matches reviewed head `b02b32f5e9581b1013ca398e53c159d1bd27e144`. [Claude Opus 5.5's independent review](https://github.com/jlicata89/manga-tracker/pull/19#pullrequestreview-6471434480) reported **ready with follow-ups** and no open P0 through P2 findings. The owner made the merge decision. Verify and Validate passed on the merge commit.
+
+Each of the three recorded full runs on the PR head and the reviewer's separate run passed 149 unit tests with one Windows permission skip, 40/40 isolation cases, 91/91 integration tests, 13/13 browser tests, restart persistence and teardown. The reviewer verified migration 017 on populated synthetic data. The earlier live Seven Seas counts and EXPLAIN timings remain author observations without retained output or independent reproduction.
+
+- ASTRA-REVIEW-001 through 005 and 008 were resolved. The reviewer accepted preserving the full Retry-After deadline and checking long delays daily. The merged `manga-008/provisional-2` policy leaves version 1 labels stored but unused. No separate owner decision on that boundary is recorded here.
+- 006 remains documented in [known limitations](docs/KNOWN_LIMITATIONS.md). The last audit reported four moderate entries. Session key management (007) and cleanup of helper worktrees containing earlier work (009) remain owner decisions. Existing worktrees and session settings remain intact.
+- 010 adds a [publisher deadline procedure](docs/provider-policies.md#investigate-a-delayed-publisher-sync) linked from README.md. Correct only confirmed local errors, match the exact origin and observed timestamp, and preserve publisher limits. An additional same-provider read caught a distinction between calendar jobs and on-demand Comic Vine requests. The instructions now cover verification and service recovery for both.
+
+The changes to README.md, docs/provider-policies.md, IMPLEMENTATION_PLAN.md and the progress records are documentation only. There is no migration, runtime or API change. Reverting these pages restores the previous documentation. No live database, services or library were touched.
+
+### Documentation checks
+
+- `npm.cmd ci --no-audit --no-fund` and `npm.cmd run check` passed on a clean archive of `07f0834`. The checked TypeScript, ESLint and Prettier inputs are unchanged. `git diff --check` passed and all seven added local Markdown links and anchors resolved.
+- Tested both SQL blocks from the note against migration 005 with three synthetic rows using `docker run --rm -i --network none --user postgres --tmpfs /var/lib/postgresql/data:rw,uid=70,gid=70,mode=0700 --entrypoint sh postgres:17-alpine` and `psql -h /tmp -X -v ON_ERROR_STOP=1 -U manga -d manga`. The inspection excluded expired rows. An exact match updated one row, rollback preserved the original, a simulated extension between inspection and correction matched zero rows and the intended commit preserved the other origin and expired row.
+- The reviewer specified a static check and a read for this documentation-only follow-up. No new local full suite or live service restart was performed. Independent review of the documentation commit and owner acceptance are pending.
+
+The next planned Phase 3 feature is MANGA-009 (issue #7), subject to separate owner authorization. Automatic approval, the exact-ISBN switch and the import gate remain unchanged. MANGA-010 depends on MANGA-009.
