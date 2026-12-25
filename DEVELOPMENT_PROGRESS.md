@@ -1,5 +1,9 @@
 # Production readiness work log
 
+## 25 December 2026 | Merged
+
+The owner merged [PR #19](https://github.com/jlicata89/manga-tracker/pull/19) as `07f0834` after [Claude's review of `b02b32f`](https://github.com/jlicata89/manga-tracker/pull/19#pullrequestreview-6471434480). All three full validation runs and the reviewer's run passed. The earlier resume instructions below describe the pre-merge work. Use [AGENT_PROGRESS.md](AGENT_PROGRESS.md) for current status and [publisher operations](docs/provider-policies.md#investigate-a-delayed-publisher-sync) for ASTRA-REVIEW-010.
+
 ## 20 December 2026 · Discovery and baseline
 
 Branch `development/astra-production-readiness` was created at `170c97cfae217160b92fd330b9006bf907817c90` (PR #17). After the baseline it fast-forwarded to verified main `0c86ff2d862fa66b869890da82224c2140850eb6` (PR #18, acceptance documentation only). The original checkout on `docs/manga-008-acceptance` and both untracked files there are outside this worktree. This is maintenance of shipped or merged functionality during Phase 3. Independent review and owner acceptance are pending.
