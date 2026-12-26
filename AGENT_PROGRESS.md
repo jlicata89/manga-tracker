@@ -1089,3 +1089,22 @@ Repeated `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/validate.p
 Imports default to dry run. Originals remain in the inbox. Use private, disjoint Linux mounts and a filesystem supporting hard links. Real NAS and Komga compatibility were not tested. No production data, mounts or deployment were used. Roll back by stopping the worker, disabling discovery and writes, preserving the journal, keys, audit records, sources and outputs, then restoring compatible application images. Migration 018 can stay in place. Inspect pending approvals and any unrecognized private stage before resuming. See [inbox recovery](docs/importer.md#recovery-and-rollback).
 
 At this documentation commit, independent re-review of the final SHA and owner acceptance are outstanding. Record the exact reviewed SHA, verdict and CI results in the PR so the review itself does not change the commit. The owner decides whether to merge. MANGA-010 remains gated until acceptance, merge and separate authorization.
+
+### Independent re-review of 25fa042 and final follow-up
+
+Claude Opus 5.5 reviewed `1a8c5e1..25fa042f4fe5ec2665fee040fd34ca449da5ce30` in a separate detached worktree. It inspected the cumulative diff, migration, fixtures, supporting code and recorded validation output without executing tests. The verdict was **no merge-blocking defects found**. B1, B2, I1, I3, I4 and I5 were resolved within the reported scope. It accepted the documented I2 limitation for review. The owner still decides whether to accept that operational constraint. The author verified with `git diff --name-only 5323750 25fa042` that only Markdown changed after the validated implementation. [Push CI for 25fa042](https://github.com/jlicata89/manga-tracker/actions/runs/51831290225) passed.
+
+Commit `a21b73b64855dda9242cca6f50d1648b23e84ec7` addresses the residual recommendations.
+
+- R1. Once a receipt confirms an absent name, the worker records exactly when the link syscall is attempted. An earlier failure such as ENOENT from a vanished source returns to review and releases the reservation. The test moves the synthetic source away before the final check and confirms that cancellation succeeds, no output appears and the original bytes survive. Failures with an uncertain link outcome still reconcile the same intent.
+- R2. The operator guide explains that cancel, reject and ignore close the job for that file and content hash. A regression restores the same source and verifies that another scan leaves the decision closed.
+- R3. The keep-both suffix now uses the same filename validation as the base name. A collision that would exceed the byte limit reports `invalid_destination_name` and preserves the existing file.
+
+The same five-file focused Linux command passed 40/40 tests. `npm.cmd run check` passed. `docker run --rm --network none <disposable-service-image> npm test` passed 162 with the single platform skip described above.
+
+Final runtime validation used `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/validate.ps1 -Stage All` on a clean archive of `a21b73b` (Git tree `8822ca225e321731be22d536a5a01e46e2bb9964`). The isolated project was `mtval-20261226001248-c3a987`.
+
+- Clean install, strict checks, production build, Windows unit suite (154 passed, nine platform skips as above) and guard self-test (40/40) passed.
+- The same ten integration suites passed 118/118, including the two additional regressions. The 100,000 synthetic files took 329.937 s on the first scan and 56.675 s on rescan. Peak RSS was 321 MiB with no measured heap growth.
+- The seed, 13/13 Playwright workflows, restart persistence and teardown all passed. No integration or browser suite was skipped. No project resources remained. The three full runs measure different revisions and host load. They establish no NAS performance guarantee.
+- `git diff --check` and the local link check passed. The only subsequent change is this progress record. Migration, rollback, limits and next steps are unchanged. The final PR should carry the independent verdict and CI status for its exact head. Owner acceptance and merge are still required.
