@@ -1,6 +1,9 @@
 import { Queue, Worker } from "bullmq";
 import { catalogProcessor } from "./process";
 import { libraryProcessor } from "./library";
+import { startInboxMonitor } from "./inbox";
+import { listRoots } from "../../packages/library/roots";
+import { recoverImports } from "../../packages/importer/service";
 import { startHealthChecks } from "./health-queue";
 import { sources } from "../../packages/providers/publishers";
 import { pool } from "../../packages/db";
@@ -52,6 +55,27 @@ const libraryWorker = new Worker("library", libraryProcessor, {
   connection,
   concurrency: 1,
 });
+const stopInbox = startInboxMonitor({
+  interval: process.env.IMPORT_INBOX_INTERVAL_MS,
+  roots: listRoots,
+  async enqueue() {
+    await libraryQueue.add(
+      "inbox-reconcile",
+      {},
+      {
+        deduplication: { id: "inbox-reconcile" },
+        attempts: 1,
+        removeOnComplete: 50,
+        removeOnFail: 100,
+      },
+    );
+  },
+  recover:
+    process.env.IMPORT_WRITE_ENABLED === "true" &&
+    process.env.IMPORT_OUTPUT_ROOT
+      ? recoverImports
+      : undefined,
+});
 for (const consumer of [worker, libraryWorker, health.worker]) {
   consumer.on("error", () =>
     console.error(JSON.stringify({ event: "worker_error" })),
@@ -62,6 +86,7 @@ for (const consumer of [worker, libraryWorker, health.worker]) {
 }
 async function stop() {
   await Promise.all([
+    stopInbox(),
     worker.close(),
     libraryWorker.close(),
     health.worker.close(),

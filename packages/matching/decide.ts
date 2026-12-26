@@ -213,8 +213,7 @@ export function evaluateGates(
   gate(
     "import-plan-validated",
     ctx.importPlan?.validated === true,
-    ctx.importPlan?.note ??
-      "no import plan has been validated (the import engine, MANGA-009, does not exist yet)",
+    ctx.importPlan?.note ?? "no import plan has been validated for this match",
   );
   return gates;
 }

@@ -25,7 +25,7 @@ FROM provider_limits WHERE retry_at > now() ORDER BY retry_at;
 
 Each row covers an entire origin. The application only extends stored deadlines. A restart alone cannot clear one. **Never shorten a publisher-requested pause, quota limit or crawl delay.** If the reason is uncertain or no active row matches, leave the database alone.
 
-Only correct a confirmed local error, such as a bad clock that has since been fixed. With owner approval and a current backup, let active work finish, then stop the affected service from a second terminal (`docker compose stop worker` for calendars, `docker compose stop api` for Comic Vine searches). This clears the in-memory timer. Stopping the API interrupts all API requests. In the database console, replace **both** example values with the exact origin and UTC timestamp you inspected.
+Only correct a confirmed local error after the publisher's own pause has certainly ended. Fixing a fast clock alone does not establish that a publisher's deadline has passed. With owner approval and a current backup, let active work finish, then stop the affected service from a second terminal (`docker compose stop worker` for calendars, `docker compose stop api` for Comic Vine searches). This clears the in-memory timer. Stopping the API interrupts all API requests. In the database console, replace **both** example values with the exact origin and UTC timestamp you inspected.
 
 ```sql
 BEGIN;

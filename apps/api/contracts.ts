@@ -9,6 +9,7 @@ export function contract(
     params?: z.ZodType;
     query?: z.ZodType;
     body?: z.ZodType;
+    headers?: z.ZodType;
     status?: number;
     errors?: (number | [number, z.ZodType])[];
   } = {},
@@ -36,6 +37,7 @@ export function contract(
           ...(options.params && { params: schema(options.params) }),
           ...(options.query && { querystring: schema(options.query) }),
           ...(options.body && { body: schema(options.body) }),
+          ...(options.headers && { headers: schema(options.headers) }),
           response: {
             [options.status ?? 200]: schema(result),
             ...Object.fromEntries(

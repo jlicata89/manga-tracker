@@ -17,6 +17,10 @@ All sessions issued before this update stop working. Changing `ADMIN_PASSWORD` a
 
 [Matching](docs/matching-calibration.md) now considers unresolved publisher identity disputes. Rematch a file if a decision reports `stale_evidence`. Previously saved selections and labels are retained. The scoring policy has a new version and needs its own calibration. Automatic imports remain disabled.
 
+## Inbox imports
+
+Migration 018 adds import jobs and decision keys. [Set up an inbox and preview an import](docs/importer.md) with the authenticated API. The default stack mounts no inbox or output directory. Discovery, file writes and automatic approval each require explicit configuration. With writes disabled you can still review matches and preview proposed ComicInfo changes and name collisions against a read-only destination. Originals stay in the inbox. Importing a copy never changes follow or ownership records.
+
 ## Use the calendar
 - Choose Agenda, Month or Week. Search by title or filter by publisher, format, followed series, ownership, recent discoveries or rescheduled dates. Select a date with **Go to date**. Busy grid cells open the full day's releases. Returning from a volume keeps the period, view and filters until you reload or sign out.
 - Open a volume to see its edition, date, ISBN, publisher link, observed claims and date changes. When a publisher assigns or clears a date, the undated side of the change reads **Date pending**. Use **Follow series** and **Manual ownership** to track it. The series page groups releases by format and edition. A followed series can specify the print/digital and edition preferences used to calculate missing volumes.

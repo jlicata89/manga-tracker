@@ -62,8 +62,8 @@ Default limits: 10,000 entries; 16 MiB central directory; 512 MiB per entry; 8 G
 5. Publishes the verified archive with a hard link to the destination name. Creating a link fails if the name already exists, so a file that appeared at the destination during the write is never replaced, and the write fails. The destination filesystem must support hard links; if it does not, the write fails without publishing.
 6. Cleans up only what it created: the staged file by name, then its staging directory if empty. The destination path is never deleted, after success or failure. Nothing else is deleted or renamed.
 
-Atomic rename into the library, collision policy and crash recovery belong to the import engine (MANGA-009), which calls this writer for its staging copy.
+The [import engine](importer.md) pins the source and staging directory descriptors when calling this writer. It handles collisions, crash recovery and atomic publication of a verified copy under a new name.
 
 ## Operations and rollback
 
-No migration, configuration or service change. The package is unused by the running application until MANGA-004 and MANGA-009 call it, so rolling back means reverting the commit. Tests use only synthetic archives generated in a fresh temporary directory, never a real library path.
+The package itself has no migration. The scanner and importer use it, so roll back those consumers together with any incompatible changes to this package. Tests use only synthetic archives generated in a fresh temporary directory, never a real library path.

@@ -2,6 +2,7 @@ import Fastify from "fastify";
 import { catalogRoutes } from "./routes";
 import { comicVineRoutes } from "./comicvine";
 import { matchingRoutes } from "./matching";
+import { importRoutes } from "./imports";
 import rateLimit from "@fastify/rate-limit";
 import swagger from "@fastify/swagger";
 import { z } from "zod";
@@ -15,12 +16,15 @@ import { authorized, createSession, equal, revoke } from "./auth";
 function unmatchedPath(url: string) {
   const path = url.split("?", 1)[0];
   const prefix = path.match(
-    /^\/(?:api\/v1\/(?:series|providers|jobs|releases|library|comicvine|matching)|api\/v1|health)(?=\/|$)/,
+    /^\/(?:api\/v1\/(?:series|providers|jobs|releases|library|comicvine|matching|reviews|inbox)|api\/v1|health)(?=\/|$)/,
   )?.[0];
   return (prefix ?? "") + "/[unmatched]";
 }
 
-export async function buildApp(logStream?: { write(message: string): void }) {
+export async function buildApp(
+  logStream?: { write(message: string): void },
+  libraryQueueName = "library",
+) {
   const app = Fastify({
     logger: {
       level: process.env.LOG_LEVEL || "info",
@@ -50,16 +54,19 @@ export async function buildApp(logStream?: { write(message: string): void }) {
   const cookieFlags =
     "; Path=/; HttpOnly; SameSite=Strict" +
     (origin.startsWith("https:") ? "; Secure" : "");
-  const queue = new Queue("catalog", {
+  const queueOptions = {
     connection: {
       ...redisConnection(),
       enableOfflineQueue: false,
       maxRetriesPerRequest: 1,
     },
-  });
-  queue.on("error", () => app.log.warn("Queue unavailable"));
+  };
+  const queue = new Queue("catalog", queueOptions);
+  const libraryQueue = new Queue(libraryQueueName, queueOptions);
+  for (const client of [queue, libraryQueue])
+    client.on("error", () => app.log.warn("Queue unavailable"));
   app.addHook("onClose", async () => {
-    await queue.close();
+    await Promise.all([queue.close(), libraryQueue.close()]);
     await pool.end();
   });
   await app.register(rateLimit, { max: 300, timeWindow: "1 minute" });
@@ -152,6 +159,7 @@ export async function buildApp(logStream?: { write(message: string): void }) {
   catalogRoutes(app, queue);
   comicVineRoutes(app);
   matchingRoutes(app);
+  importRoutes(app, libraryQueue);
   app.get(
     "/api/v1/dashboard",
     contract(
