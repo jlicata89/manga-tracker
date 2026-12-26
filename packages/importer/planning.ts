@@ -99,6 +99,10 @@ export function renderName(values: Record<string, string>) {
       String.fromCharCode(c.charCodeAt(0) + 0xfee0),
     );
   });
+  return destinationName(name);
+}
+
+function destinationName(name: string) {
   try {
     validateName(name);
   } catch {
@@ -209,8 +213,7 @@ export async function plan(
   const duplicate = match.duplicate || !!copies.rowCount;
   let name = base;
   if (hash && collision === "keep-both") {
-    name = base.slice(0, -4) + " (" + j.id + ").cbz";
-    validateName(name);
+    name = destinationName(base.slice(0, -4) + " (" + j.id + ").cbz");
     if (await outputHash(root, identity, name))
       throw new ImportError(409, "destination_exists");
   }

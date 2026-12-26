@@ -409,6 +409,11 @@ export async function verifyStage(
   });
 }
 
+interface PublicationHooks {
+  beforeLink: () => Promise<void>;
+  linkAttempted: () => void;
+}
+
 // Node's rename replaces an existing destination. Link the verified inode into the same
 // filesystem instead, atomically failing on EEXIST. Keep the private name until the DB
 // commit so recovery can distinguish a lost acknowledgment from a missing publication.
@@ -418,13 +423,14 @@ async function publish(
   part: string,
   sha: string,
   name: string,
-  beforeLink?: () => Promise<void>,
+  hooks?: PublicationHooks,
 ) {
   await regular(dir, part, async (file) => {
     await verifyHash(file, sha);
-    await beforeLink?.();
+    await hooks?.beforeLink();
     await present(out);
     await present(dir);
+    hooks?.linkAttempted();
     await link(join(fdPath(dir.handle), part), join(fdPath(out.handle), name));
     await syncDir(out);
     check(
@@ -472,11 +478,11 @@ export async function publishStage(
   stage: string,
   sha: string,
   name: string,
-  beforeLink?: () => Promise<void>,
+  hooks?: PublicationHooks,
 ): Promise<void> {
   validateName(name);
   await withStage(root, identity, stage, (out, dir) =>
-    publish(out, dir, readyName, sha, name, beforeLink),
+    publish(out, dir, readyName, sha, name, hooks),
   );
 }
 

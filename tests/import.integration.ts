@@ -657,3 +657,40 @@ test("copy and rewrite release catalog and scanner locks, and later moves retain
   assert.deepEqual(res.rows, [{ relative_path: moved, id: j.id }]);
   assert.deepEqual(await getImport(j.id), imported);
 });
+
+test("a vanished source before the link releases the reservation and permits cancellation", async () => {
+  const f = await fixture(20),
+    approved = await approve(await preview(f.open));
+  const away = join(tmp, "offline.cbz");
+  await processImport(approved.id, {
+    beforeCommit: () => rename(f.original, away),
+  });
+  const blocked = await getImport(approved.id);
+  assert.equal(blocked.state, "NEEDS_REVIEW");
+  assert.equal(blocked.errorCode, "ENOENT");
+  assert.ok(!(await readdir(output)).includes(f.name));
+  const cancelled = await actOnImport(approved.id, "cancel", {
+    revision: blocked.revision,
+    idempotencyKey: randomUUID(),
+  });
+  assert.equal(cancelled.state, "CANCELLED");
+  assert.deepEqual(await readFile(away), f.bytes);
+  await rename(away, f.original);
+  await scan();
+  assert.equal((await load(f.name)).state, "CANCELLED");
+});
+test("keep-both reports an overlong alternate name without touching the existing file", async () => {
+  const f = await fixture(21);
+  const base = "x".repeat(230) + ".cbz";
+  process.env.IMPORT_NAME_TEMPLATE = base;
+  try {
+    const existing = join(output, base);
+    await writeFile(existing, "prior", { flag: "wx" });
+    await assert.rejects(preview(f.open, "keep-both"), {
+      code: "invalid_destination_name",
+    });
+    assert.equal(await readFile(existing, "utf8"), "prior");
+  } finally {
+    process.env.IMPORT_NAME_TEMPLATE = "{title}.cbz";
+  }
+});

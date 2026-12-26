@@ -100,7 +100,7 @@ A preview records an audit event and advances the revision without an idempotenc
 
 - On a separately authorized writable installation, `POST /reviews/{id}/approve` requires `{"revision":7,"confirm":true}` using the returned **preview revision**. Approval reserves the destination for worker processing. Poll the job for the outcome.
 - `POST /reviews/approve-batch` accepts `{"items":[{"id":"<job UUID>","revision":7}],"count":1,"confirm":true}` with 1 to 20 distinct, individually previewed jobs and an exact count. Preserve order on replay. The database accepts all approvals together or rolls them all back. The worker publishes each file separately.
-- `POST /reviews/{id}/reject`, `/ignore`, `/cancel` and `/retry` use `{"revision":7}` with the current job revision. Reject and ignore close a review as `CANCELLED`. Cancel is available at safe checkpoints before committing. Retry after fixing the cause of a failure. This may restart stabilization, resume a staged attempt or reconcile an uncertain publication. A superseded job cannot replace the newer one.
+- `POST /reviews/{id}/reject`, `/ignore`, `/cancel` and `/retry` use `{"revision":7}` with the current job revision. Reject and ignore close a review as `CANCELLED`. Cancellation is final for that file and content hash. A later scan of unchanged bytes will not reopen it. Use retry instead of cancel when you want to resume the job. Cancel is available at safe checkpoints before committing. Retry after fixing the cause of a failure. This may restart stabilization, resume a staged attempt or reconcile an uncertain publication. A superseded job cannot replace the newer one.
 
 ## Configuration and limits
 
@@ -153,7 +153,7 @@ After interruption, leave the original, output and `.manga-import-*` directories
 | What you see | What to do |
 | --- | --- |
 | `COMMITTING` or `commit_pending` | Let the worker check the final name against the staged inode and planned digest. If the mount failed, restore it before retrying the same job. Keep its reserved name. |
-| `NEEDS_REVIEW` after an approval | Check for a foreign file or a stale decision. Review the current match and generate a fresh preview before approving again. |
+| `NEEDS_REVIEW` after an approval | Check for a foreign file, a missing source or registered mount, or a stale decision. Review the current match and generate a fresh preview before approving again. |
 | `FAILED_RETRYABLE` | Check space, permissions and mount identity. The worker waits at least ten seconds between automatic retries and stops at three attempts during transfer. Explicitly retry the same job once the cause is fixed. |
 | `manifest.cleanupWarning` | The worker could not safely remove a private attempt. A missing marker or unexpected files stop cleanup. Keep the files and journal intact for owner review. |
 | `FAILED_PERMANENT` | Investigate the recorded error. For a stability timeout, wait for the delivery to finish before requesting new observations. |

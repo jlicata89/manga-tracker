@@ -236,30 +236,23 @@ async function writeStep(c: PoolClient, j: Job, hooks: Hooks) {
     const state = await receipt();
     if (state === "foreign") return review("destination_exists");
     if (state === "missing") {
-      let checked = false;
+      let linkAttempted = false;
       try {
         const source = await inspectSource(sourceOf(j));
-        await publishStage(
-          root,
-          identity,
-          stage,
-          j.output_sha256!,
-          name,
-          async () => {
+        await publishStage(root, identity, stage, j.output_sha256!, name, {
+          async beforeLink() {
             await recheck(c, j, source);
             await hooks.beforePublish?.();
-            checked = true;
           },
-        );
+          linkAttempted() {
+            linkAttempted = true;
+          },
+        });
       } catch (err) {
         const code = problem(err);
-        if (
-          !checked &&
-          (err instanceof ImportError ||
-            err instanceof FileSafetyError ||
-            code === "stale_evidence")
-        )
-          return review(code);
+        // With a missing receipt, even a raw errno (e.g. a removed source)
+        // before the syscall proves that this attempt cannot have published.
+        if (!linkAttempted) return review(code);
         if (code !== "EEXIST") throw err;
         if ((await receipt()) !== "published")
           return review("destination_exists");
